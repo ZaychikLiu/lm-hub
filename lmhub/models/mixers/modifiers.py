@@ -61,7 +61,7 @@ class TiedKVShortConv(nn.Module):
         if k.shape != v.shape:
             raise ValueError("Tied K/V convolution requires matching B,T,D shapes")
         def convolve(x):
-            return self.conv(x.transpose(1, 2))[..., :x.shape[1]].transpose(1, 2)
+            return F.silu(self.conv(x.transpose(1, 2))[..., :x.shape[1]].transpose(1, 2))
         return convolve(k), convolve(v)
 
 

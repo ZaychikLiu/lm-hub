@@ -82,6 +82,15 @@ def test_committed_evidence_and_t3():
     manifest=json.loads((root/'configs/scaling/t3.json').read_text())
     assert len(manifest['cells'])==16
     assert all(c['status']=='open' for c in manifest['cells'])
+    bindings={'dense':'dense_gqa', 'moe':'t3_moe_relu2',
+              'kda-dsa':'t3_hybrid_kda_dsa_moe', 'looped':'t3_looped_moe'}
+    for cell in manifest['cells']:
+        assert cell['arch_binding']['preset'] == bindings[cell['family']]
+        assert cell['arch_binding']['stored_layers'] == cell['depth']
+        assert cell['arch_binding']['calibration_status'] == 'pending_preflight'
+    sparse=json.loads((root/'results/runs/t0_loop_prc_moe.json').read_text())
+    assert sparse['metrics']['cost_basis'] == 'algorithmic_top_k'
+    assert sparse['metrics']['flops_per_token'] == sparse['cost_proof']['algorithmic_flops_per_token']
 
 
 def test_even_resealed_empty_schema_rejected(tmp_path):

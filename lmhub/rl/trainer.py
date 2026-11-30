@@ -108,7 +108,8 @@ class RouterReplayBuffer:
 
 
 def run_rlvr_demo(algorithm='grpo', steps=16, group_size=4,
-                  mismatch_noise=0.0, use_tis=True, seed=42) -> dict:
+                  mismatch_noise=0.0, use_tis=True, seed=42, *,
+                  completion_tokens=1, inner_updates=1, kl_coef=None) -> dict:
     """On-policy parity RL with an explicitly perturbed rollout distribution.
 
     pass@k is the fraction of prompt groups with at least one correct sample;
@@ -120,14 +121,15 @@ def run_rlvr_demo(algorithm='grpo', steps=16, group_size=4,
               'maxrl': maxrl_pass_at_k_loss, 'gspo': gspo_loss,
               'cispo': cispo_loss, 'sapo': sapo_loss,
               'reinforce_zero': reinforce_zero_loss, 'vimco': vimco_loss}
-    if algorithm not in losses or steps < 1 or group_size < 2 or mismatch_noise < 0:
+    if (algorithm not in losses or steps < 1 or group_size < 2 or mismatch_noise < 0
+            or completion_tokens < 1 or inner_updates < 1 or (kl_coef is not None and kl_coef < 0)):
         raise ValueError('invalid algorithm, steps, group_size, or mismatch_noise')
     threads = torch.get_num_threads()
     try:
         torch.set_num_threads(1)
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(seed)
-            config = LMConfig(vocab_size=4, seq_len=8, d_model=16, n_layers=1,
+            config = LMConfig(vocab_size=4, seq_len=max(8, 4+completion_tokens), d_model=16, n_layers=1,
                               n_heads=2, n_kv_heads=2, head_dim=8, d_ff=32,
                               tie_embeddings=False)
             model = build_model(config)
@@ -138,54 +140,72 @@ def run_rlvr_demo(algorithm='grpo', steps=16, group_size=4,
             reference.eval().requires_grad_(False)
             optimizer = torch.optim.AdamW(model.parameters(), lr=0.01, weight_decay=0)
             generator = torch.Generator().manual_seed(seed+1)
-            curves = {k: [] for k in ('reward', 'entropy', 'kl', 'pass@k', 'pass^k', 'max_is_ratio', 'loss')}
+            curves = {k: [] for k in ('reward', 'entropy', 'kl', 'pass@k', 'pass^k', 'max_is_ratio', 'loss', 'max_policy_ratio_deviation', 'token_clip_fraction', 'sequence_clip_fraction')}
             for _ in range(steps):
                 bits = torch.randint(0, 2, (8, 3), generator=generator)
                 prompts = torch.cat((bits, torch.full((8, 1), 2)), -1)
                 expanded = prompts.repeat_interleave(group_size, 0)
                 truth = bits.sum(-1).remainder(2).repeat_interleave(group_size)
                 with torch.no_grad():
-                    train_logits = model(expanded)['logits'][:, -1, :2].float()
-                    behavior_logits = train_logits + mismatch_noise * torch.randn(train_logits.shape, generator=generator)
-                    infer_all = behavior_logits.log_softmax(-1)
-                    sampled = torch.multinomial(infer_all.exp(), 1, generator=generator)
-                    old_all = train_logits.log_softmax(-1)
-                    old = old_all.gather(-1, sampled).reshape(8, group_size, 1)
-                    infer = infer_all.gather(-1, sampled).reshape_as(old)
-                    ref_all = reference(expanded)['logits'][:, -1, :2].float().log_softmax(-1)
-                    ref = ref_all.gather(-1, sampled).reshape_as(old)
-                    rewards = sampled.squeeze(-1).eq(truth).float().reshape(8, group_size)
-                cur_all = model(expanded)['logits'][:, -1, :2].float().log_softmax(-1)
-                cur = cur_all.gather(-1, sampled).reshape_as(old)
-                mask = torch.ones_like(cur)
+                    sequence = expanded
+                    samples, old_logs, infer_logs, perturbations = [], [], [], []
+                    for token in range(completion_tokens):
+                        train_logits = model(sequence)['logits'][:, -1, :2].float()
+                        noise = mismatch_noise * torch.randn(train_logits.shape, generator=generator)
+                        infer_all = (train_logits+noise).log_softmax(-1)
+                        sampled = torch.multinomial(infer_all.exp(), 1, generator=generator)
+                        samples.append(sampled)
+                        old_logs.append(train_logits.log_softmax(-1).gather(-1, sampled))
+                        infer_logs.append(infer_all.gather(-1, sampled))
+                        perturbations.append(noise)
+                        sequence = torch.cat((sequence, sampled), -1)
+                    sampled = torch.cat(samples, -1)
+                    old = torch.cat(old_logs, -1).reshape(8, group_size, completion_tokens)
+                    infer = torch.cat(infer_logs, -1).reshape_as(old)
+                    noise = torch.stack(perturbations, 1)
+                    ref_all = reference(sequence[:, :-1])['logits'][:, 3:, :2].float().log_softmax(-1)
+                    ref = ref_all.gather(-1, sampled.unsqueeze(-1)).reshape_as(old)
+                    rewards = sampled[:, -1].eq(truth).float().reshape(8, group_size)
+                mask = torch.ones_like(old)
                 correction = tis_mis_correction(old, infer, mask, mask) if use_tis else None
-                if algorithm == 'maxrl':
-                    effective_mask = mask if correction is None else correction
-                    loss = maxrl_pass_at_k_loss(cur, rewards, effective_mask)
-                elif algorithm == 'reinforce_zero':
-                    # Exact token IS already corrects the actual sampling policy.
-                    loss = reinforce_zero_loss(cur, infer, ref, rewards, mask)
-                elif algorithm == 'vimco':
-                    # A reward-tilted unnormalized target exp(reward); the live
-                    # proposal includes the same fixed perturbation used to sample.
-                    proposal = (cur_all + (behavior_logits-train_logits)).log_softmax(-1)
-                    sample_logp = proposal.gather(-1, sampled).reshape(8, group_size)
-                    loss = vimco_loss(rewards-sample_logp, sample_logp)
-                else:
-                    loss = losses[algorithm](cur, old, ref, rewards, mask, correction=correction)
-                optimizer.zero_grad()
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                optimizer.step()
+                deviations, token_clips, sequence_clips = [], [], []
+                for update in range(inner_updates):
+                    cur_all = model(sequence[:, :-1])['logits'][:, 3:, :2].float().log_softmax(-1)
+                    cur = cur_all.gather(-1, sampled.unsqueeze(-1)).reshape_as(old)
+                    kwargs = {} if kl_coef is None else {'kl_coef': kl_coef}
+                    if algorithm == 'maxrl':
+                        loss = maxrl_pass_at_k_loss(cur, rewards, mask if correction is None else correction)
+                    elif algorithm == 'reinforce_zero':
+                        loss = reinforce_zero_loss(cur, infer, ref, rewards, mask, **kwargs)
+                    elif algorithm == 'vimco':
+                        proposal = (cur_all + noise).log_softmax(-1)
+                        sample_logp = proposal.gather(-1, sampled.unsqueeze(-1)).reshape_as(old).sum(-1)
+                        loss = vimco_loss(rewards-sample_logp, sample_logp)
+                    else:
+                        loss = losses[algorithm](cur, old, ref, rewards, mask, correction=correction, **kwargs)
+                    with torch.no_grad():
+                        ratios = (cur-old).exp()
+                        sequence_ratio = (cur-old).mean(-1).exp()
+                        deviations.append((ratios-1).abs().max())
+                        token_upper = 1.28 if algorithm in ('cispo', 'dapo') else 1.2
+                        token_clips.append(((ratios < .8) | (ratios > token_upper)).float().mean())
+                        sequence_clips.append(((sequence_ratio < .8) | (sequence_ratio > 1.2)).float().mean())
+                    optimizer.zero_grad()
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    optimizer.step()
                 with torch.no_grad():
                     entropy = -(cur_all.exp()*cur_all).sum(-1).mean()
                     kl = (cur_all.exp()*(cur_all-ref_all)).sum(-1).mean()
                     stats = (rewards.mean(), entropy, kl, rewards.bool().any(-1).float().mean(),
-                             rewards.bool().all(-1).float().mean(), (old-infer).exp().max(), loss)
+                             rewards.bool().all(-1).float().mean(), (old-infer).exp().max(), loss,
+                             torch.stack(deviations).max(), torch.stack(token_clips).max(),
+                             torch.stack(sequence_clips).max())
                     for key, value in zip(curves, stats):
                         curves[key].append(float(value.detach()))
             return {'algorithm': algorithm, 'task': 'three_bit_parity', 'seed': seed,
-                    'group_size': group_size, 'use_tis': use_tis, 'mismatch_noise': mismatch_noise,
+                    'group_size': group_size, 'completion_tokens': completion_tokens,
+                    'inner_updates': inner_updates, 'kl_coef': kl_coef, 'use_tis': use_tis, 'mismatch_noise': mismatch_noise,
                     'curves': curves, 'reward_curve': curves['reward'],
                     'config_fingerprint': config.fingerprint,
                     'note': 'CPU mechanism demo; no claim of benchmark superiority.'}

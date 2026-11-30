@@ -16,6 +16,7 @@ class HardwareSpec:
     interconnect_type: str = "unspecified"
     tdp_w: float = 0.0
     notes: str = ""
+    l2_cache_mb: float = 0.0
 
     @property
     def ridge_bf16(self) -> float:
@@ -33,13 +34,13 @@ class HardwareSpec:
 HARDWARE_CATALOG: dict[str, HardwareSpec] = {
     h.id: h for h in (
         HardwareSpec("a100_80gb", "A100 80GB", "NVIDIA", 80, 2.04, 312,
-                     interconnect_bw_gb_s=600, interconnect_type="NVLink"),
+                     l2_cache_mb=40, interconnect_bw_gb_s=600, interconnect_type="NVLink"),
         HardwareSpec("h100_sxm", "H100 SXM", "NVIDIA", 80, 3.35, 989, 1979,
-                     interconnect_bw_gb_s=900, interconnect_type="NVLink"),
+                     l2_cache_mb=50, interconnect_bw_gb_s=900, interconnect_type="NVLink"),
         HardwareSpec("h200_sxm", "H200 SXM", "NVIDIA", 141, 4.80, 989, 1979,
-                     interconnect_bw_gb_s=900, interconnect_type="NVLink"),
+                     l2_cache_mb=50, interconnect_bw_gb_s=900, interconnect_type="NVLink"),
         HardwareSpec("h20_96gb", "H20 96GB", "NVIDIA", 96, 4.00, 148, 296,
-                     interconnect_bw_gb_s=900, interconnect_type="NVLink"),
+                     l2_cache_mb=50, interconnect_bw_gb_s=900, interconnect_type="NVLink"),
         HardwareSpec("b200_sxm", "B200 SXM", "NVIDIA", 192, 8.00, 2250, 4500, 9000,
                      1800, "NVLink"),
         HardwareSpec("gb200_nvl72", "GB200 NVL72 (per GPU)", "NVIDIA", 192, 8, 2500,

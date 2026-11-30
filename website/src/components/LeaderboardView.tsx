@@ -514,7 +514,11 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
                       <td className="mono" style={{ fontWeight: 700 }}>#{rank}</td>
                       <td>
                         <strong>{presets.get(row.preset)?.title ?? row.preset}</strong>
-                        <div className="mono" style={{ fontSize: 12, color: 'var(--muted)' }}>{row.preset}</div>
+                        <div className="mono" style={{ fontSize: 12, color: 'var(--muted)' }}>
+                          {row.preset}
+                          {row.effective_depth ? ` · eff L=${row.effective_depth}` : ''}
+                          {row.cost_basis === 'algorithmic_top_k' ? ' · alg top-k' : ''}
+                        </div>
                       </td>
                       <td className="hide-mobile">
                         <span className="family-tag" style={{ background: tone.soft, color: tone.ink }}>

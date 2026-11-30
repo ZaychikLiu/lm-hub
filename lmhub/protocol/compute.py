@@ -16,21 +16,20 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from lmhub.models.config import LMConfig
 
 
-# Analytical proxy: these names share the reference five-step NS cost model,
-# not an exact trace of each optimizer's update algorithm or hyperparameters.
+# Analytical update proxies distinguish matrix factorizations and NS iterations.
 MUON_OPTIMIZERS = frozenset({
     'muon_hybrid', 'normuon_hybrid', 'sso_hybrid', 'dion_hybrid',
     'contra_soft_muon', 'transport_muon', 'muonr_hybrid', 'polar_adamw',
     'scion_hybrid', 'echelon_hybrid',
 })
-OPTIMIZER_COST_KEYS = {name: 'muon_hybrid' for name in MUON_OPTIMIZERS}
+OPTIMIZER_COST_KEYS = {name: name for name in MUON_OPTIMIZERS}
 OPTIMIZER_COST_KEYS.update({name: name for name in ('adamw', 'adam_atan2',
     'cautious_adamw', 'hyperball_hybrid', 'soap_hybrid', 'mars_hybrid',
     'galore_hybrid', 'lion', 'schedule_free')})
 
 
 LINEAR_MIXERS = frozenset({
-        'fox', 'retnet', 'gla', 'deltanet', 'gdn', 'kda', 'gdn2', 'stable_gdn2', 'mamba2', 'mamba3',
+        'deltaformer', 'retnet', 'gla', 'deltanet', 'gdn', 'kda', 'gdn2', 'stable_gdn2', 'mamba2', 'mamba3',
         'rwkv7', 'hgrn2', 'deltaproduct', 'path', 'mesanet', 'log_linear', 'elu_linear',
         'elu_norm', 'elu_qknorm', 'gsa', 'ttt_linear', 'ttt_mlp', 'titans', 'lact',
         'mom', 'comba', 'rodimus', 'ham', 'cyfa', 'gsa2', 'kla', 'eda',
@@ -201,7 +200,18 @@ def _optimizer_flops(model, name='adamw'):
         if name in MUON_OPTIMIZERS and id(p) in matrix_ids and p.ndim == 2:
             m, n = sorted(p.shape)
             # Per NS step: XX^T, A^2, polynomial times X; plus vector ops.
-            total += 5 * (4*m*m*n + 2*m*m*m + 3*m*m + 3*m*n) + 10*p.numel()
+            if name in {'muon_hybrid', 'normuon_hybrid'}:
+                total += 5 * (4*m*m*n + 2*m*m*m + 3*m*m + 3*m*n) + 10*p.numel()
+            elif name == 'muonr_hybrid':
+                # Two skew generators, two matrix exponentials, and two-sided
+                # transport; use the same degree-18 proxy as the trace ledger.
+                total += 6*m*n*(m+n) + 12*(m**3+n**3) + 18*(m*m+n*n) + 10*m*n
+            elif name == 'sso_hybrid':
+                total += 8 * (4*m*m*n + 2*m*m*m + 3*m*m + 3*m*n) + 8*m*m*n + 20*p.numel()
+            else:
+                # Reduced SVD plus reconstruction; factorization refreshes are
+                # conservatively charged on every optimizer update.
+                total += 8*m*m*n + 20*p.numel()
         elif id(p) in matrix_ids and p.ndim == 2 and name in ('soap_hybrid', 'galore_hybrid', 'hyperball_hybrid'):
             m, n = sorted(p.shape)
             # Default-hyperparameter analytical proxies. Refresh factorizations
@@ -245,6 +255,28 @@ def audit_model_cost(
     with FakeTensorMode(allow_non_fake_inputs=True):
         model = build_model(config)
         model.train()
+        from lmhub.models.macro.moe import MoEFFN
+        discounts = []
+        handles = []
+        seen_experts = set()
+        for module in model.modules():
+            if isinstance(module, MoEFFN):
+                fraction = (module.num_experts - module.top_k) / module.num_experts
+                for expert in module.experts:
+                    if id(expert) in seen_experts:
+                        continue
+                    seen_experts.add(id(expert))
+                    for ledger, pre_register, post_register in (
+                        (forward, expert.register_forward_pre_hook, expert.register_forward_hook),
+                        (backward, expert.register_full_backward_pre_hook, expert.register_full_backward_hook),
+                    ):
+                        starts = []
+                        def start_scope(mod, args, ledger=ledger, starts=starts):
+                            starts.append(ledger.matrix_flops)
+                        def end_scope(mod, args, output, ledger=ledger, starts=starts, fraction=fraction):
+                            discounts.append((ledger.matrix_flops - starts.pop()) * fraction)
+                        handles.append(pre_register(start_scope))
+                        handles.append(post_register(end_scope))
         tokens = torch.zeros((batch_size, length), dtype=torch.long)
         with forward:
             result = model(tokens, targets=tokens, collect_telemetry=False)
@@ -253,6 +285,8 @@ def audit_model_cost(
                 loss = torch.nn.functional.cross_entropy(result['logits'].flatten(0, 1), tokens.flatten())
         with backward:
             loss.backward()
+        for handle in handles:
+            handle.remove()
         params = model.count_params()
         total_params = sum(p.numel() for p in model.parameters())
         weight_bytes = sum(p.numel()*p.element_size() for p in model.parameters())
@@ -268,24 +302,40 @@ def audit_model_cost(
     combined = Counter(forward.op_counts) + Counter(backward.op_counts)
     unknown = Counter(forward.unknown_ops) + Counter(backward.unknown_ops)
     kv_bytes = state_bytes = 0
-    midpoint_cache = False
-    for layer_idx, mixer in enumerate(config.resolved_layer_mixers()):
-        if mixer in LINEAR_MIXERS:
-            state_bytes += 4 * config.n_heads * config.head_dim ** 2 * (2 if mixer in ('titans', 'lact') else 1)
+    cached_layers = set()
+    mixers = config.resolved_layer_mixers()
+    for layer_idx, step in model.loop.execution_plan():
+        kind = mixers[layer_idx]
+        mixer = model.blocks[layer_idx].mixer
+        heads = getattr(mixer, 'n_heads', config.n_heads)
+        dim = getattr(mixer, 'head_dim', config.head_dim)
+        if kind in LINEAR_MIXERS:
+            copies = {'titans': 2, 'lact': 3, 'ttt_mlp': 3, 'mesanet': 2}.get(kind, 1)
+            copies = getattr(mixer, 'num_memories', copies) if kind == 'mom' else copies
+            elements = heads * dim * dim * copies
+            if kind in {'gsa', 'gsa2'}:
+                elements = 2 * heads * config.gsa_num_slots * dim
+            state_bytes += 4 * elements
             if config.use_short_conv:
-                state_bytes += 4 * config.n_heads * config.head_dim * max(0, config.conv_kernel_size - 1) * sum((config.conv_on_q, config.conv_on_k, config.conv_on_v))
-        elif mixer == 'yoco' and layer_idx >= config.n_layers // 2 and midpoint_cache:
-            # The implemented self decoder uses ordinary attention; the cross
-            # decoder shares its midpoint cache. The residual variant needs local KV.
+                state_bytes += 4 * heads * dim * max(0, config.conv_kernel_size - 1) * sum((config.conv_on_q, config.conv_on_k, config.conv_on_v))
             continue
-        elif mixer == 'mla':
-            kv_bytes += 4 * (config.kv_lora_rank + config.rope_head_dim)
-        elif mixer == 'gva':
-            kv_bytes += 4 * config.n_kv_heads * config.head_dim
+        if kind == 'lfm2_conv':
+            state_bytes += 4 * config.d_model * max(0, config.conv_kernel_size - 1)
+            continue
+        if kind == 'yoco' and layer_idx >= config.n_layers // 2:
+            # The midpoint cache aliases the final self-decoder KV.
+            continue
+        share = (config.loop_share_global_kv or config.loop_mode == 'plt') and kind != 'swa'
+        if share and layer_idx in cached_layers:
+            continue
+        cached_layers.add(layer_idx)
+        if kind == 'mla':
+            kv_bytes += 4 * (mixer.kv_down.out_features + mixer.rope_dim)
         else:
-            kv_bytes += 8 * config.n_kv_heads * config.head_dim
-        if mixer in ('yoco', 'yoco_pp') and layer_idx < config.n_layers // 2:
-            midpoint_cache = True
+            kv_heads = getattr(mixer, 'n_kv_heads', config.n_kv_heads)
+            kv_bytes += (4 if config.kv_equal or kind == 'gva' else 8) * kv_heads * dim
+    sparse_discount = sum(discounts)
+    algorithmic = max(0, f + b - sparse_discount)
     def parameter_count(*keys, default):
         return next((int(params[k]) for k in keys if k in params), default)
     return dict(plugin_stages=plugin_stages, optimizer_cost_semantics="analytical default-hyperparameter update proxies; periodic factorizations charged each step", matrix_flops=forward.matrix_flops+backward.matrix_flops,
@@ -297,6 +347,12 @@ def audit_model_cost(
                     name: (f+b+cost)/count if opt_tokens == count else (f+b)/count + cost/opt_tokens
                     for name, cost in optimizer_costs.items()
                 },
+                executed_reference_flops_per_token=(f+b+muon)/count if opt_tokens == count else (f+b)/count + muon/opt_tokens,
+                algorithmic_flops_per_token=(algorithmic+muon)/count if opt_tokens == count else algorithmic/count + muon/opt_tokens,
+                algorithmic_flops_per_token_by_optimizer={name: (algorithmic+cost)/count if opt_tokens == count else algorithmic/count + cost/opt_tokens for name, cost in optimizer_costs.items()},
+                sparse_discount_ratio=sparse_discount/max(1, f+b),
+                effective_depth=len(model.loop.execution_plan()),
+                params_active_non_embedding=parameter_count('params_active_non_embedding', default=total_params),
                 optimizer_step_tokens=opt_tokens, forward_flops_per_token=f/count,
                 backward_flops_per_token=b/count, matrix_share=(forward.matrix_flops+backward.matrix_flops)/max(1,f+b),
                 activation_bytes=forward.activation_bytes+backward.activation_bytes,
@@ -306,7 +362,7 @@ def audit_model_cost(
                 params_active=parameter_count('params_active','active', default=total_params),
                 params_dense_equiv=parameter_count('params_dense_equiv','dense_equiv', default=total_params),
                 kv_or_state_bytes_per_token=kv_bytes, fixed_state_bytes=state_bytes,
-                state_bytes_semantics='FP32 persistent mixer state per sequence, includes short-convolution history; KV estimate includes midpoint sharing, excludes loop sharing',
+                state_bytes_semantics='FP32 persistent mixer state per sequence, includes short-convolution history; KV estimate follows executed depth and configured sharing',
                 config_fingerprint=config.fingerprint, seq_len=length, batch_size=batch_size,
                 zero_real_weight_allocation=True, elapsed_seconds=time.perf_counter()-start,
                 forward=forward.as_dict(), backward=backward.as_dict())

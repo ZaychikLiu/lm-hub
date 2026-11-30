@@ -18,4 +18,4 @@ LM Hub 下所有内置预设与 `lmhub/methods/` 插件均为依据公开学术�
 | `memory` | Engram (`2601.07372`)、PKM、PLE Stem、Cartridge、MemoryAttn | 解耦参数查找表与 n-gram 哈希记忆 | 对嵌入记忆表自动排除矩阵权重衰减 |
 | `others` | DroPE (`2512.12167`)、GRAPE、FoX (`2503.02130`)、SWA、DiffAttnV2、XSA (`2603.09078`)、Headwise Gated Attention (`2505.06708`) | 位置编码、遗忘门与注意力输出调制组件 | 支持五轴正交自由组合 |
 
-全部 129 个预设的逐项参数与算力账本见[模型图谱全集](../zoo/)。
+全部 143 个预设的五轴参数与算力账本见[模型图谱全集](../zoo/)。

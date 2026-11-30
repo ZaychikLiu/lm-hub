@@ -29,7 +29,9 @@ from lmhub.protocol.spec import Protocol, cumulative_decay_exposure
 from lmhub.scaling.isoflop import fit_chinchilla_power_law, verify_scaling_ladder
 
 DEFAULT_PRESETS = ("dense_gqa", "dense_mha", "gdn", "kda", "deltanet", "dsa", "mla", "yoco",
-                   "hybrid_kda_mla_3_1", "mhc", "block_attnres", "moe_aux_free", "loop_prc", "engram_gqa")
+                   "hybrid_kda_mla_3_1", "mhc", "block_attnres", "moe_aux_free", "loop_prc", "engram_gqa",
+                   "t3_looped_moe", "loop_foil", "loop_prc_moe", "loop_loom_moe",
+                   "loop_latent_moe", "loop_hybrid_kda_mla_moe", "loop_attnres_moe", "loop_engram_moe")
 
 
 @contextmanager
@@ -45,6 +47,8 @@ def _cpu_run(seed=42):
 
 
 def _json_value(value):
+    if isinstance(value, torch.Tensor):
+        return _json_value(value.detach().cpu().tolist())
     if isinstance(value, dict):
         return {str(k): _json_value(v) for k, v in value.items() if not callable(v)}
     if isinstance(value, (list, tuple)):
@@ -98,8 +102,9 @@ def make_multitask_dataset(vocab_size=256, seq_len=96, n_train=96, n_val=32, see
 def _config(preset, seq_len=96, width=32, vocab_size=256):
     # At this micro width, three PRC repeats exceed the dense anchor even with
     # a one-unit FFN. Two repeats retain tied recurrence and permit cost matching.
-    micro_options = {"loop_repeats": 2} if preset == "loop_prc" else {}
-    return get_preset(preset, vocab_size=vocab_size, seq_len=seq_len, d_model=width, n_heads=4, n_kv_heads=2,
+    base = get_preset(preset)
+    micro_options = {"loop_repeats": 2} if base.loop_mode != "none" else {}
+    return get_preset(preset, vocab_size=vocab_size, seq_len=seq_len, d_model=width, n_heads=4, n_kv_heads=4 if base.mixer == "mha" else 2,
                       head_dim=width//4, d_ff=round(2.75*width), n_layers=4,
                       kv_lora_rank=max(8, width//4), q_lora_rank=max(8, width//2),
                       rope_head_dim=min(8, width//4), moe_expert_dim=max(8, width//2),
@@ -143,12 +148,15 @@ def _train(config, data, optimizer_name, steps, batch_size, seed, *, state_track
     # Keep those kernels on AdamW; Muon is defined here only for hidden 2D maps.
     model.parameter_groups_by_role = lambda: roles
     try:
-        optimizer = build_optimizer(model, optimizer_name, lr=lr, weight_decay=0.01, betas=(0.9, 0.95))
+        optimizer = build_optimizer(model, optimizer_name, lr=lr, weight_decay=0.01, betas=(0.9, 0.95), total_steps=steps)
     finally:
         del model.parameter_groups_by_role
     for group in optimizer.param_groups:
         if group.get("role") in ("norm_1d", "gate_1d", "memory_no_wd"):
             group["weight_decay"] = 0.0
+    matrix_ids = {id(p) for p in roles["matrix_muon"]}
+    matrix_decay = next((g["weight_decay"] for g in optimizer.param_groups
+                         if any(id(p) in matrix_ids for p in g["params"])), 0.0)
     monitor = InternalHealthMonitor()
     curve, health_curve = [], []
     elapsed = 0.0
@@ -172,6 +180,8 @@ def _train(config, data, optimizer_name, steps, batch_size, seed, *, state_track
         x, y = train["input_ids"][idx], train["targets"][idx]
         collect = (step in collect_steps if collect_steps is not None else step % 5 == 0) or step == steps
         model.train()
+        if hasattr(model, "set_step"):
+            model.set_step(step)
         started = time.perf_counter()
         optimizer.zero_grad(set_to_none=True)
         if collect:
@@ -181,20 +191,30 @@ def _train(config, data, optimizer_name, steps, batch_size, seed, *, state_track
             raise FloatingPointError(f"Nonfinite loss: {config.name}, {optimizer_name}, step {step}")
         loss = out["loss"]
         if probe_loss_weight != 1:
-            nll = F.cross_entropy(out["logits"].float().flatten(0, 1), y.flatten(), reduction="none").reshape_as(y)
+            nll = (out["token_ce_loss"] if config.loop_mode == "ouro" else
+                   F.cross_entropy(out["logits"].float().flatten(0, 1), y.flatten(), reduction="none").reshape_as(y))
             probe = train["mqar_mask"][idx] | train["induction_mask"][idx]
             weights = 1 + (probe_loss_weight - 1) * probe.to(nll.dtype)
             loss = loss - out["ce_loss"] + (nll * weights).sum() / weights.sum()
         loss.backward()
-        optimizer.step()
+        if hasattr(optimizer, "optimizers"):
+            optimizer.step(step_fraction=(step - 1) / max(1, steps - 1))
+        else:
+            optimizer.step()
         model.update_moe_biases()
         elapsed += time.perf_counter()-started
         if collect:
             out["nll"] = F.cross_entropy(out["logits"].detach().float().flatten(0, 1), y.flatten(), reduction="none")
-            health = monitor.collect_step(model, out, step, compute_svd=step == steps)
+            health = _json_value(monitor.collect_step(model, out, step, compute_svd=step == steps))
             health_curve.append(health)
+            if hasattr(optimizer, "eval"):
+                optimizer.eval()
             metrics = _evaluate(model, data["val"])
+            if hasattr(optimizer, "train"):
+                optimizer.train()
             curve.append({"step": step, "lr": rate, "train_loss": float(out["ce_loss"].detach()), **metrics})
+    if hasattr(optimizer, "eval"):
+        optimizer.eval()
     if state_tracking:
         from lmhub.data.eval import evaluate_state_tracking_nc1
         probe = evaluate_state_tracking_nc1(model, config.vocab_size, min(16, config.seq_len),
@@ -210,7 +230,7 @@ def _train(config, data, optimizer_name, steps, batch_size, seed, *, state_track
                         + (("state_track_acc",) if state_tracking else ()))
     return {"config": config.to_dict(), "config_fingerprint": config.fingerprint,
             "protocol": asdict(protocol), "protocol_fingerprint": protocol.fingerprint,
-            "cumulative_decay_exposure": cumulative_decay_exposure(learning_rates, protocol.weight_decay),
+            "cumulative_decay_exposure": cumulative_decay_exposure(learning_rates, matrix_decay),
             "decay_exposure_by_group": [cumulative_decay_exposure(learning_rates, g["weight_decay"])
                                          for g in optimizer.param_groups],
             "parity_preflight": parity, "batch_size": batch_size,
@@ -234,6 +254,54 @@ def _triple_alignment(audit, anchor, matched):
             "triple_aligned": matched and abs(active_ratio - 1) <= .15 and cache_ratio <= 1.25}
 
 
+def _calibrate_micro_config(original, anchor_cost, *, optimizer_step_tokens,
+                            tolerance=.01, optimizer="muon_hybrid", cost_mode=None):
+    """Cost-only expert calibration with a bounded micro-width fallback.
+
+    Integer expert widths can be coarser than one percent at d=32. Search the
+    nearest valid model widths only when that grid cannot meet admission; keep
+    head count, topology, routing and recurrence fixed and disclose every change.
+    """
+    is_moe_like = original.ffn in ("moe", "latent_moe") or original.loop_mode == "foil"
+    mode = cost_mode or ("algorithmic" if is_moe_like else "executed")
+    options = dict(step=1, min_mult=.125, max_mult=12., tolerance=tolerance,
+                   optimizer_step_tokens=optimizer_step_tokens, optimizer=optimizer, cost_mode=mode)
+    best_config, best = calibrate_to_anchor(original, anchor_cost, **options)
+    if is_moe_like and not best["matched"]:
+        increment = 2 * original.n_heads
+        for width in (original.d_model-increment, original.d_model+increment,
+                      original.d_model-2*increment, original.d_model+2*increment):
+            if width < 16:
+                continue
+            shell = original.with_updates(d_model=width, head_dim=width//original.n_heads,
+                d_ff=round(original.d_ff*width/original.d_model),
+                kv_lora_rank=max(8, width//4), q_lora_rank=max(8, width//2),
+                rope_head_dim=min(8, width//original.n_heads),
+                moe_latent_dim=max(8, width//2), engram_dim=max(8, width//2))
+            candidate, report = calibrate_to_anchor(shell, anchor_cost, **options)
+            if report["rel_error"] < best["rel_error"]:
+                best_config, best = candidate, report
+            if best["matched"]:
+                break
+    best["micro_width_search"] = {
+        "original_d_model": original.d_model, "calibrated_d_model": best_config.d_model,
+        "selection_basis": "cost_only_before_training",
+        "changed_config_fields": {key: value for key, value in best_config.to_dict().items()
+                                  if value != original.to_dict()[key]}}
+    return best_config, best
+
+
+def _cost_metadata(config, audit):
+    is_moe_like = config.ffn in ("moe", "latent_moe") or config.loop_mode == "foil"
+    return {**{key: audit[key] for key in ("params_total", "params_active", "params_dense_equiv",
+                                          "effective_depth", "algorithmic_flops_per_token",
+                                          "executed_reference_flops_per_token")},
+            "params_effective": math.sqrt(audit["params_total"] * audit["params_active"]),
+            "cost_basis": "algorithmic_top_k" if is_moe_like else "executed_reference",
+            **{key: getattr(config, key) for key in ("loop_repeats", "loop_share_global_kv", "moe_expert_dim",
+                                                    "moe_latent_dim", "moe_loop_router_mode")}}
+
+
 def run_isoflop_shootout(presets=DEFAULT_PRESETS, steps=60, batch_size=8, seq_len=96, seed=42):
     with _cpu_run(seed):
         data = make_multitask_dataset(vocab_size=32, seq_len=seq_len, seed=seed)
@@ -244,29 +312,32 @@ def run_isoflop_shootout(presets=DEFAULT_PRESETS, steps=60, batch_size=8, seq_le
         candidates = []
         # Complete cost-only calibration BEFORE seeing any validation result.
         for preset in presets:
-            config, calibration = calibrate_to_anchor(_config(preset, seq_len, vocab_size=32), anchor["flops_per_token"],
-                                                       step=1, min_mult=.125, max_mult=12.,
+            original = _config(preset, seq_len, vocab_size=32)
+            is_moe_like = original.ffn in ("moe", "latent_moe") or original.loop_mode == "foil"
+            mode = "algorithmic" if is_moe_like else "executed"
+            anchor_cost = anchor["algorithmic_flops_per_token" if is_moe_like else "flops_per_token"]
+            config, calibration = _calibrate_micro_config(original, anchor_cost,
+                                                       cost_mode=mode,
                                                        optimizer_step_tokens=batch_size * seq_len)
             candidates.append((preset, config, calibration))
         results = []
-        def amortized(audit):
-            return (audit["forward_flops_per_token"] + audit["backward_flops_per_token"]
-                    + audit["optimizer_flops"]/(batch_size*seq_len))
-        actual_anchor = amortized(anchor)
         for preset, config, calibration in candidates:
             audit = calibration["audit"]
-            cumulative_error = abs(amortized(audit)/actual_anchor-1)
+            cost = audit["calibration_flops_per_token"]
+            cumulative_error = abs(cost/calibration["anchor_flops_per_token"]-1)
             row = _train(config, data, "muon_hybrid", steps, batch_size, seed, lr_schedule="cosine", lr=3e-3, min_lr=3e-4,
                          collect_steps=(1, 10, 20, 30, 40, 50, 60), probe_loss_weight=4.0)
-            row.update(preset=preset, **{k: audit[k] for k in ("flops_per_token", "params_total", "params_active")},
-                       params_effective=math.sqrt(audit["params_total"]*audit["params_active"]),
+            aligned_audit = {**audit, "flops_per_token": cost}
+            row.update(preset=preset, **_cost_metadata(config, audit),
+                       flops_per_token=cost,
+                       comparison_basis="iso_flops",
                        kv_or_state_bytes_per_token=audit["kv_or_state_bytes_per_token"]+audit["fixed_state_bytes"]/seq_len,
                        fixed_state_bytes=audit["fixed_state_bytes"], rel_flops_err=calibration["rel_error"],
                        cumulative_flops_err=cumulative_error,
-                       actual_flops_per_token=amortized(audit),
+                       actual_flops_per_token=audit["executed_reference_flops_per_token"],
                        admitted=calibration["matched"] and cumulative_error <= .02,
                        calibration=calibration,
-                       triple_alignment=_triple_alignment(audit, anchor, calibration["matched"]))
+                       triple_alignment=_triple_alignment(aligned_audit, anchor, calibration["matched"]))
             if not row["admitted"]:
                 row["comparison_status"] = "descriptive_only: cost tolerances not met"
             results.append(row)
@@ -307,41 +378,54 @@ def run_scaling_ladder_demo(widths=(48, 64, 96, 128), steps=40, seed=42):
     if steps < 2:
         raise ValueError("Need at least two updates to vary the token budget in scaling fits")
     with _cpu_run(seed):
-        data = make_multitask_dataset(vocab_size=64, seq_len=32, n_val=8, seed=seed)
         results = []
         candidates = {}
         # Increase real token budgets so adjacent compute rungs exceed 2x.
         batches = {width: 2 * (2 ** index) for index, width in enumerate(sorted(widths))}
+        data = make_multitask_dataset(vocab_size=64, seq_len=32,
+                                      n_train=max(96, steps * max(batches.values())), n_val=16, seed=seed)
+        families = ("dense_gqa", "hybrid_kda_mla_3_1", "t3_looped_moe")
         anchors = {width: audit_model_cost(_config("dense_gqa", seq_len=32, width=width, vocab_size=64), optimizer_step_tokens=batches[width] * 32) for width in widths}
-        for preset in ("dense_gqa", "hybrid_kda_mla_3_1"):
+        for preset in families:
             for width in widths:
                 original = _config(preset, seq_len=32, width=width, vocab_size=64)
                 bounds = dict(min_mult=original.d_ff/width, max_mult=original.d_ff/width) if preset == "dense_gqa" else dict(min_mult=.125, max_mult=12.)
-                candidates[preset, width] = calibrate_to_anchor(original, anchors[width]["flops_per_token"], step=1, optimizer_step_tokens=batches[width] * 32, **bounds)
-        for preset in ("dense_gqa", "hybrid_kda_mla_3_1"):
+                mode = "algorithmic" if original.ffn in ("moe", "latent_moe") else "executed"
+                anchor_cost = anchors[width]["algorithmic_flops_per_token" if mode == "algorithmic" else "flops_per_token"]
+                if mode == "algorithmic":
+                    candidates[preset, width] = _calibrate_micro_config(original, anchor_cost,
+                        optimizer_step_tokens=batches[width] * 32, cost_mode=mode)
+                else:
+                    candidates[preset, width] = calibrate_to_anchor(original, anchor_cost, step=1,
+                        optimizer_step_tokens=batches[width] * 32, cost_mode=mode, **bounds)
+        for preset in families:
             rungs, points = [], []
             for width in widths:
                 config, calibration = candidates[preset, width]
-                trained = _train(config, data, "muon_hybrid", steps, batches[width], seed, lr_schedule="cosine", lr=4e-3)
+                trained = _train(config, data, "muon_hybrid", steps, batches[width], seed,
+                                 lr_schedule="cosine", lr=4e-3,
+                                 collect_steps=sorted({1, max(1, steps//4), max(1, steps//2),
+                                                       max(1, 3*steps//4), steps}))
                 audit = calibration["audit"]
                 params = audit["params_active"]
-                actual_flops = (audit["forward_flops_per_token"] + audit["backward_flops_per_token"]
-                                + audit["optimizer_flops"]/(batches[width]*32))
-                anchor = anchors[width]
-                actual_anchor = (anchor["forward_flops_per_token"] + anchor["backward_flops_per_token"]
-                                 + anchor["optimizer_flops"]/(batches[width]*32))
-                cumulative_error = abs(actual_flops/actual_anchor-1)
+                actual_flops = audit["calibration_flops_per_token"]
+                cumulative_error = abs(actual_flops/calibration["anchor_flops_per_token"]-1)
                 admitted = calibration["matched"] and cumulative_error <= .02
                 for point in trained["learning_curve"]:
-                    points.append({"N": params, "D": point["step"]*batches[width]*32, "loss": point["val_loss"]})
+                    points.append({"N": params, "D": point["step"]*batches[width]*32,
+                                   "C": actual_flops*point["step"]*batches[width]*32,
+                                   "flops_per_token": actual_flops, "loss": point["val_loss"]})
                 rungs.append({"width": width, "N": params, "D": trained["tokens_seen"],
+                              "C": actual_flops*trained["tokens_seen"],
+                              **_cost_metadata(config, audit),
+                              "comparison_basis": "iso_flops",
                               "loss": trained["val_loss"], "config_fingerprint": config.fingerprint,
                               "config": config.to_dict(), "protocol": trained["protocol"],
                               "protocol_fingerprint": trained["protocol_fingerprint"],
                               "calibration": calibration, "admitted": admitted,
                               "comparison_status": "admitted" if admitted else "descriptive_only: cost tolerances not met",
-                              "flops_per_token": audit["flops_per_token"],
-                              "actual_flops_per_token": actual_flops,
+                              "flops_per_token": actual_flops,
+                              "actual_flops_per_token": audit["executed_reference_flops_per_token"],
                               "cumulative_flops_err": cumulative_error,
                               "params_total": audit["params_total"], "params_active": params,
                               "params_effective": math.sqrt(audit["params_total"]*params),
@@ -356,11 +440,14 @@ def run_scaling_ladder_demo(widths=(48, 64, 96, 128), steps=40, seed=42):
                     config, calibration = candidates[preset, width]
                     earlier = _train(config, data, "muon_hybrid", max(1, steps//2), batches[width], seed, lr_schedule="cosine", lr=4e-3)
                     params = calibration["audit"]["params_active"]
-                    points.append({"N": params, "D": earlier["tokens_seen"], "loss": earlier["val_loss"]})
+                    points.append({"N": params, "D": earlier["tokens_seen"],
+                                   "C": calibration["audit"]["calibration_flops_per_token"] * earlier["tokens_seen"],
+                                   "loss": earlier["val_loss"]})
             fit = _json_value(fit_chinchilla_power_law(points, fixed_E=0.0))
             results.append({"preset": preset, "rungs": rungs, "fit_points": points, "fit": fit,
                             "verification": verify_scaling_ladder(rungs)})
-        return {"tier": "T0", "budget_scope": 'Joint width/token-budget diagnostic: batch size doubles between ascending widths to provide at least 2x compute spacing; N and D both increase.', "results": results, "seed": seed, "scope": "T0 synthetic width-scaling diagnostic (not a 50B Chinchilla extrapolation claim)"}
+        return {"tier": "T0", "dataset": data["metadata"], "data_policy": "single_epoch_fresh_sequences",
+                "compute_convention": "C = audited flops_per_token * D", "budget_scope": 'Joint width/token-budget diagnostic: batch size doubles between ascending widths to provide at least 2x compute spacing; N and D both increase.', "results": results, "seed": seed, "scope": "T0 synthetic width-scaling diagnostic (not a 50B Chinchilla extrapolation claim)"}
 
 
 def run_systems_sweeps():

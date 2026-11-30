@@ -24,10 +24,10 @@
   "internetUsed": false,
   "llms": [],
   "methodId": "loop_urm",
-  "modelHash": "f88fe1526f4f6c5d",
+  "modelHash": "c7f73d445a151700",
   "noveltySummary": "Native executable mechanism with independently traced forward/backward and optimizer cost.",
   "protocolHash": "201baaf0ec6faf7ce6c9373b7f102923677ecf5b35b56a975b79a60f8b81c57e",
-  "record_fingerprint": "336d796b135e1590a9337c60c95626d8dd56a896d0215555a99b3743e5468b91",
+  "record_fingerprint": "f32620ac2dda6629b3e4964f93d9c7b6dbca26e5da294c9bb99c189890c704fe",
   "researchers": [],
   "runIds": [],
   "schema": "lmhub-arena-card-v1",
@@ -38,7 +38,7 @@
   "verification": "cost-only",
   "verificationMetrics": {
     "dev_bpb": null,
-    "flops_per_token": 26868114.828125,
-    "params_total": 777092
+    "flops_per_token": 27758157.359375,
+    "params_total": 777088
   }
 }

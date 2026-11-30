@@ -14,8 +14,8 @@ interface ArenaGymViewProps {
 const GYM_TOOLS = [
   {
     name: 'list_methods',
-    summaryEn: 'Enumerate 129 canonical presets + discovered external LMHUB_METHOD_PATHS plugins without importing plugin code.',
-    summaryZh: '列出全部 129 个规范预设与外部 LMHUB_METHOD_PATHS 插件，且发现阶段不执行任何插件代码。',
+    summaryEn: 'Enumerate 143 canonical presets + discovered external LMHUB_METHOD_PATHS plugins without importing plugin code.',
+    summaryZh: '列出全部 143 个规范预设与外部 LMHUB_METHOD_PATHS 插件，且发现阶段不执行任何插件代码。',
     sample: '{"command":"list_methods"}',
   },
   {

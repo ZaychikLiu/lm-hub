@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import Any, Literal
 
 from lmhub.models.config import LMConfig
 from .compute import OPTIMIZER_COST_KEYS, audit_model_cost
@@ -18,6 +18,7 @@ def calibrate_to_anchor(
     max_mult: float | None = None,
     optimizer_step_tokens: int | None = None,
     optimizer: str = "muon_hybrid",
+    cost_mode: Literal["executed", "algorithmic"] = "executed",
 ) -> tuple[LMConfig, dict[str, Any]]:
     """Calibrate only FFN/MoE width so FLOPs/token match the anchor within tolerance."""
     if not math.isfinite(anchor_flops_per_token) or anchor_flops_per_token <= 0:
@@ -25,7 +26,10 @@ def calibrate_to_anchor(
     if not 0 <= tolerance < 1:
         raise ValueError("invalid tolerance")
 
-    is_moe = config.ffn in ("moe", "latent_moe")
+    if cost_mode not in {"executed", "algorithmic"}:
+        raise ValueError("Unknown cost mode")
+    cost_key = "algorithmic_flops_per_token_by_optimizer" if cost_mode == "algorithmic" else "flops_per_token_by_optimizer"
+    is_moe = config.ffn in ("moe", "latent_moe") or config.loop_mode == "foil"
     field = "moe_expert_dim" if is_moe else "d_ff"
     eff_min = (0.25 if is_moe else 0.5) if min_mult is None else min_mult
     eff_max = (4.0 if is_moe else 6.0) if max_mult is None else max_mult
@@ -48,12 +52,12 @@ def calibrate_to_anchor(
                 audit = audit_model_cost(candidate, optimizer_step_tokens=optimizer_step_tokens)
                 if audit.get("unknown_ops"):
                     raise ValueError(f"Cost trace has unknown operations: {sorted(audit['unknown_ops'])}")
-                cost = audit["flops_per_token_by_optimizer"].get(opt_key, audit["flops_per_token"])
+                cost = audit[cost_key].get(opt_key, audit["flops_per_token"])
                 if not math.isfinite(cost) or cost <= 0:
                     raise ValueError("invalid audited cost")
                 eval_cache[width] = (candidate, audit)
             _, aud = eval_cache[width]
-            return aud["flops_per_token_by_optimizer"].get(opt_key, aud["flops_per_token"])
+            return aud[cost_key].get(opt_key, aud["flops_per_token"])
 
         lower, upper = lo, hi
         f_lo = evaluate(lo)
@@ -88,10 +92,10 @@ def calibrate_to_anchor(
                 evaluate(i)
         best_width = min(
             (idx * grid_step for idx in range(lo, hi + 1) if (idx * grid_step) in eval_cache),
-            key=lambda w: abs(eval_cache[w][1]["flops_per_token_by_optimizer"].get(opt_key, eval_cache[w][1]["flops_per_token"]) / anchor_flops_per_token - 1),
+            key=lambda w: abs(eval_cache[w][1][cost_key].get(opt_key, eval_cache[w][1]["flops_per_token"]) / anchor_flops_per_token - 1),
         )
         cand, aud = eval_cache[best_width]
-        err = abs(aud["flops_per_token_by_optimizer"].get(opt_key, aud["flops_per_token"]) / anchor_flops_per_token - 1)
+        err = abs(aud[cost_key].get(opt_key, aud["flops_per_token"]) / anchor_flops_per_token - 1)
         return cand, aud, err
 
     primary_step = (8 if is_moe else 16) if step is None else step
@@ -109,10 +113,20 @@ def calibrate_to_anchor(
     if "optimizer_flops_by_name" in audit:
         audit_copy["optimizer_flops"] = audit["optimizer_flops_by_name"][opt_key]
         audit_copy["theory_flops"] = audit["forward_flops"] + audit["backward_flops"] + audit_copy["optimizer_flops"]
-    audit_copy["flops_per_token"] = audit["flops_per_token_by_optimizer"].get(opt_key, audit["flops_per_token"])
+    audit_copy["flops_per_token"] = audit["flops_per_token_by_optimizer"][opt_key]
+    audit_copy["executed_reference_flops_per_token"] = audit_copy["flops_per_token"]
+    if "algorithmic_flops_per_token_by_optimizer" in audit:
+        audit_copy["algorithmic_flops_per_token"] = audit["algorithmic_flops_per_token_by_optimizer"][opt_key]
+    audit_copy["cost_basis"] = cost_mode
+    audit_copy["calibration_flops_per_token"] = audit[cost_key][opt_key]
     lo_px = math.ceil(config.d_model * eff_min / primary_step) * primary_step
     hi_px = math.floor(config.d_model * eff_max / primary_step) * primary_step
     return candidate, dict(
+        cost_basis=cost_mode,
+        params_dense_equiv=audit_copy.get("params_dense_equiv"),
+        effective_depth=audit_copy.get("effective_depth"),
+        dense_equiv_param_ratio=(audit_copy["params_dense_equiv"] / max(1, audit_copy["params_active"])
+                                 if audit_copy.get("params_dense_equiv") is not None and audit_copy.get("params_active") is not None else None),
         matched=error <= tolerance,
         rel_error=error,
         tolerance=tolerance,
@@ -147,7 +161,7 @@ def admit_config(
         reasons.append("Anchor FLOPs must be finite and positive")
     else:
         try:
-            step_tokens = optimizer_step_tokens
+            step_tokens = protocol.global_batch_tokens if optimizer_step_tokens is None else optimizer_step_tokens
             audit = audit_model_cost(
                 config,
                 seq_len=protocol.seq_len,
@@ -183,17 +197,19 @@ def calibrate_triple_aligned(
     min_mult: float | None = None,
     max_mult: float | None = None,
     optimizer: str = "muon_hybrid",
+    cost_mode: Literal["executed", "algorithmic"] = "executed",
 ) -> tuple[LMConfig, dict[str, Any]]:
     """Calibrate compute to anchor and report SMELT triple-alignment gaps (FLOPs, Params, Cache)."""
     calibrated, cal_info = calibrate_to_anchor(
         config,
-        anchor_audit["flops_per_token"],
+        anchor_audit["algorithmic_flops_per_token" if cost_mode == "algorithmic" else "flops_per_token"],
         tolerance=tolerance,
         optimizer_step_tokens=optimizer_step_tokens or anchor_audit.get("optimizer_step_tokens"),
         step=step,
         min_mult=min_mult,
         max_mult=max_mult,
         optimizer=optimizer,
+        **({"cost_mode": cost_mode} if cost_mode != "executed" else {}),
     )
     cand_audit = cal_info["audit"]
     anchor_active = max(1, int(anchor_audit.get("params_active", anchor_audit.get("params_total", 1))))
@@ -202,12 +218,22 @@ def calibrate_triple_aligned(
     cand_cache = int(cand_audit.get("kv_or_state_bytes_per_token", 0)) * int(cand_audit.get("seq_len", calibrated.seq_len)) + int(cand_audit.get("fixed_state_bytes", 0))
     param_ratio = cand_active / anchor_active
     cache_ratio = cand_cache / max(1, anchor_cache)
-    return calibrated, {
-        **cal_info,
-        "triple_alignment": {
-            "flops_rel_err": cal_info["rel_error"],
-            "active_param_ratio": param_ratio,
-            "cache_bytes_ratio": cache_ratio,
-            "triple_aligned": cal_info["matched"] and abs(param_ratio - 1.0) <= 0.15 and cache_ratio <= 1.25,
-        },
+    alignment = {
+        "flops_rel_err": cal_info["rel_error"],
+        "active_param_ratio": param_ratio,
+        "cache_bytes_ratio": cache_ratio,
+        "triple_aligned": cal_info["matched"] and abs(param_ratio - 1.0) <= 0.15 and cache_ratio <= 1.25,
     }
+    # Older calibration providers expose only the original alignment metrics.
+    # Include extended metadata when the provider declares its cost basis.
+    if "cost_basis" in cal_info:
+        candidate_dense = cand_audit.get("params_dense_equiv")
+        anchor_dense = anchor_audit.get("params_dense_equiv")
+        alignment.update(
+            cost_basis=cal_info["cost_basis"],
+            params_dense_equiv=candidate_dense,
+            effective_depth=cand_audit.get("effective_depth"),
+            dense_equiv_param_ratio=(candidate_dense / max(1, anchor_dense)
+                                     if candidate_dense is not None and anchor_dense is not None else None),
+        )
+    return calibrated, {**cal_info, "triple_alignment": alignment}

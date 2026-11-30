@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
+import { spawnSync } from 'node:child_process';
 import {
   parseArenaCards,
   parseBenchmarkData,
@@ -19,15 +20,17 @@ test('benchmark_data, research_atlas, t3_scaling, and arena_cards satisfy strict
   const arena = parseArenaCards(readJson('arena_cards.json'));
 
   assert.equal(benchmark.isoflop.tier, 'T0');
-  assert.equal(benchmark.isoflop.results.length, 14);
+  assert.equal(benchmark.isoflop.results.length, 22);
   assert.ok(benchmark.isoflop.results.every((r) => r.admitted));
 
-  assert.equal(atlas.preset_count, 129);
-  assert.equal(atlas.presets.length, 129);
+  assert.equal(atlas.preset_count, 143);
+  assert.equal(atlas.presets.length, 143);
   assert.equal(atlas.plugin_count, 8);
   assert.equal(atlas.landscape.optimizer_count, 19);
-  assert.equal(benchmark.conjectures.lab_count, 24);
+  assert.equal(benchmark.conjectures.lab_count, 30);
   assert.equal(atlas.landscape.rule_count, 31);
+  assert.equal(Object.keys(benchmark.ablations.suites).length, 14);
+  assert.equal(benchmark.vertical_tracks.gym_demo.smoke_passed, true);
 
   assert.equal(t3.tier, 'T3');
   assert.equal(t3.cells.length, 16);
@@ -36,9 +39,12 @@ test('benchmark_data, research_atlas, t3_scaling, and arena_cards satisfy strict
   assert.ok(arena.length >= 2);
 });
 
-test('exported observatory data contains zero local paths or forbidden internal strings', () => {
-  for (const name of ['benchmark_data.json', 'research_atlas.json', 't3_scaling.json', 'arena_cards.json']) {
-    const raw = fs.readFileSync(path.join(ROOT, 'src/data', name), 'utf8');
-    assert.equal(/\/Users\/|\bFLA\b|flash-linear-attention|WeChat|微信|群聊|日报|修内科|SuSun/.test(raw), false, name);
-  }
+test('exported observatory data passes the shared public hygiene policy', () => {
+  const result = spawnSync('python3', ['-c',
+    'import json, runpy, sys; report = runpy.run_path("lmhub/checks/public.py")["check_public_repo"](); print(json.dumps(report)); sys.exit(not report["passed"])',
+  ], {
+    cwd: path.resolve(ROOT, '..'), encoding: 'utf8',
+    env: { ...process.env, OMP_NUM_THREADS: '1' },
+  });
+  assert.equal(result.status, 0, result.stdout + result.stderr);
 });

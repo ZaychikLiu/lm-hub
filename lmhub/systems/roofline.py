@@ -39,11 +39,16 @@ def analyze_roofline(
     seq_len: int, batch_size: int = 1, weight_bytes: float = 2.0,
     kv_bytes: float = 2.0, precision: str = "bf16", kv_lora_rank: int = 512,
     rope_head_dim: int = 64,
+    *, params_unique_active_b: float | None = None,
+    params_compute_active_b: float | None = None,
+    loop_repeats: int = 1, num_experts: int = 1, top_k: int = 1,
+    expert_fraction: float = 0.0,
 ) -> dict[str, Any]:
     """Estimate prefill/decode FLOPs, traffic and latency on one accelerator.
 
-    ``params_active_b`` controls touched weights; total parameters control HBM
-    residency. No MoE expert-union assumption can be inferred from this API.
+    ``params_active_b`` remains the default compute-active parameter count.
+    Unique active weights control traffic; repeated applications control FLOPs.
+    Expert traffic assumes independent uniform routing across batch and passes.
     Prefill uses causal attention and no quadratic attention-matrix HBM writes
     (FlashAttention assumption). Decode reads KV once and reads/writes FP32
     recurrent state. Quantization/dequantization and launch overhead are omitted.
@@ -61,21 +66,32 @@ def analyze_roofline(
             raise ValueError(f"{name} must be a positive integer")
     if not isinstance(rope_head_dim, int) or rope_head_dim < 0:
         raise ValueError("rope_head_dim must be a nonnegative integer")
-    if params_active_b > params_total_b or n_heads % n_kv_heads:
-        raise ValueError("active parameters must not exceed total; KV heads must divide query heads")
+    if n_heads % n_kv_heads:
+        raise ValueError("KV heads must divide query heads")
+    for name, value in (("loop_repeats", loop_repeats), ("num_experts", num_experts), ("top_k", top_k)):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ValueError(f"{name} must be a positive integer")
+    if top_k > num_experts or not 0 <= expert_fraction <= 1:
+        raise ValueError("Invalid expert routing proportions")
+    unique = min(params_active_b, params_total_b) if params_unique_active_b is None else params_unique_active_b
+    compute = params_active_b if params_compute_active_b is None else params_compute_active_b
+    if not all(math.isfinite(v) and v > 0 for v in (unique, compute)) or unique > params_total_b:
+        raise ValueError("Unique active parameters must be positive and fit total parameters")
     hw = HARDWARE_CATALOG[hw_id]
     peaks = {"bf16": hw.bf16_tflops, "fp16": hw.bf16_tflops,
              "fp8": hw.fp8_tflops, "fp4": hw.fp4_tflops}
     if precision not in peaks or not peaks[precision]:
         raise ValueError(f"Unsupported precision {precision!r} for {hw_id}")
     profile = ArchMemoryProfile(
-        arch_name=arch, n_layers=n_layers, d_model=n_heads * head_dim,
+        arch_name=arch, n_layers=n_layers, loop_repeats=loop_repeats, d_model=n_heads * head_dim,
         n_heads=n_heads, n_kv_heads=n_kv_heads, head_dim=head_dim,
         kv_lora_rank=kv_lora_rank, rope_head_dim=rope_head_dim,
         window_size=4096, kv_bytes_per_elem=kv_bytes,
     )
     cache = compute_cache_bytes(profile, seq_len, batch_size)
-    full, linear, window = _layer_counts(arch, n_layers)
+    count_arch = "hybrid_3_1_kda_mla" if arch == "Hybrid KDA+MLA Looped-MoE" else arch
+    full, linear, window = _layer_counts(count_arch, n_layers)
+    full, linear, window = (v * loop_repeats for v in (full, linear, window))
     s, b, h, d = seq_len, batch_size, n_heads, head_dim
     w = min(s, profile.window_size)
     # Sum min(position, window) over positions 1..S.
@@ -83,14 +99,19 @@ def analyze_roofline(
     causal_pairs = s * (s + 1) / 2
     prefill_attn = 4 * b * h * d * (full * causal_pairs + window * window_pairs)
     prefill_linear = 8 * b * linear * h * d * d * s
-    dense_prefill = 2 * params_active_b * 1e9 * b * s
+    dense_prefill = 2 * compute * 1e9 * b * s
     prefill_flops = dense_prefill + prefill_attn + prefill_linear
     # Absorbed MLA decode scores and values operate in the latent dimension.
-    decode_dim = kv_lora_rank + rope_head_dim if arch in {"mla", "hybrid_3_1_kda_mla"} else d
-    decode_flops = (2 * params_active_b * 1e9 * b
+    decode_dim = kv_lora_rank + rope_head_dim if arch in {"mla", "hybrid_3_1_kda_mla", "Hybrid KDA+MLA Looped-MoE"} else d
+    decode_flops = (2 * compute * 1e9 * b
                     + 4 * b * h * decode_dim * (full * s + window * w)
                     + 8 * b * linear * h * d * d)
-    weights = params_active_b * 1e9 * weight_bytes
+    expert_union = num_experts * (1 - (1 - top_k / num_experts) ** (batch_size * loop_repeats))
+    touched = unique * (1 - expert_fraction) + params_total_b * expert_fraction * expert_union / num_experts
+    unique_weights = touched * 1e9 * weight_bytes
+    l2_resident = unique_weights <= hw.l2_cache_mb * 1e6
+    # Resident weights are fetched once; larger working sets are reread per pass.
+    weights = unique_weights if l2_resident else unique_weights * loop_repeats
     state_traffic = 2 * cache["recurrent_state_bytes"]
     kv_traffic = cache["kv_bytes"]
     # New-token writes are counted separately from the cached prefix read.
@@ -100,7 +121,7 @@ def analyze_roofline(
     activation_io = 4 * b * s * n_layers * h * d * weight_bytes
     prefill_traffic = weights + cache["total_bytes"] + activation_io
     efficiency = ((_FULL_EFFICIENCY * (full + window)
-                   + _LINEAR_EFFICIENCY * linear) / n_layers)
+                   + _LINEAR_EFFICIENCY * linear) / (n_layers * loop_repeats))
     peak = peaks[precision] * efficiency * 1e12
     bw = hw.hbm_bw_tb_s * 1e12
     sfu_rate = hw.bf16_tflops * 1e12 * _SFU_TO_BF16_RATIO
@@ -141,6 +162,9 @@ def analyze_roofline(
         "gqa_group_ratio": ratio, "gqa_tensor_core_eligible": ratio >= 8,
         "prefill_flops": prefill_flops, "decode_flops": decode_flops,
         "prefill_hbm_bytes": prefill_traffic, "decode_hbm_bytes": decode_traffic,
+        "params_unique_active_b": unique, "params_compute_active_b": compute,
+        "expert_union": expert_union, "loop_weight_regime": "L2" if l2_resident else "HBM",
+        "unique_weight_read_bytes": unique_weights,
         "weight_read_bytes": weights, "kv_read_bytes": kv_traffic,
         "state_read_write_bytes": state_traffic,
         "fits_in_hbm": resident_bytes <= hw.memory_gb * 1e9,

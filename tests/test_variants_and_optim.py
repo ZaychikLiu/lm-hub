@@ -311,7 +311,7 @@ def test_model_carving_gate_and_l1_gradients(residual):
     model = ModularLM(tiny(carving_gates=True, carving_l1_coef=.03, residual=residual))
     ids = torch.arange(14).reshape(2, 7)
     for block in model.blocks:
-        torch.testing.assert_close(block.carving_weights, torch.ones(2))
+        torch.testing.assert_close(block.carving_weights, torch.full((2,), 0.95))
         with torch.no_grad():
             block.carving_weights.copy_(torch.tensor([.25, .75]))
     result = model(ids, ids.roll(-1, -1))
@@ -419,8 +419,8 @@ def test_tbptl_recursive_prelude_and_coda_follow_actual_plan(residual):
     for handle in handles:
         handle.remove()
     assert len(activations) == len(plan)
-    for (_, step), activation in zip(plan, activations):
-        if step < 2:
+    for (layer, step), activation in zip(plan, activations):
+        if step < 2 and layer >= model.config.loop_prelude_layers:
             assert activation.grad is None
         else:
             assert activation.grad is not None and activation.grad.abs().sum() > 0

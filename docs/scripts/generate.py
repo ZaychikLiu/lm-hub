@@ -364,7 +364,12 @@ def readme_zoo_block(atlas: dict, *, zh: bool) -> str:
     for p in atlas["presets"]:
         by_family.setdefault(p["family"], []).append(p)
 
-    header = "| 家族 | 数量 | 代表预设（全部 129 项完整清单元于文档） |" if zh else "| Family | Count | Representative Presets (all 129 in Docs) |"
+    n_presets = len(atlas["presets"])
+    header = (
+        f"| 家族 | 数量 | 代表预设（全部 {n_presets} 项完整清单元于文档） |"
+        if zh
+        else f"| Family | Count | Representative Presets (all {n_presets} in Docs) |"
+    )
     rows = [header, "|---|---:|---|"]
     for fam in FAMILY_ORDER:
         items = by_family.get(fam, [])

@@ -2,7 +2,7 @@
 
 <a href="https://zaychikliu.github.io/lm-hub/"><img src="assets/banner.svg" alt="LM Hub: 等算力大模型架构、缩放律与系统观测台" width="100%"></a>
 
-<h3>等算力对齐的开源大模型架构框架、24 项数值与机制验证实验室、<br>T3 规模扩展阶梯、HMAC 签名研究 Gym 与交互式观测台</h3>
+<h3>等算力对齐的开源大模型架构框架、30 项数值与机制验证实验室、<br>T3 规模扩展阶梯、HMAC 签名研究 Gym 与交互式观测台</h3>
 
 <p>
 <a href="https://zaychikliu.github.io/lm-hub/"><img alt="观测台" src="https://img.shields.io/badge/%E4%BA%A4%E4%BA%92%E5%BC%8F%E8%A7%82%E6%B5%8B%E5%8F%B0-live-526B85?style=for-the-badge&amp;labelColor=EEF4F9" height="32"></a>&nbsp;
@@ -12,9 +12,9 @@
 
 <p>
 <a href="https://github.com/ZaychikLiu/lm-hub/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/badge/CI-verified-3F6F65?style=flat" height="20"></a>&thinsp;
-<a href="https://zaychikliu.github.io/lm-hub/#leaderboard"><img alt="排行榜" src="https://img.shields.io/badge/T0%20%E6%8E%92%E8%A1%8C%E6%A6%9C-14%20%E6%9D%A1%E8%BF%90%E8%A1%8C-526B85?style=flat" height="20"></a>&thinsp;
-<img alt="架构预设" src="https://img.shields.io/badge/%E6%9E%B6%E6%9E%84%E9%A2%84%E8%AE%BE-129%20%E4%B8%AA%20%C2%B7%2010%20%E5%A4%A7%E5%AE%B6%E6%97%8F-74638C?style=flat" height="20">&thinsp;
-<img alt="验证实验" src="https://img.shields.io/badge/%E9%AA%8C%E8%AF%81%E5%AE%9E%E9%AA%8C%E5%AE%A4-24-965C66?style=flat" height="20">&thinsp;
+<a href="https://zaychikliu.github.io/lm-hub/#leaderboard"><img alt="排行榜" src="https://img.shields.io/badge/T0%20%E6%8E%92%E8%A1%8C%E6%A6%9C-22%20%E6%9D%A1%E8%BF%90%E8%A1%8C-526B85?style=flat" height="20"></a>&thinsp;
+<img alt="架构预设" src="https://img.shields.io/badge/%E6%9E%B6%E6%9E%84%E9%A2%84%E8%AE%BE-143%20%E4%B8%AA%20%C2%B7%2010%20%E5%A4%A7%E5%AE%B6%E6%97%8F-74638C?style=flat" height="20">&thinsp;
+<img alt="验证实验" src="https://img.shields.io/badge/%E9%AA%8C%E8%AF%81%E5%AE%9E%E9%AA%8C%E5%AE%A4-30-965C66?style=flat" height="20">&thinsp;
 <img alt="Python 3.10–3.13" src="https://img.shields.io/badge/Python-3.10--3.13-A4CBEB?style=flat&amp;logo=python&amp;logoColor=345B86" height="20">&thinsp;
 <img alt="PyTorch" src="https://img.shields.io/badge/PyTorch-%E2%89%A52.5-F4AF98?style=flat&amp;logo=pytorch&amp;logoColor=9D4436" height="20">&thinsp;
 <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/License-MIT-E3D7F4?style=flat" height="20"></a>&thinsp;
@@ -23,13 +23,13 @@
 
 </div>
 
-**固定训练预算下，语言模型应当如何分配每一分计算？** LM Hub 提供统一的五轴模块化外壳（`ModularLM`）、基于 `FakeTensorMode` 的零权重分配 FLOPs 审计（覆盖 19 种优化器）、24 项可复现数值与机理验证实验室、开放认领的 16 单元 `T3`（`10²⁰` FLOPs）扩展规格、面向自主 Agent 的 HMAC 签名研究 Gym 以及双语交互式观测台。
+**固定训练预算下，语言模型应当如何分配每一分计算？** LM Hub 提供统一的五轴模块化外壳（`ModularLM`）、基于 `FakeTensorMode` 的零权重分配 FLOPs 审计（覆盖 19 种优化器）、30 项可复现数值与机理验证实验室、开放认领的 16 单元 `T3`（`10²⁰` FLOPs）扩展规格、面向自主 Agent 的 HMAC 签名研究 Gym 以及双语交互式观测台。
 
 ## 核心亮点
 
-- **10 大家族共 129 个规范预设 + 8 个即插即用 `method.json` 插件**：覆盖稠密基线、线性注意力与状态空间、稀疏块注意力、混合架构、KV 高效潜在压缩、循环深度、多流残差、MoE 路由、外部关联记忆及位置/修饰算子（支持通过 `LMHUB_METHOD_PATHS` 外部扩展）。
-- **等算力公平契约（预检 `±1%`、累计 `±2%`）**：支持前向/反向/优化器全链路理论算力追踪，同步披露总参数、激活参数、有效参数与 KV/状态字节数，强约束 FP32 分块与递归前向误差 `< 1e-4`，并采集 14 项数值健康指标。
-- **24 个确定性验证实验室与 10 组受控消融矩阵**：涵盖 Householder $\beta < 2$ 稳定性上界、V 量化因果泄露、Expert-Choice 与双向 DLM 对比、`QKVO-RoPE` 旋转位置、角学习率对齐、RoPE 斜线丢弃、`Model Carving` 与 DLM/RLVR 垂直赛道。
+- **10 大家族共 143 个规范预设 + 8 个即插即用 `method.json` 插件**：覆盖稠密基线、线性注意力与状态空间、稀疏块注意力、混合架构、KV 高效潜在压缩、循环深度、Looped-MoE 与跨轴前沿组合、多流残差、MoE 路由、外部关联记忆及位置/修饰算子（支持通过 `LMHUB_METHOD_PATHS` 外部扩展）。
+- **等算力公平契约（预检 `±1%`、累计 `±2%`）**：同步披露 `algorithmic_top_k` 与 `executed_reference` 双口径 FLOPs、总参数 / 激活参数 / 稠密等效参数 / 有效展开深度与 KV/状态字节数，强约束 FP32 分块与递归前向误差 `< 1e-4`，并采集 14 项数值健康指标。
+- **30 个确定性验证实验室与 14 组受控消融矩阵**：涵盖 Looped-MoE 步级路由分化与坍缩、KV 增强幂等性、残差通道深度稳定性、Householder $\beta < 2$ 稳定性上界、V 量化因果泄露、Expert-Choice 与双向 DLM 对比、`QKVO-RoPE` 旋转位置、角学习率对齐、`Model Carving` 与 DLM/RLVR 垂直赛道。
 - **16 格 `T3`（`10²⁰` FLOPs）规模扩展计划与 10 核 GPU Roofline**：内含 12 种架构长上下文 KV 显存墙、Prefill/Decode 拐点、P/D 分离、MoE 投机解码并集膨胀与 3D+ 并行显存切分器。
 - **竞技场披露卡（`L0–L3`）与签名 Gym（`lmhub/gym/`）**：配备 `BudgetLedger` 预算锁、AST 静态安检、子进程/Linux `bwrap` 隔离执行与 HMAC-SHA256 防篡改凭据。
 
@@ -37,7 +37,7 @@
 
 <a href="https://zaychikliu.github.io/lm-hub/"><img src="assets/observatory-preview.png" alt="LM Hub 观测台总览" width="100%"></a>
 
-访问 **[zaychikliu.github.io/lm-hub](https://zaychikliu.github.io/lm-hub/)** 查看训练曲线、同步步进排行榜、24 项实验室详情、竞技场披露卡、五轴组合器与结构图谱，并可在 **[中文文档站](https://zaychikliu.github.io/lm-hub/docs/zh-cn/)** 查阅完整规范。
+访问 **[zaychikliu.github.io/lm-hub](https://zaychikliu.github.io/lm-hub/)** 查看训练曲线、同步步进排行榜、30 项实验室详情、竞技场披露卡、五轴组合器与结构图谱，并可在 **[中文文档站](https://zaychikliu.github.io/lm-hub/docs/zh-cn/)** 查阅完整规范。
 
 ## 基准结果（T0 微型参考套）
 
@@ -48,20 +48,28 @@
 
 | 排名 | 预设 | 家族 | Val BPB ↓ | Δ BPB | MQAR ↑ | 归纳 ↑ | 激活参数 |
 |---:|---|---|---:|---:|---:|---:|---:|
-| 1 | `engram_gqa` | `memory` | 2.944 | -0.177 | 3.1% | 4.7% | 55,812 |
-| 2 | `yoco` | `kv_friendly` | 3.009 | -0.112 | 20.3% | 12.5% | 49,380 |
-| 3 | `dense_mha` | `baseline` | 3.113 | -0.008 | 15.6% | 9.4% | 46,564 |
-| 4 | `mhc` | `residual` | 3.120 | -0.001 | 4.7% | 12.5% | 38,052 |
-| 5 | `dense_gqa` | `baseline` | 3.121 | +0.000 | 10.9% | 6.2% | 47,460 |
-| 6 | `block_attnres` | `residual` | 3.135 | +0.013 | 17.2% | 20.3% | 45,036 |
-| 7 | `moe_aux_free` | `moe` | 3.209 | +0.088 | 3.1% | 6.2% | 26,212 |
-| 8 | `dsa` | `sparse` | 3.352 | +0.231 | 10.9% | 15.6% | 31,860 |
-| 9 | `mla` | `kv_friendly` | 3.489 | +0.368 | 0.0% | 14.1% | 38,400 |
-| 10 | `loop_prc` | `looped` | 3.526 | +0.405 | 1.6% | 17.2% | 24,484 |
-| 11 | `hybrid_kda_mla_3_1` | `hybrid` | 3.577 | +0.456 | 1.6% | 6.2% | 51,804 |
-| 12 | `deltanet` | `linear` | 3.751 | +0.630 | 9.4% | 3.1% | 60,400 |
-| 13 | `kda` | `linear` | 4.063 | +0.942 | 9.4% | 0.0% | 56,144 |
-| 14 | `gdn` | `linear` | 4.138 | +1.017 | 3.1% | 0.0% | 58,096 |
+| 1 | `engram_gqa` | `memory` | 2.944 | -0.177 | 3.1% | 4.7% | 55,808 |
+| 2 | `yoco` | `kv_friendly` | 3.009 | -0.112 | 20.3% | 12.5% | 49,376 |
+| 3 | `moe_aux_free` | `moe` | 3.096 | -0.025 | 18.8% | 15.6% | 40,032 |
+| 4 | `dense_mha` | `baseline` | 3.113 | -0.008 | 15.6% | 9.4% | 46,560 |
+| 5 | `mhc` | `residual` | 3.120 | -0.001 | 4.7% | 12.5% | 38,048 |
+| 6 | `dense_gqa` | `baseline` | 3.121 | +0.000 | 10.9% | 6.2% | 47,456 |
+| 7 | `block_attnres` | `residual` | 3.135 | +0.013 | 17.2% | 20.3% | 45,032 |
+| 8 | `loop_attnres_moe` | `looped` | 3.262 | +0.141 | 17.2% | 26.6% | 20,908 |
+| 9 | `loop_engram_moe` | `looped` | 3.308 | +0.187 | 3.1% | 1.6% | 33,168 |
+| 10 | `loop_prc` | `looped` | 3.368 | +0.247 | 7.8% | 12.5% | 24,480 |
+| 11 | `loop_prc_moe` | `looped` | 3.396 | +0.275 | 18.8% | 7.8% | 22,816 |
+| 12 | `loop_latent_moe` | `looped` | 3.406 | +0.285 | 0.0% | 20.3% | 23,456 |
+| 13 | `loop_loom_moe` | `looped` | 3.477 | +0.356 | 0.0% | 4.7% | 23,968 |
+| 14 | `mla` | `kv_friendly` | 3.489 | +0.368 | 0.0% | 14.1% | 38,400 |
+| 15 | `loop_hybrid_kda_mla_moe` | `looped` | 3.513 | +0.392 | 18.8% | 10.9% | 26,244 |
+| 16 | `dsa` | `sparse` | 3.521 | +0.400 | 18.8% | 6.2% | 31,600 |
+| 17 | `t3_looped_moe` | `looped` | 3.561 | +0.440 | 0.0% | 20.3% | 27,288 |
+| 18 | `loop_foil` | `looped` | 3.626 | +0.505 | 0.0% | 21.9% | 10,128 |
+| 19 | `hybrid_kda_mla_3_1` | `hybrid` | 3.669 | +0.548 | 4.7% | 3.1% | 54,492 |
+| 20 | `deltanet` | `linear` | 3.751 | +0.630 | 9.4% | 3.1% | 60,400 |
+| 21 | `kda` | `linear` | 4.063 | +0.942 | 9.4% | 0.0% | 56,144 |
+| 22 | `gdn` | `linear` | 4.138 | +1.017 | 3.1% | 0.0% | 58,096 |
 
 [查看完整排行榜文档](https://zaychikliu.github.io/lm-hub/docs/zh-cn/results/leaderboard/) · [在观测台交互回放](https://zaychikliu.github.io/lm-hub/#leaderboard)
 <!-- /generated:leaderboard -->
@@ -124,27 +132,27 @@ bash launch/train_fsdp2.sh --preset gdn --output runs/fsdp_gdn --resume auto
 sbatch launch/slurm.sbatch
 ```
 
-## 模型库（10 大家族共 129 个预设）
+## 模型库（10 大家族共 143 个预设）
 
 <details open>
 <summary><b>按家族浏览架构清单</b></summary>
 
 <!-- generated:model-zoo -->
-| 家族 | 数量 | 代表预设（全部 129 项完整清单元于文档） |
+| 家族 | 数量 | 代表预设（全部 143 项完整清单元于文档） |
 |---|---:|---|
 | <img src="https://img.shields.io/badge/稠密基线-5E6268?style=flat-square" alt="稠密基线"> | 4 | `dense_gqa` · `dense_mha` · `dense_full` · `mha_no_ve` |
 | <img src="https://img.shields.io/badge/线性%20/%20状态空间-416590?style=flat-square" alt="线性 / 状态空间"> | 29 | `gdn` · `kda` · `deltanet` · `gla` · `mamba2` · `retnet` · (+23) |
 | <img src="https://img.shields.io/badge/稀疏注意力-935661?style=flat-square" alt="稀疏注意力"> | 6 | `dsa` · `nsa` · `moba` · `qsa` · `seer` · `cobs_sparse` |
 | <img src="https://img.shields.io/badge/混合架构-A85C49?style=flat-square" alt="混合架构"> | 9 | `hybrid_kda_mla_3_1` · `hybrid_gdn_full_3_1` · `deltanet_hybrid` · `gdn_hybrid_swa` · `qsa_hybrid` · `moba_hybrid` · (+3) |
 | <img src="https://img.shields.io/badge/KV%20高效-3F6F65?style=flat-square" alt="KV 高效"> | 10 | `mla` · `yoco` · `yoco_pp` · `dense_mqa` · `mla_nope` · `mla_qknorm` · (+4) |
-| <img src="https://img.shields.io/badge/循环深度-6F5D88?style=flat-square" alt="循环深度"> | 15 | `loop_prc` · `loop_ouro` · `loop_mor` · `loop_deeploop` · `t3_looped_moe` · `loop_fixed_recursive` · (+9) |
+| <img src="https://img.shields.io/badge/循环深度-6F5D88?style=flat-square" alt="循环深度"> | 28 | `loop_prc` · `loop_ouro` · `loop_mor` · `loop_deeploop` · `t3_looped_moe` · `loop_fixed_recursive` · (+22) |
 | <img src="https://img.shields.io/badge/残差通道-2F3C62?style=flat-square" alt="残差通道"> | 20 | `hc` · `mhc` · `attnres` · `block_attnres` · `residual_standard` · `simplehc` · (+14) |
-| <img src="https://img.shields.io/badge/混合专家-52598C?style=flat-square" alt="混合专家"> | 8 | `moe_aux_free` · `latent_moe` · `moe_hash` · `moe_quantile` · `moe_mqb` · `moe_zero_top_p` · (+2) |
+| <img src="https://img.shields.io/badge/混合专家-52598C?style=flat-square" alt="混合专家"> | 9 | `moe_aux_free` · `latent_moe` · `moe_hash` · `moe_quantile` · `moe_mqb` · `moe_zero_top_p` · (+3) |
 | <img src="https://img.shields.io/badge/外部记忆-8F5E38?style=flat-square" alt="外部记忆"> | 9 | `engram_gqa` · `memory_attn_gqa` · `xgram_gqa` · `pkm_gqa` · `ple_stem_gqa` · `cartridge_gqa` · (+3) |
 | <img src="https://img.shields.io/badge/位置与修饰算子-84621C?style=flat-square" alt="位置与修饰算子"> | 19 | `dense_sssl` · `swa` · `fox` · `fix` · `wall_attn` · `multimax` · (+13) |
 <!-- /generated:model-zoo -->
 
-完整 129 项预设的五轴配置、论文编号、算力账本与工程边界见[中文模型库文档](https://zaychikliu.github.io/lm-hub/docs/zh-cn/methods/zoo/)及[交互图谱](https://zaychikliu.github.io/lm-hub/#atlas)。
+完整 143 项预设的五轴配置、论文编号、算力账本与工程边界见[中文模型库文档](https://zaychikliu.github.io/lm-hub/docs/zh-cn/methods/zoo/)及[交互图谱](https://zaychikliu.github.io/lm-hub/#atlas)。
 
 </details>
 

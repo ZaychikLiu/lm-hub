@@ -94,7 +94,9 @@ def test_calibration_rejects_invalid_anchor(anchor):
 
 def test_admission_accepts_verified_matching_cost(dense_cost):
     protocol = Protocol("test", "1", 3, 16, 6, 60)
-    verdict = admit_config(tiny(), dense_cost["flops_per_token"], protocol)
+    anchor = audit_model_cost(tiny(), optimizer_step_tokens=protocol.global_batch_tokens)
+    verdict = admit_config(tiny(), anchor["flops_per_token"], protocol)
+    assert verdict["audit"]["optimizer_step_tokens"] == protocol.global_batch_tokens
     assert verdict["admitted"] and verdict["reasons"] == []
 
 
@@ -119,13 +121,13 @@ def test_admission_fails_closed(failure, dense_cost, monkeypatch):
 
     def trace(*args, **kwargs):
         if failure == "exception":
-            raise RuntimeError("backend /Users/private/person/model.pt")
+            raise RuntimeError("backend /home/private/person/model.pt")
         return cost
 
     monkeypatch.setattr(module, "audit_model_cost", trace)
     verdict = admit_config(tiny(), anchor, protocol)
     assert not verdict["admitted"] and verdict["reasons"]
-    assert "/Users/" not in json.dumps(verdict)
+    assert "/home/" not in json.dumps(verdict)
 
 
 def test_source_hash_ignores_documentation_formatting_and_path(tmp_path):
@@ -144,12 +146,12 @@ def test_run_audit_redacts_paths_and_host_identity(monkeypatch, dense_cost):
     monkeypatch.setattr(module.getpass, "getuser", lambda: "private-person")
     monkeypatch.setattr(module.socket, "gethostname", lambda: "secret-host.local")
     metrics = {"loss": 1.25, "hostname": "secret-host.local", "nested": {
-        "message": "private-person on secret-host.local opened /Users/private-person/run.pt",
+        "message": "private-person on secret-host.local opened /home/private-person/run.pt",
         "file": Path("/tmp/private/run.pt"), "windows": "C:\\private\\model.pt",
         "nonfinite": float("inf"), "cwd": "/private/work"}}
     record = build_run_audit(tiny(), PROTOCOLS["local-micro-v1"], dense_cost, metrics)
     encoded = json.dumps(record, allow_nan=False)
-    for secret in ("/Users/", "/tmp/", "/private/", "C:\\", "private-person", "secret-host"):
+    for secret in ("/home/", "/tmp/", "/private/", "C:\\", "private-person", "secret-host"):
         assert secret not in encoded
     assert "hostname" not in record["metrics"]
     assert record["metrics"]["loss"] == 1.25

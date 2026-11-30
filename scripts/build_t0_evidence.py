@@ -1,7 +1,15 @@
-"""Build initial public evidence from committed benchmark rows and live cost proofs."""
+"""Refresh sealed T0 evidence from measured benchmark rows and live cost proofs.
+
+This explicit rebuild replaces generated snapshots; ordinary run exports remain
+append-only. A previous snapshot must have a valid seal before replacement.
+"""
 import json
+import sys
 from pathlib import Path
 from dataclasses import asdict, replace
+
+# Direct script execution must resolve the adjacent package without installation.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from lmhub.audit_run import digest, stable_cost
 from lmhub.export_run import sealed
 from lmhub.experiments.runner import DEFAULT_PRESETS, _config
@@ -16,11 +24,19 @@ def write(path, item):
  encoded=json.dumps(sealed(item),indent=2,sort_keys=True,allow_nan=False)+'\n'
  if p.exists() and p.read_text()==encoded:
   return
- with p.open('x', encoding='utf-8') as stream:
-  stream.write(encoded)
+ if p.exists():
+  previous=json.loads(p.read_text())
+  fingerprint=previous.pop('record_fingerprint')
+  if fingerprint != digest(previous):
+   raise ValueError('Refusing to refresh an invalid evidence seal')
+ temporary=p.with_suffix(p.suffix+'.tmp')
+ temporary.write_text(encoded, encoding='utf-8')
+ temporary.replace(p)
 
 x=json.load(open('website/src/data/benchmark_data.json'))
 rows={r['preset']:r for r in x['isoflop']['results']}
+if set(rows) != set(DEFAULT_PRESETS) or not all(row['admitted'] and row['rel_flops_err'] <= .01 and row['cumulative_flops_err'] <= .02 for row in rows.values()):
+ raise ValueError('Evidence refresh requires the complete admitted shootout')
 methods=[]
 for name in dict.fromkeys((*DEFAULT_PRESETS,*discover_plugins(),'attnres_canon_abcd','loop_urm')):
  row=rows.get(name)
@@ -33,10 +49,11 @@ for name in dict.fromkeys((*DEFAULT_PRESETS,*discover_plugins(),'attnres_canon_a
  if row:
   assert row['config_fingerprint']==c.fingerprint
   assert row['protocol_fingerprint']==protocol.fingerprint
-  assert row['flops_per_token']==proof['flops_per_token']
-  m.update(method_id=name,benchmark_section='isoflop',benchmark_row_fingerprint=digest(row),metrics={k:row[k] for k in ('val_loss','val_bpb','mqar_acc','induction_acc','steps','tokens_seen','flops_per_token','training_seconds')})
+  basis='algorithmic_flops_per_token' if row['cost_basis']=='algorithmic_top_k' else 'flops_per_token'
+  assert row['flops_per_token']==proof[basis]
+  m.update(method_id=name,benchmark_section='isoflop',benchmark_row_fingerprint=digest(row),metrics={k:row[k] for k in ('val_loss','val_bpb','mqar_acc','induction_acc','steps','tokens_seen','flops_per_token','training_seconds','algorithmic_flops_per_token','executed_reference_flops_per_token','cost_basis','comparison_basis','params_dense_equiv','params_effective','effective_depth')})
  methods.append(m)
- if name in ('dense_gqa','loop_prc'):
+ if name in ('dense_gqa','loop_prc','loop_prc_moe'):
   rid='t0_'+name
   audit=dict(schema='lmhub-benchmark-audit-v1',**m,passed=True,scope='Existing exported T0 synthetic experiment; current source cost re-audit. Original runtime directory and checkpoint were not retained in this public record.',checks={'config':True,'protocol':True,'cost':True,'benchmark_metrics':True})
   audit['id']=rid
@@ -57,4 +74,34 @@ for hw, values in {'a100_80gb':(70,110,150),'h200_sxm':(180,300,420)}.items():
  for level,t in zip(('lower','central','higher'),values):
   hours=1e20/(t*1e12*3600)
   throughput[hw][level]={'effective_tflops_per_gpu':t,'gpu_hours':hours,'eight_gpu_days':hours/(8*24)}
-write('configs/scaling/t3.json',dict(schema='lmhub-t3-scaling-v1',tier='T3',training_flops=10**20,protocol='nextt-scale-2k-v1',protocol_fingerprint=PROTOCOLS['nextt-scale-2k-v1'].fingerprint,seq_len=2048,head_dim=128,budget_scope='Per cell training compute; throughput assumptions are planning estimates, not measured performance. Excludes evaluation, retries, and idle time.',throughput_assumptions=throughput,cells=[dict(id=f'{f}_L{d}',family=f,depth=d,depth_label=f'L{d}',width=64*d,head_dim=128,seq_len=2048,training_flops=10**20,status='open',planned_budgets=throughput) for f in ('dense','moe','kda-dsa','looped') for d in (16,20,28,32)]))
+bindings={
+ 'dense': 'dense_gqa',
+ 'moe': 't3_moe_relu2',
+ 'kda-dsa': 't3_hybrid_kda_dsa_moe',
+ 'looped': 't3_looped_moe',
+}
+def arch_binding(family, depth):
+ preset=bindings[family]
+ config=get_preset(preset)
+ return dict(preset=preset, mixer=config.mixer, ffn=config.ffn,
+             loop_mode=config.loop_mode, loop_repeats=config.loop_repeats,
+             stored_layers=depth, width=64*depth, head_dim=128,
+             n_heads=(64*depth)//128,
+             n_kv_heads=(64*depth)//128 if config.mixer=="mha" else config.n_kv_heads,
+             planned_effective_depth=2+(depth-2)*config.loop_repeats if config.loop_mode=="prc" else depth,
+             hybrid_global_every=config.hybrid_global_every,
+             hybrid_global_mixer=config.hybrid_global_mixer,
+             moe_num_experts=config.moe_num_experts, moe_top_k=config.moe_top_k,
+             cost_basis='algorithmic_top_k' if config.ffn in ('moe','latent_moe') else 'executed_reference',
+             calibration_status='pending_preflight',
+             note='Architecture binding only; widths and expert capacity require cost-only preflight before execution.')
+write('configs/scaling/t3.json',dict(schema='lmhub-t3-scaling-v1',tier='T3',training_flops=10**20,protocol='nextt-scale-2k-v1',protocol_fingerprint=PROTOCOLS['nextt-scale-2k-v1'].fingerprint,seq_len=2048,head_dim=128,budget_scope='Per cell training compute; throughput assumptions are planning estimates, not measured performance. Excludes evaluation, retries, and idle time.',throughput_assumptions=throughput,cells=[dict(id=f'{f}_L{d}',family=f,depth=d,depth_label=f'L{d}',width=64*d,head_dim=128,seq_len=2048,training_flops=10**20,status='open',arch_binding=arch_binding(f,d),planned_budgets=throughput) for f in ('dense','moe','kda-dsa','looped') for d in (16,20,28,32)]))
+
+# Synchronize sealed planning/card bundles without rerunning measured benchmarks.
+from lmhub.experiments.export_data import _sanitize
+site=Path('website/src/data')
+for filename, payload in (
+ ('t3_scaling.json', json.loads(Path('configs/scaling/t3.json').read_text())),
+ ('arena_cards.json', [json.loads(path.read_text()) for path in sorted(Path('results/arena').glob('*.json'))]),
+):
+ (site/filename).write_text(json.dumps(_sanitize(payload),ensure_ascii=False,separators=(',',':'),allow_nan=False)+'\n',encoding='utf-8')

@@ -145,7 +145,7 @@ class StandardAttentionMixer(nn.Module):
         self.rotary = _rope(config, self.head_dim, pe_type)
         self.out_proj = nn.Linear(self.n_heads * self.head_dim, config.d_model, bias=False)
         self.output_gate = OutputGate(config.d_model, self.n_heads, self.head_dim, config.output_gate)
-        self.value_mix_logit = nn.Parameter(torch.zeros(()))
+        self.value_mix_logit = nn.Parameter(torch.zeros(())) if config.residual == "value_residual" else None
         self.sink_bias = nn.Parameter(torch.zeros(self.n_heads)) if config.learnable_sink else None
         self.forget_proj = nn.Linear(config.d_model, self.n_heads) if mixer_type == "fox" else None
         self.q2_proj = nn.Linear(config.d_model, self.n_heads * self.head_dim, bias=False) if config.use_softdelta else None
@@ -360,6 +360,7 @@ class StandardAttentionMixer(nn.Module):
             out = self.conv_out(a.sigmoid() * self.short_conv(b.sigmoid() * c))
             return out, x.new_zeros(()), {"kv": None, "v": None, "telemetry": {}}
         q, k, v = self._project(x, shared_kv)
+        base_kv = (k, v)
         if self.value_embed is not None and token_ids is not None:
             if token_ids.shape != (x.shape[0], v.shape[-2]):
                 raise ValueError("Value embedding IDs must cover the entire KV sequence")
@@ -367,13 +368,13 @@ class StandardAttentionMixer(nn.Module):
         # Expand values before residual mixing, allowing shared GQA/MQA caches.
         v = _expand_heads(v, self.n_heads)
         if v0 is not None:
-            a = self.value_mix_logit.sigmoid()
+            a = self.value_mix_logit.sigmoid() if self.value_mix_logit is not None else 0.5
             v = (1 - a) * v + a * _value_like(v0, v)
         if v_aug is not None:
             v = v + _value_like(v_aug, v)
         out = self.output_gate(x, self._attend(x, q, k, v))
         out = self.out_proj(out.transpose(1, 2).reshape(x.shape[0], x.shape[1], -1))
-        extras = {"kv": (k, v), "v": v, "telemetry": self.last_telemetry}
+        extras = {"kv": base_kv, "v": v, "telemetry": self.last_telemetry}
         if self.mixer_type == "kv_mirror":
             extras["kv_mirror_h"] = x
         return out, x.new_zeros(()), extras
@@ -390,6 +391,7 @@ class MLAMixer(nn.Module):
         super().__init__()
         self.config, self.layer_idx, self.pe_type = config, layer_idx, pe_type
         h, d, r = config.n_heads, (getattr(config, "mla_qk_nope_dim", 0) or config.head_dim), config.rope_head_dim
+        r = 0 if pe_type == "nope" else r
         vd = getattr(config, "mla_v_head_dim", 0) or config.head_dim
         self.value_dim = vd
         self.n_heads, self.head_dim, self.rope_dim = h, d, r
@@ -417,12 +419,12 @@ class MLAMixer(nn.Module):
         cfg = self.config
         b, t, _ = x.shape
         cq = self.q_latent_norm(self.q_down(x))
-        ckv = self.kv_latent_norm(self.kv_down(x))
+        ckv = self.kv_latent_norm(self.kv_down(x)) if shared_kv is None else None
         q = _heads(self.q_up(cq), self.n_heads)
         qr = kr = None
         if self.rope_dim > 0:
             q, qr = q.split((self.head_dim, self.rope_dim), -1)
-            kr = self.k_rope(x).unsqueeze(1)
+            kr = self.k_rope(x).unsqueeze(1) if shared_kv is None else None
         if shared_kv is not None:
             # Latent cache contract: (normalized c_kv [B,S,R], rotated k_R [B,1,S,Dr]).
             ckv, kr = shared_kv
@@ -467,7 +469,14 @@ class MLAMixer(nn.Module):
                 if v0 is not None:
                     v = (v + _value_like(v0, v)) * 0.5
                 if v_aug is not None:
-                    v = v + _value_like(v_aug, v)
+                    augmentation = v_aug
+                    if augmentation.ndim == 3:
+                        augmentation = _heads(augmentation, self.n_heads)
+                    augmentation = _expand_heads(augmentation, self.n_heads)
+                    if augmentation.shape[-1] != self.value_dim:
+                        augmentation = F.pad(augmentation, (0, max(0, self.value_dim - augmentation.shape[-1])))
+                        augmentation = augmentation[..., :self.value_dim]
+                    v = v + _value_like(augmentation, v)
                 out = pd @ v.float()
             with torch.no_grad():
                 self.last_telemetry = {"max_attn_logit": _safe_float(scores.amax()),

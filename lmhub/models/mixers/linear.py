@@ -12,7 +12,7 @@ import torch.nn.functional as F
 
 from ..config import LMConfig
 from ..norms import RMSNorm
-from .modifiers import CausalShortConv1d, DynamicShortConv1d, TiedKVShortConv, _safe_float
+from .modifiers import CausalShortConv1d, DynamicShortConv1d, TiedKVShortConv, OutputGate, _safe_float
 from ..pe import RotaryEmbedding, apply_qkvo_rotary, inverse_rotary
 
 
@@ -66,6 +66,7 @@ class LinearAttentionMixer(nn.Module):
         self.v_proj = nn.Linear(config.d_model, width, bias=False)
         self.out_proj = nn.Linear(width, config.d_model, bias=False)
         self.out_norm = RMSNorm(config.head_dim, config.norm_eps)
+        self.output_gate = OutputGate(config.d_model, self.n_heads, self.head_dim, config.output_gate)
         self.beta_proj = nn.Linear(config.d_model, config.n_heads)
         channels = config.head_dim if mixer_type in {"gla", "kda", "rwkv7", "hgrn2"} else 1
         self.decay_proj = nn.Linear(config.d_model, config.n_heads * channels)
@@ -156,60 +157,27 @@ class LinearAttentionMixer(nn.Module):
         rotated = torch.stack((c * a - s * b, s * a + c * b), -2).flatten(-3, -2)
         return torch.cat((rotated, state[..., 2 * pairs:, :]), -2)
 
-    def _affine_scan(self, q, transitions, writes, mode):
-        """Independent sequential and chunk response-product references.
+    def _affine_scan(self, q, keys, rates, values, mode, *, append=None):
+        """Apply rank-one affine transitions in O(T * rank * D * V).
 
-        transitions: B,H,T,D,D; writes: B,H,T,D,V. This deliberately
-        materializes transitions for verification, not a fused training kernel.
+        Both execution modes carry the same exact state across chunk boundaries.
+        Keys have shape B,H,T,rank,D; values have shape B,H,T,V.
         """
         b, h, t, d = q.shape
-        state = q.new_zeros(b, h, d, writes.shape[-1])
+        state = q.new_zeros(b, h, d, values.shape[-1])
         outputs = []
-        if mode == "recurrent":
-            for i in range(t):
-                state = transitions[:, :, i] @ state + writes[:, :, i]
+        chunk = self.config.chunk_size if mode == 'chunkwise' else 1
+        for start in range(0, t, chunk):
+            for i in range(start, min(t, start + chunk)):
+                for r in range(keys.shape[-2]):
+                    u = keys[:, :, i, r]
+                    read = (u.unsqueeze(-2) @ state).squeeze(-2)
+                    error = values[:, :, i] - read if append is None else -read
+                    state = state + rates[:, :, i, r, None, None] * u.unsqueeze(-1) * error.unsqueeze(-2)
+                if append is not None:
+                    state = state + append[:, :, i]
                 outputs.append((q[:, :, i, None, :] @ state).squeeze(-2))
-        else:
-            v_dim = writes.shape[-1]
-            if t == 0:
-                return writes.new_empty(b, h, 0, v_dim), state
-            c = self.config.chunk_size
-            rem = (-t) % c
-            n_chunks = (t + rem) // c
-            eye = torch.eye(d, device=q.device, dtype=torch.float32)
-            t_pad, w_pad = transitions, writes
-            if rem > 0:
-                t_pad = torch.cat((transitions, eye.expand(b, h, rem, d, d)), dim=2)
-                w_pad = torch.cat((writes, writes.new_zeros(b, h, rem, d, v_dim)), dim=2)
-            t_chunks = t_pad.reshape(b, h, n_chunks, c, d, d)
-            w_chunks = w_pad.reshape(b, h, n_chunks, c, d, v_dim)
-
-            # Scan local responses across all chunks simultaneously.
-            cum_m = eye.expand(b, h, n_chunks, d, d)
-            local_s = writes.new_zeros(b, h, n_chunks, d, v_dim)
-            ms, locals_ = [], []
-            for k in range(c):
-                tk = t_chunks[:, :, :, k]
-                wk = w_chunks[:, :, :, k]
-                cum_m = tk @ cum_m
-                local_s = tk @ local_s + wk
-                ms.append(cum_m)
-                locals_.append(local_s)
-            M_all = torch.stack(ms, dim=3)  # B,H,n_chunks,C,D,D
-            S_all = torch.stack(locals_, dim=3)  # B,H,n_chunks,C,D,V
-
-            incoming = state
-            chunk_in = []
-            for n in range(n_chunks):
-                chunk_in.append(incoming)
-                incoming = M_all[:, :, n, -1] @ incoming + S_all[:, :, n, -1]
-            in_states = torch.stack(chunk_in, dim=2)  # B,H,n_chunks,D,V
-            all_states = (M_all @ in_states.unsqueeze(3)) + S_all
-            all_states = all_states.reshape(b, h, n_chunks * c, d, v_dim)[:, :, :t]
-            state = all_states[:, :, -1]
-            out = (q.unsqueeze(-2) @ all_states).squeeze(-2)
-            return out, state
-        return (torch.stack(outputs, 2) if outputs else writes.new_empty(b, h, 0, writes.shape[-1])), state
+        return (torch.stack(outputs, 2) if outputs else values.new_empty(b, h, 0, values.shape[-1])), state
 
     @staticmethod
     def _orthogonalize(update):
@@ -260,46 +228,44 @@ class LinearAttentionMixer(nn.Module):
             # arXiv:2506.02475 Eq. 5: independent SPLR feedback and q-d*k read.
             r = beta / self.config.beta_max
             feedback = projected(self.feedback_proj, 1).sigmoid() * r
-            identity = torch.eye(d, device=q.device, dtype=q.dtype)
-            transitions = log_a.exp().unsqueeze(-1) * identity - feedback.unsqueeze(-1) * k.unsqueeze(-1) * k.unsqueeze(-2)
-            writes = r.unsqueeze(-1) * outer
-            return self._affine_scan(q - self.output_feedback.float()[None] * k, transitions, writes, mode)
+            reads = q - self.output_feedback.float()[None] * k
+            for i in range(t):
+                ki = k[:, :, i]
+                prediction = (ki.unsqueeze(-2) @ state).squeeze(-2)
+                state = log_a[:, :, i].exp().unsqueeze(-1) * state - feedback[:, :, i].unsqueeze(-1) * ki.unsqueeze(-1) * prediction.unsqueeze(-2)
+                state = state + r[:, :, i].unsqueeze(-1) * outer[:, :, i]
+                outputs.append((reads[:, :, i, None, :] @ state).squeeze(-2))
+            return (torch.stack(outputs, 2) if outputs else v.new_empty(b, h, 0, d)), state
         if kind in {"mom", "rodimus", "ham", "cyfa", "gsa2", "kla", "eda", "deltaformer", "mlstm"}:
             return self._extended_memory(x, mode, q, k, v, log_a, beta)
         if kind in {"rwkv7", "mamba3", "deltaproduct", "path"}:
-            identity = torch.eye(d, device=q.device, dtype=torch.float32)
             if kind == "rwkv7":
                 rate = projected(self.rate_proj, d).sigmoid()
                 replacement = F.normalize(projected(self.replace_proj, d), dim=-1)
-                # Transpose of S(value,key) @ (diag(w)-diag(a) kk^T).
-                transitions = torch.diag_embed(log_a.exp()) - replacement.unsqueeze(-1) * (rate * replacement).unsqueeze(-2)
-                writes = outer
             elif kind == "mamba3":
                 angles = projected(self.angle_proj, d // 2)
-                rotation = self._rotate_state(identity.expand(b, h, t, d, d), angles)
-                decay = log_a.exp().unsqueeze(-1)
-                transitions = decay * rotation
                 dt = -log_a / self.A_log.float().exp()[None, :, None]
                 mix = beta / self.config.beta_max
-                previous = torch.cat((torch.zeros_like(outer[:, :, :1]), outer[:, :, :-1]), 2)
-                writes = dt.unsqueeze(-1) * (mix.unsqueeze(-1) * outer + (1.0 - mix).unsqueeze(-1) * (transitions @ previous))
             else:
                 rank = self.config.deltaproduct_householder if kind == "deltaproduct" else 1
                 keys = F.normalize(projected(self.reflect_proj, d * rank).reshape(b, h, t, rank, d), dim=-1)
                 rates = projected(self.reflect_beta_proj, rank).sigmoid() * self.config.beta_max if kind == "deltaproduct" else beta
-                transitions = identity.expand(b, h, t, d, d)
-                writes = torch.zeros_like(outer)
-                for r in range(rank):
-                    u = keys[..., r, :]
-                    reflection = identity - rates[..., r, None, None] * u.unsqueeze(-1) * u.unsqueeze(-2)
-                    # Sequential delta writes compose the rank-k update; PaTH
-                    # instead transports old keys and appends the unmodified KV.
-                    transitions = reflection @ transitions
-                    if kind == "deltaproduct":
-                        writes = reflection @ writes + rates[..., r, None, None] * u.unsqueeze(-1) * v.unsqueeze(-2)
-                if kind == "path":
-                    writes = outer
-            return self._affine_scan(q, transitions, writes, mode)
+                return self._affine_scan(q, keys, rates, v, mode, append=outer if kind == "path" else None)
+            # Apply structured transitions directly: each rank-one update costs
+            # O(D*V), without composing or multiplying dense D-by-D matrices.
+            for i in range(t):
+                if kind == "rwkv7":
+                    u = replacement[:, :, i]
+                    read = ((rate[:, :, i] * u).unsqueeze(-2) @ state).squeeze(-2)
+                    state = log_a[:, :, i].exp().unsqueeze(-1) * state - u.unsqueeze(-1) * read.unsqueeze(-2) + outer[:, :, i]
+                elif kind == "mamba3":
+                    decay = log_a[:, :, i].exp().unsqueeze(-1)
+                    state = decay * self._rotate_state(state, angles[:, :, i])
+                    previous = outer[:, :, i - 1] if i else torch.zeros_like(state)
+                    transported = decay * self._rotate_state(previous, angles[:, :, i])
+                    state = state + dt[:, :, i].unsqueeze(-1) * (mix[:, :, i].unsqueeze(-1) * outer[:, :, i] + (1 - mix[:, :, i]).unsqueeze(-1) * transported)
+                outputs.append((q[:, :, i, None, :] @ state).squeeze(-2))
+            return (torch.stack(outputs, 2) if outputs else v.new_empty(b, h, 0, d)), state
         if kind in {"elu_linear", "elu_norm", "elu_qknorm"}:
             key_sum = torch.zeros_like(k[:, :, 0]) if t else q.new_zeros(b, h, d)
             for i in range(t):
@@ -699,6 +665,7 @@ class LinearAttentionMixer(nn.Module):
             result = inverse_rotary(result, cos, sin)
         if self.mixer_type != "elu_linear":
             result = self.out_norm(result)
+        result = self.output_gate(x, result.to(x.dtype))
         result = result.transpose(1, 2).reshape(x.shape[0], x.shape[1], self.n_heads * self.head_dim)
         result = result.to(self.out_proj.weight.dtype)
         return self.out_proj(result), x.new_zeros(()), {"final_state": state, "v": v.to(x.dtype), "telemetry": self.last_telemetry}

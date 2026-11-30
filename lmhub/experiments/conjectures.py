@@ -197,7 +197,8 @@ def _rl(fast, seed):
     rows = {}
     for noise in (0., .6):
         rows[str(noise)] = {label: run_rlvr_demo(algorithm=algorithm, use_tis=tis,
-            mismatch_noise=noise, steps=3 if fast else 12, seed=seed)
+            mismatch_noise=noise, steps=3 if fast else 12, seed=seed,
+            completion_tokens=4, inner_updates=2, kl_coef=0.0)
             for label, algorithm, tis in [('grpo','grpo',False), ('grpo_tis','grpo',True),
                 ('gspo','gspo',False), ('cispo','cispo',False), ('reinforce_zero','reinforce_zero',False)]}
     return rows, 'mixed'
@@ -258,14 +259,17 @@ def _momentum(fast, seed):
     steps = 18 if fast else 60
     for label in ('fixed_085','fixed_095','warmup','scheduled_contra_muon_soft'):
         p = nn.Parameter(initial.clone())
-        opt = ScheduledMuon([p],lr=.03,total_steps=steps,weight_decay=0) if label.startswith('scheduled') else Muon([p],lr=.03,momentum=.85 if label=='fixed_085' else .95,weight_decay=0)
-        losses, momenta = [], []
+        opt = ScheduledMuon([p],lr=.03,total_steps=steps,weight_decay=0) if label.startswith('scheduled') else Muon([p],lr=.03,momentum=.85 if label=='fixed_085' else .95,weight_decay=0, scale_mode="spectral_mup", nesterov=False)
+        losses, momenta, update_norms = [], [], []
         for step in range(steps):
             if label=='warmup': opt.param_groups[0]['momentum'] = muon_momentum_schedule(step,steps,warmup_frac=.5)
             loss = ((p-target)*torch.linspace(.1,2,8)).square().mean()
+            before = p.detach().clone()
             opt.zero_grad(); loss.backward(); opt.step()
+            update_norms.append((p.detach()-before).norm())
             losses.append(loss.detach()); momenta.append(opt.param_groups[0]['momentum'])
-        rows[label] = {'loss_curve':losses,'momentum_curve':momenta,'final_loss':((p-target)*torch.linspace(.1,2,8)).square().mean()}
+        rows[label] = {'loss_curve':losses,'momentum_curve':momenta,'update_norm_curve':update_norms,
+                       'update_scale':'unit_spectral', 'final_loss':((p-target)*torch.linspace(.1,2,8)).square().mean()}
     return rows, 'mixed'
 
 
@@ -396,7 +400,7 @@ def _hybrid(fast, seed):
     if not calibration['matched']:
         raise ValueError('Hybrid lab cannot match the dense anchor within 1%')
     data = make_multitask_dataset(vocab_size=32,seq_len=32,n_train=12,n_val=8,seed=seed)
-    rows = {}; steps = 4 if fast else 24
+    rows = {}; steps = 24 if fast else 60
     initial = build_model(config).state_dict()
     for mode in ('standard_lr','boost_full_lr','temporary_linear_throttle'):
         model = build_model(config); model.load_state_dict(initial)
@@ -408,7 +412,8 @@ def _hybrid(fast, seed):
         optimizer = torch.optim.AdamW([
             {'params':[p for p in model.parameters() if id(p) in full_ids],
              'lr':.006 if mode=='boost_full_lr' else .002},
-            {'params':[p for p in model.parameters() if id(p) not in full_ids], 'lr':.002}], weight_decay=0)
+            {'params':[p for p in model.parameters() if id(p) in linear_ids], 'lr':.002},
+            {'params':[p for p in model.parameters() if id(p) not in full_ids | linear_ids], 'lr':.002}], weight_decay=0)
         monitor = InternalHealthMonitor(); elapsed = 0.
         for step in range(steps):
             idx = (torch.arange(2)+step*2)%12
@@ -416,9 +421,7 @@ def _hybrid(fast, seed):
             begin = time.perf_counter()
             output = model(data['train']['input_ids'][idx],data['train']['targets'][idx],collect_telemetry=True)
             output['loss'].backward()
-            if mode=='temporary_linear_throttle' and step<steps//2:
-                for p in model.parameters():
-                    if id(p) in linear_ids and p.grad is not None: p.grad.mul_(.1)
+            optimizer.param_groups[1]['lr'] = .0002 if mode=='temporary_linear_throttle' and step<steps//2 else .002
             optimizer.step(); elapsed += time.perf_counter()-begin
         health = monitor.collect_step(model,output,steps,compute_svd=True)
         metrics = _evaluate(model,data['val'])
@@ -428,9 +431,10 @@ def _hybrid(fast, seed):
             local_mask = ~(data['val']['mqar_mask']|data['val']['induction_mask'])
             metrics['local_ppl'] = nll[local_mask].mean().exp()
         rows[mode] = {**metrics,'health':health,'parity':parity,
-                      'wall_clock_tokens_per_second':steps*64/max(elapsed,1e-9)}
+                      'linear_lr_first_half':.0002 if mode=='temporary_linear_throttle' else .002,
+                      'steps':steps,'wall_clock_tokens_per_second':steps*64/max(elapsed,1e-9)}
     return {'config_fingerprint':config.fingerprint,'calibration':calibration,
-            'cost_audit':audit_model_cost(config,optimizer_step_tokens=64),
+            'cost_audit':_optimizer_audit(config, 'adamw', 64),
             'layer_mixers':config.resolved_layer_mixers(),'comparisons':rows}, 'mixed'
 
 
@@ -600,6 +604,168 @@ def _tokenizer_lp(fast, seed):
 
 # The controls/caveats are part of each record so exported results cannot be
 # mistaken for a full-scale confirmation of the source's empirical claims.
+def _optimizer_audit(config, optimizer, step_tokens):
+    from lmhub.protocol.compute import audit_model_cost
+    audit = audit_model_cost(config, optimizer_step_tokens=step_tokens)
+    cost = audit['optimizer_flops_by_name'][optimizer]
+    audit.update(optimizer=optimizer, optimizer_flops=cost,
+                 theory_flops=audit['forward_flops']+audit['backward_flops']+cost,
+                 flops_per_token=audit['flops_per_token_by_optimizer'][optimizer],
+                 executed_reference_flops_per_token=audit['flops_per_token_by_optimizer'][optimizer],
+                 algorithmic_flops_per_token=audit['algorithmic_flops_per_token_by_optimizer'][optimizer])
+    return audit
+
+
+def _loop_config(name='loop_prc_moe', **changes):
+    from lmhub.models.registry import get_preset
+    settings = dict(vocab_size=32, seq_len=8, d_model=16, n_layers=4,
+                    n_heads=2, n_kv_heads=1, head_dim=8, d_ff=24,
+                    moe_num_experts=4, moe_top_k=1, moe_expert_dim=12,
+                    moe_latent_dim=8, loop_repeats=2, kv_lora_rank=8,
+                    q_lora_rank=8, rope_head_dim=4)
+    settings.update(changes)
+    return get_preset(name, **settings)
+
+
+def _loop_router(fast, seed):
+    from lmhub.models.macro.moe import MoEFFN
+    x = torch.zeros(2, 8, 16)
+    x[..., :4] = torch.eye(4).repeat(4, 1).reshape(2, 8, 4)
+    rows = {}
+    for kind in ('collapsed_shared', 'specialized_per_step'):
+        module = MoEFFN(_loop_config(moe_loop_router_mode='per_step' if kind.startswith('specialized') else 'shared'), 0).eval()
+        with torch.no_grad():
+            module.router.weight.zero_()
+            if kind.startswith('collapsed'):
+                module.router.weight[0, :4] = 10
+            else:
+                module.router.weight[:, :4] = 10 * torch.eye(4)
+                for router in module.step_routers:
+                    router.weight.zero_()
+                    router.weight[:, :4] = 10 * torch.eye(4).roll(1, 0)
+        loads = []
+        for step in range(2):
+            module(x, step=step)
+            loads.append((module.last_dispatch > 0).sum(0))
+        rows[kind] = {'expert_load_by_step': loads, **module.last_telemetry}
+    ok = rows['collapsed_shared']['moe_dead_frac'] == .75 and rows['specialized_per_step']['moe_dead_frac'] == 0
+    return {'comparisons': rows, 'tokens_per_step': 16}, 'verified' if ok else 'falsified'
+
+
+def _loop_cache(fast, seed):
+    from lmhub.models.mixers.attention import StandardAttentionMixer, MLAMixer
+    from lmhub.models.mixers.sparse import SparseAttentionMixer
+    cfg = _loop_config(residual='value_residual', use_value_embed=True)
+    x, v0, aug = [torch.randn(2, 8, 16) for _ in range(3)]
+    ids = torch.arange(16).reshape(2, 8)
+    rows = {}
+    for kind in ('gqa', 'dsa', 'mla'):
+        mixer = MLAMixer(cfg, 0, 'rope') if kind == 'mla' else (StandardAttentionMixer if kind == 'gqa' else SparseAttentionMixer)(cfg, 0, kind, 'rope')
+        direct, _, extra = mixer(x, v0=v0, v_aug=aug, token_ids=ids)
+        cache = extra['kv']
+        saved = [None if v is None else v.detach().clone() for v in cache]
+        errors = []
+        for _ in range(3):
+            reused, _, _ = mixer(x, shared_kv=cache, v0=v0, v_aug=aug, token_ids=ids)
+            errors.append((direct-reused).abs().max())
+        mutation = max(float((a-b).abs().max()) for a,b in zip(cache,saved) if a is not None)
+        rows[kind] = {'reuse_max_abs_diff': max(errors), 'cache_mutation_max_abs_diff': mutation}
+    ok = all(row['reuse_max_abs_diff'] < 1e-4 and row['cache_mutation_max_abs_diff'] == 0 for row in rows.values())
+    return rows, 'verified' if ok else 'falsified'
+
+
+def _loop_residual(fast, seed):
+    from lmhub.models.registry import build_model
+    ids = torch.arange(16).reshape(2, 8)
+    rows = {}
+    for residual in ('prenorm', 'block_attnres', 'msar'):
+        for repeats in (2, 4):
+            torch.manual_seed(seed)
+            model = build_model(_loop_config(residual=residual, loop_repeats=repeats))
+            out = model(ids, ids.roll(-1, 1))
+            out['loss'].backward()
+            gradient = model.loop.step_embeddings.weight.grad
+            before = out['logits'].detach()
+            with torch.no_grad():
+                model.loop.step_embeddings.weight[1].add_(.3)
+                change = (model(ids)['logits']-before).abs().max()
+            rows[f'{residual}_{repeats}'] = {'loss':out['loss'], 'logit_rms':before.square().mean().sqrt(),
+                'conditioning_gradient_norm':gradient.norm(), 'conditioning_logit_change':change,
+                'finite_gradients':all(bool(torch.isfinite(p.grad).all()) for p in model.parameters() if p.grad is not None)}
+    ok = all(row['finite_gradients'] and row['conditioning_gradient_norm'] > 0 and row['conditioning_logit_change'] > 1e-5 for row in rows.values())
+    return rows, 'verified' if ok else 'falsified'
+
+
+def _mor_fragmentation(fast, seed):
+    from lmhub.models.macro.moe import MoEFFN
+    cfg = _loop_config('loop_mor_moe', moe_balance='hash')
+    from lmhub.models.registry import build_model
+    model = build_model(cfg)
+    controller = model.loop
+    x = torch.randn(2, 8, 16)
+    x[..., 0] = torch.linspace(-2, 2, 16).reshape(2, 8)
+    with torch.no_grad():
+        controller.halt.weight.zero_(); controller.halt.weight[0, 0] = 1
+        controller.halt.bias.zero_()
+    ids = torch.arange(16).reshape(2, 8)
+    module = MoEFFN(cfg, 0)
+    rows, active = [], None
+    for step in range(3):
+        active = controller.recursion_mask(x + step * .4, active)
+        module(x, ids, step=step, active_mask=active)
+        loads = (module.last_dispatch > 0).sum(0)
+        useful = loads.sum()
+        padded = loads.max() * cfg.moe_num_experts
+        rows.append({'step':step,'active_tokens':active.detach().sum(), 'expert_load':loads,
+                     'useful_assignments':useful,'padded_expert_slots':padded,
+                     'fragmentation_fraction':1-useful/padded.clamp_min(1),
+                     'reference_dense_expert_slots':ids.numel()*cfg.moe_num_experts})
+    active.sum().backward()
+    ok = all(rows[i+1]['active_tokens'] <= rows[i]['active_tokens'] for i in range(2)) and controller.halt.weight.grad.abs().sum() > 0
+    return {'steps':rows, 'halting_gradient_norm':controller.halt.weight.grad.norm(),
+            'accounting':'Analytical padded dispatch slots; reference executes all expert projections.'}, 'verified' if ok else 'falsified'
+
+
+def _sparse_cost(fast, seed):
+    from lmhub.protocol.compute import audit_model_cost
+    rows = []
+    for experts in (4, 8):
+        for top_k in (1, 2):
+            audit = _optimizer_audit(_loop_config(moe_num_experts=experts, moe_top_k=top_k), 'adamw', 4096)
+            rows.append({'experts':experts,'top_k':top_k, **{key:audit[key] for key in
+                ('algorithmic_flops_per_token','executed_reference_flops_per_token','params_dense_equiv','effective_depth')},
+                'unknown_ops':audit['unknown_ops']})
+    ok = all(row['algorithmic_flops_per_token'] < row['executed_reference_flops_per_token'] and not row['unknown_ops'] for row in rows)
+    return {'sweep':rows,'cost_basis':'algorithmic_top_k',
+            'execution_basis':'Dense reference evaluates every expert; top-k is an analytical sparse execution model.'}, 'verified' if ok else 'falsified'
+
+
+def _mla_oracle(fast, seed):
+    from lmhub.models.mixers.attention import MLAMixer
+    from lmhub.models.registry import build_model
+    from lmhub.protocol.compute import audit_model_cost
+    x = torch.randn(2, 1, 16)
+    rows = {}
+    for normalized in (False, True):
+        cfg = _loop_config(mla_qk_norm=normalized)
+        direct = MLAMixer(cfg.with_updates(mla_absorb_decode=False), 0, 'rope')
+        absorbed = MLAMixer(cfg.with_updates(mla_absorb_decode=True), 0, 'rope')
+        absorbed.load_state_dict(direct.state_dict())
+        a = direct(x)[0]; b = absorbed(x)[0]
+        rows[str(normalized)] = {'max_abs_diff':(a-b).abs().max(),
+                                'absorption_allowed':not normalized}
+    counts = []
+    for repeats in (1, 2, 4):
+        cfg = _loop_config(loop_repeats=repeats)
+        model = build_model(cfg)
+        audit = audit_model_cost(cfg, optimizer_step_tokens=4096)
+        counts.append({'loop_repeats':repeats, 'actual_parameters':sum(p.numel() for p in model.parameters()),
+                       'effective_depth':audit['effective_depth'], 'execution_plan_depth':len(model.loop.execution_plan()),
+                       'params_dense_equiv':audit['params_dense_equiv']})
+    ok = all(row['max_abs_diff'] < 1e-4 for row in rows.values()) and all(row['effective_depth']==row['execution_plan_depth'] for row in counts)
+    return {'qk_normalization':rows,'loop_counts':counts}, 'verified' if ok else 'falsified'
+
+
 _SPECS = [
  ('beta_householder_bf16_ceiling','Householder beta ceiling','numerics','Householder delta-rule BF16 stability analysis','Beta above two amplifies a repeated unit-key component.',_beta,'Same initial state, keys and recurrence count.','Repeated-key worst case; BF16 arithmetic is a diagnostic, production state stays FP32.'),
  ('v_quant_mxfp8_causality_leak','Causal V quantization','causality','Causal V MXFP8 quantization analysis','Shared sequence scales leak suffix outliers into prefix outputs.',_vquant,'Fixed causal Q/K; only future V changes.','Portable E4M3 simulation, not a hardware MXFP8 kernel.'),
@@ -625,6 +791,12 @@ _SPECS = [
  ('model_carving_vs_batch_early_exit','Static carving and batch utilization','depth','Model Carving; arXiv:2611.27962','A heterogeneous batch executes to its maximum exit depth unless samples are compacted.',_carving_utilization,'Exact maximum-depth expectation for a fixed discrete difficulty distribution.','Analytical equal-cost FLOPs model, not measured GPU throughput; multiplying by zero alone does not skip compute.'),
  ('platos_key_procrustes_transfer','Orthogonal feature-space transfer','representation','Orthogonal Procrustes feature alignment','A closed-form rotation and scale recover probe transfer between independent orthogonal feature maps.',_procrustes,'Independent encoder initializations, paired fit split, disjoint held-out evaluation, no gradients.','Synthetic spaces are related by a scaled isometry; arbitrary independently trained encoders need not satisfy this assumption.'),
  ('convextok_lp_bound_and_i32_audit','Vocabulary compression and counter width','tokenization','Convex tokenization bounds and integer accumulation','A token-flow LP lower-bounds greedy compression; normalization and counter width change the benchmark.',_tokenizer_lp,'Same corpus before and after explicit normalization; fixed greedy merge budget and maximum token length.','The LP permits every bounded-length substring and relaxes learned-vocabulary restrictions; it is an optimistic oracle, not a full tokenizer trainer.'),
+ ('loop_moe_router_specialization_vs_collapse','Loop expert specialization','routing','Loop expert specialization','Loop expert specialization',_loop_router,'Controlled router weights and identical token features.','Constructed specialization and collapse controls, not learned-model rankings.'),
+ ('loop_kv_augmentation_idempotence_and_cache_oracle','Loop cache augmentation oracle','oracles','Loop cache augmentation oracle','Loop cache augmentation oracle',_loop_cache,'Shared tensors reused three times against a fresh forward.','FP32 CPU cache parity, not decode throughput.'),
+ ('loop_residual_conditioning_and_depth_stability','Loop residual conditioning','depth','Loop residual conditioning','Loop residual conditioning',_loop_residual,'Same seed and token batch across residual and depth sweeps.','Finite micro-depth gradient checks do not prove asymptotic stability.'),
+ ('mor_moe_joint_routing_and_fragmentation','Joint depth and expert routing','routing','Joint depth and expert routing','Joint depth and expert routing',_mor_fragmentation,'Identical features, deterministic hash expert routing and monotone halting.','Padded slots are analytical; no device dispatch speed claim.'),
+ ('sparse_moe_algorithmic_vs_executed_flops_audit','Sparse expert cost accounting','compute','Sparse expert cost accounting','Sparse expert cost accounting',_sparse_cost,'Same architecture dimensions and optimizer amortization.','Algorithmic top-k cost differs from dense reference execution.'),
+ ('mla_qknorm_absorption_and_loop_count_params_oracle','Latent attention and depth oracles','oracles','Latent attention and depth oracles','Latent attention and depth oracles',_mla_oracle,'Identical attention weights; independent parameter and execution counts.','Single-token FP32 attention algebra and micro-model counts.'),
 ]
 CONJECTURE_LABS: dict[str, dict] = {
     key: {'id':key,'title':title,'category':category,'source_provenance':source,

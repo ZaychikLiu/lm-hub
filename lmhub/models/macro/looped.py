@@ -40,7 +40,7 @@ class LoopController(nn.Module):
         self.repeats = (config.circle_max_steps or config.loop_repeats) if self.mode == "circle" else config.loop_repeats
         if self.repeats < 1:
             raise ValueError("loop_repeats must be positive")
-        if self.mode not in {"none", "abcabc", "aabbcc", "prc", "ouro", "mor", "deeploop", "shift1_fbt", "fixed_recursive", "ut_act", "loopformer", "circle", "benice", "plt", "discoloop", "foil", "huginn", "fbt_shortcut", "deq"}:
+        if self.mode not in {"yoco_u", "none", "abcabc", "aabbcc", "prc", "ouro", "mor", "deeploop", "shift1_fbt", "fixed_recursive", "ut_act", "loopformer", "circle", "benice", "plt", "discoloop", "foil", "huginn", "fbt_shortcut", "deq"}:
             raise ValueError(f"Unknown loop mode: {self.mode}")
         if self.mode in {"prc", "fixed_recursive"}:
             if config.loop_prelude_layers + config.loop_coda_layers >= config.n_layers:
@@ -53,29 +53,42 @@ class LoopController(nn.Module):
         self.halt = nn.Linear(config.d_model, 1) if self.mode in {"ouro", "mor", "ut_act", "benice"} else None
         if self.halt is not None:
             nn.init.zeros_(self.halt.weight)
-            nn.init.zeros_(self.halt.bias)
+            nn.init.constant_(self.halt.bias, -1.0 if self.mode == "mor" else 0.0)
             self.halt.weight._lmhub_role = "router"
             self.halt.bias._lmhub_role = "router"
         self.W_fb = nn.Linear(config.d_model, config.d_model, bias=False) if self.mode in {"shift1_fbt", "fbt_shortcut"} else None
         if self.W_fb is not None:
             nn.init.zeros_(self.W_fb.weight)
 
+        self.iter_adaln = nn.Embedding(self.repeats, 2 * config.d_model) if config.loop_iter_adaln else None
+        if self.iter_adaln is not None:
+            nn.init.zeros_(self.iter_adaln.weight)
+
         self.delta_halter = DeltaDepthHalter(config.d_model) if self.mode == "circle" else None
         self.loop_condition = nn.Linear(config.d_model, config.d_model, bias=False) if self.mode == "loopformer" else None
         self.shortcut_gate = nn.Parameter(torch.zeros(config.d_model)) if self.mode == "fbt_shortcut" else None
 
     def execution_plan(self) -> list[tuple[int, int]]:
-        n, repeats = self.config.n_layers, self.repeats
-        if self.mode in {"none", "shift1_fbt"}:
+        return self.plan(self.config)
+
+    @staticmethod
+    def plan(config: LMConfig) -> list[tuple[int, int]]:
+        mode = config.loop_mode
+        n = config.n_layers
+        repeats = (config.circle_max_steps or config.loop_repeats) if mode == "circle" else config.loop_repeats
+        if mode in {"none", "shift1_fbt"}:
             return [(layer, 0) for layer in range(n)]
-        if self.mode == "aabbcc":
+        if mode == "yoco_u":
+            mid = n // 2
+            return [(layer, step) for step in range(repeats) for layer in range(mid)] + [(layer, repeats - 1) for layer in range(mid, n)]
+        if mode == "aabbcc":
             return [(layer, step) for layer in range(n) for step in range(repeats)]
-        if self.mode in {"prc", "fixed_recursive"}:
-            pre, end = self.config.loop_prelude_layers, n - self.config.loop_coda_layers
+        if mode in {"prc", "fixed_recursive"}:
+            pre, end = config.loop_prelude_layers, n - config.loop_coda_layers
             return ([(layer, 0) for layer in range(pre)]
                     + [(layer, step) for step in range(repeats) for layer in range(pre, end)]
                     + [(layer, repeats - 1) for layer in range(end, n)])
-        if self.mode == "circle":
+        if mode == "circle":
             return [((layer + step) % n, step) for step in range(repeats) for layer in range(n)]
         return [(layer, step) for step in range(repeats) for layer in range(n)]
 
@@ -88,11 +101,16 @@ class LoopController(nn.Module):
             x = self.feedback(embedded, x) + self.shortcut_gate.sigmoid().to(x.dtype) * x
         if self.mode == "loopformer":
             condition = self.loop_condition(self.step_embeddings.weight[step]).to(x.dtype)
-            return x * (1 + self.config.loopformer_mod_bound * condition.tanh())
-        if self.mode == "prc" and self.config.loop_input_injection and step > 0:
+            x = x * (1 + self.config.loopformer_mod_bound * condition.tanh())
+        if (self.config.loop_input_injection and step > 0
+                and (self.mode == "prc" or (self.mode == "fixed_recursive" and self.config.loop_truncate_bptt > 0
+                    and self.config.loop_prelude_layers > 0))):
             x = x + embedded
-        if self.step_embeddings is not None and self.mode != "shift1_fbt":
+        if self.step_embeddings is not None and self.mode not in ("shift1_fbt", "loopformer"):
             x = x + self.step_embeddings.weight[step].to(x.dtype)
+        if self.iter_adaln is not None:
+            scale, shift = self.iter_adaln.weight[step].to(x.dtype).chunk(2)
+            x = F.layer_norm(x, (self.config.d_model,), eps=self.config.norm_eps) * (1 + scale) + shift
         return x
 
     def halting_logits(self, x: Tensor) -> Tensor:
@@ -201,7 +219,7 @@ class LoopController(nn.Module):
         """Weighted token CE and negative entropy regularizer over every exit."""
         if len(losses) != len(logits):
             raise ValueError("Every exit must supply a loss and a halting logit")
-        weights = self.exit_weights(logits)
+        weights = self.exit_distribution(logits) if self.config.ouro_exit_mode == "survival" else self.exit_weights(logits)
         weighted = (torch.stack(losses, -1).float() * weights).sum(-1).mean()
         negative_entropy = (weights * weights.clamp_min(1e-8).log()).sum(-1).mean()
         return weighted, entropy_coef * negative_entropy
@@ -212,8 +230,8 @@ class LoopController(nn.Module):
         In dense reference execution callers retain exited token states using
         this mask; sparse kernels may skip their computation entirely.
         """
-        probability = self.halting_logits(x).float().sigmoid()
-        hard = (probability >= 0.5).to(probability.dtype)
+        probability = 1 - self.halting_logits(x).float().sigmoid()
+        hard = (probability > 0.5).to(probability.dtype)
         continuation = hard + probability - probability.detach() if self.training else hard
         if active is not None:
             continuation = continuation * active

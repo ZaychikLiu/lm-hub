@@ -271,15 +271,20 @@ export function placeScatterLabels(
 export interface ComposerEstimate {
   paramsTotal: number;
   paramsActive: number;
+  paramsDenseEquiv: number;
+  effectiveDepth: number;
   flopsPerToken: number;
   kvOrStateBytesPerToken: number;
   fixedStateBytes: number;
+  decodeWeightReadBytes: number;
+  decodeArithmeticIntensity: number;
   attnSharePct: number;
 }
 
 export const LINEAR_MIXERS = new Set([
   'deltanet',
   'deltaproduct',
+  'deltaformer',
   'gdn',
   'gdn2',
   'stable_gdn2',
@@ -311,8 +316,6 @@ export const LINEAR_MIXERS = new Set([
   'lightning',
   'mlstm',
   'lfm2_conv',
-  'fox',
-  'cobs',
   'gau_relu2',
 ]);
 
@@ -351,8 +354,24 @@ export function estimateArchitectureCost(
   const ffn = cfg.ffn ?? 'swiglu';
   const E = Math.max(1, cfg.moe_num_experts ?? 8);
   const K = Math.max(1, Math.min(E, cfg.moe_top_k ?? 2));
+  const dExp = Math.max(16, cfg.moe_expert_dim ?? dff);
+  const dLat = Math.max(16, cfg.moe_latent_dim ?? Math.floor(d / 2));
   const loopMode = cfg.loop_mode ?? 'none';
   const repeats = loopMode === 'none' ? 1 : Math.max(1, cfg.loop_repeats ?? 2);
+  const shareGlobalKv = Boolean(cfg.loop_share_global_kv) || loopMode === 'plt';
+  const routerMode = cfg.moe_loop_router_mode ?? 'shared';
+
+  let effectiveDepth = L;
+  if (repeats > 1) {
+    if ((loopMode === 'prc' || loopMode === 'fixed_recursive') && L >= 3) {
+      effectiveDepth = 2 + (L - 2) * repeats;
+    } else if (loopMode === 'yoco_u' && L >= 2) {
+      const half = Math.floor(L / 2);
+      effectiveDepth = half * repeats + (L - half);
+    } else {
+      effectiveDepth = L * repeats;
+    }
+  }
 
   const qProj = d * H * hd;
   const latentDim = Math.max(32, Math.floor(d / 4));
@@ -362,49 +381,64 @@ export function estimateArchitectureCost(
   const mixerExtra = LINEAR_MIXERS.has(mixer) ? 3 * d * H + d * 4 : 0;
   const mixerParamsLayer = qProj + kvProj + outProj + mixerExtra;
 
+  const isMoe = ffn === 'moe' || ffn === 'latent_moe';
   const ffnMult = ffn === 'relu2' ? 2 : 3;
   const convExtra = ffn === 'conv_swiglu' ? 4 * dff : 0;
-  const singleExpertFfn = ffnMult * d * dff + convExtra;
-  const isMoe = ffn === 'moe' || ffn === 'latent_moe';
-  const ffnParamsTotalLayer = isMoe ? E * singleExpertFfn + d * E : singleExpertFfn;
-  const ffnParamsActiveLayer = isMoe ? K * singleExpertFfn + d * E : singleExpertFfn;
+  let ffnParamsTotalLayer = ffnMult * d * dff + convExtra;
+  let ffnParamsActiveLayer = ffnParamsTotalLayer;
+  if (ffn === 'moe') {
+    const singleExpert = 3 * d * dExp;
+    const routerExtra = repeats > 1 && routerMode === 'per_step' ? repeats * d * E : d * E;
+    const sharedExpert = singleExpert;
+    ffnParamsTotalLayer = E * singleExpert + sharedExpert + routerExtra;
+    ffnParamsActiveLayer = K * singleExpert + sharedExpert + routerExtra;
+  } else if (ffn === 'latent_moe') {
+    const proj = 2 * d * dLat;
+    const singleLatExpert = 3 * dLat * dExp;
+    const routerExtra = repeats > 1 && routerMode === 'per_step' ? repeats * d * E : d * E;
+    ffnParamsTotalLayer = proj + E * singleLatExpert + singleLatExpert + routerExtra;
+    ffnParamsActiveLayer = proj + K * singleLatExpert + singleLatExpert + routerExtra;
+  }
 
   const residualMult = MULTI_STREAM_RESIDUALS[cfg.residual ?? 'prenorm'] ?? 1;
   const normParamsLayer = 2 * d * residualMult;
   const memParams = cfg.memory_aug && cfg.memory_aug !== 'none' ? 4 * d * 256 : 0;
 
   const embedTiedParams = vocab * d;
-  const paramsTotal =
-    embedTiedParams + L * (mixerParamsLayer + ffnParamsTotalLayer + normParamsLayer) + memParams;
-  const paramsActive =
-    embedTiedParams + L * (mixerParamsLayer + ffnParamsActiveLayer + normParamsLayer) + memParams;
+  const singleBlockTotal = mixerParamsLayer + ffnParamsTotalLayer + normParamsLayer;
+  const singleBlockActive = mixerParamsLayer + ffnParamsActiveLayer + normParamsLayer;
+  const paramsTotal = embedTiedParams + L * singleBlockTotal + memParams;
+  const paramsActive = embedTiedParams + L * singleBlockActive + memParams;
+  const paramsDenseEquiv = embedTiedParams + effectiveDepth * singleBlockActive + memParams;
 
-  const blockActiveParams = L * (mixerParamsLayer + ffnParamsActiveLayer + normParamsLayer);
-  const baseLinearFlops = 6 * (embedTiedParams + repeats * blockActiveParams + memParams);
+  const depthFactor = effectiveDepth / L;
+  const blockActiveTotal = effectiveDepth * singleBlockActive;
+  const baseLinearFlops = 6 * (embedTiedParams + blockActiveTotal + memParams);
 
   let kernelFlops = 0;
   if (mixer === 'swa') {
-    kernelFlops = L * repeats * 6 * H * hd * Math.min(S, 512);
+    kernelFlops = effectiveDepth * 6 * H * hd * Math.min(S, 512);
   } else if (
     mixer === 'dsa' ||
     mixer === 'nsa' ||
     mixer === 'moba' ||
     mixer === 'qsa' ||
     mixer === 'seer' ||
+    mixer === 'cobs' ||
     mixer === 'hysparse2'
   ) {
-    kernelFlops = L * repeats * 6 * H * hd * Math.min(S, Math.max(64, Math.round(S * 0.25)));
+    kernelFlops = effectiveDepth * 6 * H * hd * Math.min(S, Math.max(64, Math.round(S * 0.25)));
   } else if (LINEAR_MIXERS.has(mixer)) {
     const chunk = Math.min(S, cfg.chunk_size ?? 16);
-    kernelFlops = L * repeats * 6 * H * (hd * chunk + hd * hd);
+    kernelFlops = effectiveDepth * 6 * H * (hd * chunk + hd * hd);
   } else if (mixer === 'hybrid_3_1' || mixer === 'hybrid_kda_mla') {
     const fullLayers = Math.max(1, Math.round(L / 4));
     const linLayers = Math.max(0, L - fullLayers);
     const chunk = Math.min(S, cfg.chunk_size ?? 16);
     kernelFlops =
-      repeats * (fullLayers * 6 * H * hd * S + linLayers * 6 * H * (hd * chunk + hd * hd));
+      depthFactor * (fullLayers * 6 * H * hd * S + linLayers * 6 * H * (hd * chunk + hd * hd));
   } else {
-    kernelFlops = L * repeats * 6 * H * hd * S;
+    kernelFlops = effectiveDepth * 6 * H * hd * S;
   }
 
   const flopsPerToken = baseLinearFlops + kernelFlops;
@@ -412,36 +446,46 @@ export function estimateArchitectureCost(
   let kvBytesPerToken = 0;
   let fixedStateBytes = 0;
   const recurrentPerLayer = H * hd * hd * 4;
+  const kvLoopMult = shareGlobalKv ? 1 : depthFactor;
 
   if (mixer === 'mla') {
-    kvBytesPerToken = L * (latentDim + 32) * 4;
+    kvBytesPerToken = L * kvLoopMult * (latentDim + 32) * 4;
   } else if (mixer === 'yoco' || mixer === 'yoco_pp') {
     const half = Math.max(1, Math.floor(L / 2));
     kvBytesPerToken = 2 * Hkv * hd * 4;
-    fixedStateBytes = half * recurrentPerLayer;
+    fixedStateBytes = half * (loopMode === 'yoco_u' ? repeats : depthFactor) * recurrentPerLayer;
   } else if (LINEAR_MIXERS.has(mixer)) {
     kvBytesPerToken = 0;
-    fixedStateBytes = L * recurrentPerLayer;
+    fixedStateBytes = effectiveDepth * recurrentPerLayer;
   } else if (mixer === 'hybrid_kda_mla') {
     const fullLayers = Math.max(1, Math.round(L / 4));
-    kvBytesPerToken = fullLayers * (latentDim + 32) * 4;
-    fixedStateBytes = Math.max(0, L - fullLayers) * recurrentPerLayer;
+    kvBytesPerToken = fullLayers * kvLoopMult * (latentDim + 32) * 4;
+    fixedStateBytes = Math.max(0, L - fullLayers) * depthFactor * recurrentPerLayer;
   } else if (mixer === 'hybrid_3_1') {
     const fullLayers = Math.max(1, Math.round(L / 4));
-    kvBytesPerToken = fullLayers * 2 * Hkv * hd * 4;
-    fixedStateBytes = Math.max(0, L - fullLayers) * recurrentPerLayer;
+    kvBytesPerToken = fullLayers * kvLoopMult * 2 * Hkv * hd * 4;
+    fixedStateBytes = Math.max(0, L - fullLayers) * depthFactor * recurrentPerLayer;
   } else if (mixer === 'swa') {
-    kvBytesPerToken = L * 2 * Hkv * hd * 4 * Math.min(1, 512 / S);
+    kvBytesPerToken = effectiveDepth * 2 * Hkv * hd * 4 * Math.min(1, 512 / S);
   } else {
-    kvBytesPerToken = L * 2 * Hkv * hd * 4;
+    kvBytesPerToken = L * kvLoopMult * 2 * Hkv * hd * 4;
   }
+
+  // Decode HBM traffic estimate (BF16 weights streamed per pass when macro loop exceeds L2)
+  const decodeWeightReadBytes = blockActiveTotal * 2 + (isMoe ? d * vocab * 2 : 0);
+  const decodeTotalBytes = Math.max(1, decodeWeightReadBytes + kvBytesPerToken);
+  const decodeArithmeticIntensity = flopsPerToken / decodeTotalBytes;
 
   return {
     paramsTotal,
     paramsActive,
+    paramsDenseEquiv,
+    effectiveDepth,
     flopsPerToken,
     kvOrStateBytesPerToken: kvBytesPerToken,
     fixedStateBytes,
+    decodeWeightReadBytes,
+    decodeArithmeticIntensity,
     attnSharePct: flopsPerToken > 0 ? kernelFlops / flopsPerToken : 0,
   };
 }

@@ -126,12 +126,12 @@ const DICT = {
 
     ablEyebrow: '03 / CONTROLLED ABLATIONS & LABS',
     ablTitlePrefix: 'Isolated Mechanisms, ',
-    ablTitleEm: '24 Labs & Vertical Tracks',
+    ablTitleEm: '30 Labs & Vertical Tracks',
     ablDesc:
-      'Ten controlled ablation matrices with triple-alignment reporting, twenty-four deterministic verification labs, and diffusion / RLVR / signed-gym tracks.',
-    suitesHeading: 'Ablation Suites (10 Matrices)',
+      'Fourteen controlled ablation matrices with triple-alignment reporting, thirty deterministic verification labs, and diffusion / RLVR / signed-gym tracks.',
+    suitesHeading: 'Ablation Suites (14 Matrices)',
     contrastsHeading: 'Single-Factor Contrasts',
-    labsHeading: 'Verification Labs (24 Hypotheses)',
+    labsHeading: 'Verification Labs (30 Hypotheses)',
     tracksHeading: 'Vertical Execution Tracks (DLM · RLVR · Signed Gym)',
     categoryAll: 'All categories',
     anchorWord: 'Anchor arm',
@@ -190,10 +190,10 @@ const DICT = {
     hardwareLabel: 'Hardware target',
 
     atlasEyebrow: '06 / MODEL ATLAS & CONTRIBUTE',
-    atlasTitlePrefix: '129 Presets, Plugins, ',
+    atlasTitlePrefix: '143 Presets, Plugins, ',
     atlasTitleEm: 'Mechanism Studio & Contribute',
     atlasDesc:
-      'Browse all 10 architecture families across 129 registered presets, inspect live family diagrams and mechanism visualizers, or submit a verified run.',
+      'Browse all 10 architecture families across 143 registered presets, inspect live family diagrams and mechanism visualizers, or submit a verified run.',
     searchPlaceholder: 'Search preset, mechanism, or arxiv ID...',
     pluginsHeading: 'Drop-in Method Plugins',
     studioHeading: 'Interactive Mechanism Studio',
@@ -314,12 +314,12 @@ const DICT = {
 
     ablEyebrow: '03 / 受控消融与验证实验室',
     ablTitlePrefix: '单变量消融、',
-    ablTitleEm: '24 个假设验证与垂直赛道',
+    ablTitleEm: '30 个假设验证与垂直赛道',
     ablDesc:
-      '包含 10 套附带三指标对齐汇报的受控消融矩阵、24 项确定性验证实验以及扩散语言模型 / RLVR / 签名 Gym 赛道。',
-    suitesHeading: '受控消融矩阵（10 组）',
+      '包含 14 套附带三指标对齐汇报的受控消融矩阵、30 项确定性验证实验以及扩散语言模型 / RLVR / 签名 Gym 赛道。',
+    suitesHeading: '受控消融矩阵（14 组）',
     contrastsHeading: '单因子主效应对比',
-    labsHeading: '假设验证实验室（24 项）',
+    labsHeading: '假设验证实验室（30 项）',
     tracksHeading: '垂直执行赛道（DLM · RLVR · Signed Gym）',
     categoryAll: '全部分类',
     anchorWord: '基准对照臂',
@@ -378,10 +378,10 @@ const DICT = {
     hardwareLabel: '目标硬件',
 
     atlasEyebrow: '06 / 模型图谱与贡献指南',
-    atlasTitlePrefix: '129 个架构预设、插件、',
+    atlasTitlePrefix: '143 个架构预设、插件、',
     atlasTitleEm: '机理动画室与开放贡献',
     atlasDesc:
-      '检索全部 10 大家族共 129 个预设，查看专属结构示意图与交互式机理模拟器，或提交可复现实验与认领 T3 网格单元。',
+      '检索全部 10 大家族共 143 个预设，查看专属结构示意图与交互式机理模拟器，或提交可复现实验与认领 T3 网格单元。',
     searchPlaceholder: '搜索预设名称、核心机制或 arXiv 编号...',
     pluginsHeading: '即插即用方法插件',
     studioHeading: '核心机理交互演示室',

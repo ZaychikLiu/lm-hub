@@ -1,6 +1,8 @@
 """CPU-only scaling fits. N is a parameter count and D is a token count.
 
-Compute uses C = 6 N D. For MoE, supply effective N explicitly when desired;
+Without audited compute, C = 6 N D is the analytical convention. Points with C
+use their measured cost curve and constrain allocation to observed sizes.
+For MoE, supply effective N explicitly when desired;
 this statistical N is not the active parameter count used to estimate FLOPs.
 The coupled law is E + A N^-alpha + B D^-beta + G N^-alpha D^-beta.
 Its interaction is a phenomenological model, not a reproduction of Farseer.
@@ -118,9 +120,35 @@ def _fit(points: list[dict], fixed_E: float | None, coupled: bool) -> dict[str, 
     if coupled:
         params['G'] = math.exp(log_g)
 
+    audited = any("C" in point for point in points)
+    if audited and not all("C" in point for point in points):
+        raise ValueError("Audited compute must be supplied for every fit point")
+    observed_c = np.array([float(point["C"]) for point in points]) if audited else 6 * n * d
+    if not np.all(np.isfinite(observed_c) & (observed_c > 0)):
+        raise ValueError("Audited compute must be finite and positive")
+    unique_n = np.unique(n)
+    cost_curve = np.array([np.mean((observed_c / d)[n == size]) for size in unique_n])
+
     def optimal(compute: float) -> dict[str, float]:
         if not math.isfinite(compute) or compute < 6:
             raise ValueError("Compute budget must be finite and >= 6 FLOPs")
+        if audited:
+            # T0 data cannot support extrapolation to single-parameter models.
+            # Interpolate the audited per-token cost across observed model sizes.
+            def allocation(log_n):
+                log_cost = float(np.interp(log_n, np.log(unique_n), np.log(cost_curve)))
+                return math.log(compute) - log_cost
+
+            def audited_loss(log_n):
+                log_d = allocation(log_n)
+                return (e + math.exp(log_a - alpha * log_n) + math.exp(log_b - beta * log_d)
+                        + (math.exp(log_g - alpha * log_n - beta * log_d) if coupled else 0.))
+
+            grid = np.linspace(float(np.log(n.min())), float(np.log(n.max())), 513)
+            index = min(range(len(grid)), key=lambda i: audited_loss(float(grid[i])))
+            log_n = float(grid[index])
+            return {"C": compute, "N": math.exp(log_n), "D": math.exp(allocation(log_n)),
+                    "loss": audited_loss(log_n)}
         log_product = math.log(compute / 6)
 
         def loss_at(log_n: float) -> float:
@@ -155,20 +183,23 @@ def _fit(points: list[dict], fixed_E: float | None, coupled: bool) -> dict[str, 
         warnings.append('No residual degrees of freedom; the fit does not establish predictive validity.')
     if rank < count:
         warnings.append('Rank-deficient fit: parameters are not identifiable from these observations.')
+    if audited:
+        warnings.append("Allocation is bounded to observed model sizes using interpolated audited FLOPs/token; no extrapolation claim.")
     if free:
         warnings.append('Free E can be weakly identified; fix E or validate on held-out scaling rungs.')
     if coupled:
         warnings.append('Interaction is phenomenological; compare held-out errors before selecting it.')
     sst = float(np.sum((y - y.mean()) ** 2))
     r2 = (1 - sse / sst) if sst > 0 else (1.0 if sse < 1e-20 else 0.0)
-    budgets = np.geomspace(max(6., float(np.min(6 * n * d))), max(6., float(np.max(6 * n * d))), 20)
+    budgets = np.geomspace(max(6., float(observed_c.min())), max(6., float(observed_c.max())), 20)
     return {'params': params, **params, 'r2': r2, 'R2': r2,
             'mape': float(np.mean(np.abs((pred - y) / y)) * 100), 'mape_units': 'percent',
             'predicted_losses': pred.tolist(), 'residuals': (pred - y).tolist(),
             'frontier': [optimal(float(c)) for c in budgets], 'optimal_allocation': optimal,
             'rank': rank, 'n_points': len(y), 'n_fit_parameters': count,
             'iterations': iterations, 'warnings': warnings,
-            'compute_convention': 'C = 6 N D; N and D are absolute counts',
+            'compute_convention': ('C = interpolated audited FLOPs/token * D; observed N support' if audited
+                                   else 'C = 6 N D; N and D are absolute counts'),
             'law': 'E + A*N**(-alpha) + B*D**(-beta)' + (' + G*N**(-alpha)*D**(-beta)' if coupled else '')}
 
 
@@ -197,6 +228,9 @@ def verify_scaling_ladder(rungs: list[dict]) -> dict[str, Any]:
     for rung in rungs:
         if any(k in rung for k in ('C', 'compute', 'flops')):
             c = _value(rung, ('C', 'compute', 'flops'))
+        elif "flops_per_token" in rung:
+            d = _value(rung, ('D', 'd', 'tokens', 'n_tokens'))
+            c = float(rung["flops_per_token"]) * d
         else:
             n = _value(rung, ('N', 'n', 'params', 'n_params'))
             d = _value(rung, ('D', 'd', 'tokens', 'n_tokens'))

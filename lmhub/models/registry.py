@@ -255,6 +255,41 @@ _register("loop_urm", "looped", "Universal Reasoning Model", "Causal ConvSwiGLU 
           "2512.14693", ffn="conv_swiglu", loop_mode="fixed_recursive", loop_repeats=4, loop_truncate_bptt=2)
 
 
+_study("loop_prc_moe", "looped", "Sparse experts in a tied recurrent core.",
+       ffn="moe", loop_mode="prc", loop_repeats=3)
+_study("loop_loom_moe", "looped", "Iteration-specific routers with normalized expert outputs.",
+       ffn="moe", loop_mode="prc", loop_repeats=3,
+       moe_loop_router_mode="per_step", moe_post_norm=True)
+_study("loop_iter_adaln_moe", "looped", "Iteration-conditioned normalization with sparse experts.",
+       ffn="moe", loop_mode="prc", loop_repeats=3, loop_iter_adaln=True)
+_study("loop_latent_moe", "looped", "Recurrent expert dispatch in a compressed latent space.",
+       ffn="latent_moe", loop_mode="prc", loop_repeats=3)
+_study("loop_shared_pool_moe", "looped", "A shared expert pool across recurrent layers.",
+       ffn="moe", loop_mode="prc", loop_repeats=3, moe_shared_pool=True)
+_study("loop_hybrid_kda_mla_moe", "looped", "Recurrent and latent attention with a shared global cache.",
+       ffn="moe", loop_mode="prc", loop_repeats=3,
+       layer_mixers=("gqa", "kda", "mla", "gqa"), pe="nope",
+       loop_share_global_kv=True, qk_norm=False)
+_study("loop_attnres_moe", "looped", "Iteration-specific depth attention with sparse experts.",
+       ffn="moe", loop_mode="prc", loop_repeats=3,
+       residual="block_attnres", loop_untie_attnres_queries=True)
+_study("loop_mhc_moe", "looped", "Recurrent sparse experts with manifold residual routing.",
+       ffn="moe", loop_mode="prc", loop_repeats=3, residual="mhc")
+_study("loop_engram_moe", "looped", "Recurrent sparse experts with hashed n-gram memory.",
+       ffn="moe", loop_mode="prc", loop_repeats=3, memory_aug="engram")
+_study("engram_moe", "moe", "Sparse experts augmented with hashed n-gram memory.",
+       ffn="moe", memory_aug="engram")
+_study("loop_ouro_moe", "looped", "Multi-exit supervision of recurrent sparse experts.",
+       ffn="moe", loop_mode="ouro", loop_repeats=3)
+_study("loop_mor_moe", "looped", "Token-wise adaptive recursion through sparse experts.",
+       ffn="moe", loop_mode="mor", loop_repeats=3)
+_study("loop_urm_moe", "looped", "Convolutional experts with truncated recurrent backpropagation.",
+       ffn="moe", moe_expert_ffn="conv_swiglu", loop_mode="fixed_recursive",
+       loop_repeats=4, loop_truncate_bptt=2)
+_study("loop_yoco_u_moe", "looped", "Repeated self decoding with one shared cross-decoder cache.",
+       ffn="moe", mixer="yoco", loop_mode="yoco_u", loop_repeats=3)
+
+
 def get_preset(name: str, **overrides: Any) -> LMConfig:
     """Return a frozen configuration with validated caller overrides."""
     if name not in PRESETS:

@@ -124,7 +124,7 @@ LoopMode = Literal[
     "loopformer",
     "circle",
     "benice",
-    "plt", "discoloop", "foil", "huginn", "fixed_recursive", "fbt_shortcut", "deq",
+    "yoco_u", "plt", "discoloop", "foil", "huginn", "fixed_recursive", "fbt_shortcut", "deq",
 ]
 MemoryAugType = Literal["none", "engram", "xgram", "memory_attn", "pkm", "ple_stem", "cartridge", "oe"]
 LinearExecMode = Literal["chunkwise", "recurrent"]
@@ -235,6 +235,11 @@ class LMConfig:
 
     # Axis 2C: Depth Recurrence / Looped Transformer
     loop_mode: str = "none"
+    moe_loop_router_mode: Literal["shared", "per_step", "step_conditioned"] = "shared"
+    moe_post_norm: bool = False
+    loop_iter_adaln: bool = False
+    ouro_exit_mode: Literal["softmax", "survival"] = "softmax"
+    mtp_loss_weight: float = 0.3
     loop_repeats: int = 1
     loop_truncate_bptt: int = 0
     loop_prelude_layers: int = 1
@@ -280,7 +285,7 @@ class LMConfig:
     attnres_separate_sublayers: bool = True
     loop_untie_attnres_queries: bool = False
     moe_expert_choice_causal: bool = False
-    moe_expert_ffn: str = "swiglu"
+    moe_expert_ffn: Literal["swiglu", "relu2", "conv_swiglu"] = "swiglu"
     moe_num_zero_experts: int = 1
     mom_num_memories: int = 4
     mom_top_k: int = 2
@@ -371,16 +376,22 @@ class LMConfig:
             raise ValueError("KDA chunk_size should be <= 32 (16 recommended for FP32 range safety)")
         if self.beta_max >= 2.0:
             raise ValueError("beta_max must stay < 2.0 to avoid BF16 Householder reflection blow-up")
-        if self.loop_mode == "prc" and (self.loop_prelude_layers + self.loop_coda_layers) >= self.n_layers:
+        if self.loop_mode in ("prc", "fixed_recursive") and (self.loop_prelude_layers + self.loop_coda_layers) >= self.n_layers:
             raise ValueError("P-R-C loop requires n_layers > loop_prelude_layers + loop_coda_layers")
+        if self.loop_mode == "foil" and self.moe_dense_prefix_layers >= self.n_layers:
+            raise ValueError("Expert recurrence requires at least one expert layer")
+        if self.moe_loop_router_mode not in ("shared", "per_step", "step_conditioned"):
+            raise ValueError("Unknown loop router mode")
+        if self.ouro_exit_mode not in ("softmax", "survival") or self.mtp_loss_weight < 0:
+            raise ValueError("Invalid auxiliary objective configuration")
         if self.simplehc_group < 1 or self.msar_block_size_layers < 1:
             raise ValueError("Residual grouping sizes must be positive")
         if self.moe_num_zero_experts < 0 or not 0 < self.moe_top_p <= 1:
             raise ValueError("Invalid zero-expert nucleus routing configuration")
         if self.huginn_backprop_loops < 0 or self.huginn_mean <= 0 or self.huginn_sigma < 0:
             raise ValueError("Invalid Huginn recurrence configuration")
-        if self.moe_expert_ffn not in ("swiglu", "relu2"):
-            raise ValueError("moe_expert_ffn must be swiglu or relu2")
+        if self.moe_expert_ffn not in ("swiglu", "relu2", "conv_swiglu"):
+            raise ValueError("moe_expert_ffn must be swiglu, relu2, or conv_swiglu")
         if self.attnres_init_mode not in ("zero", "prev_focus"):
             raise ValueError("Unknown attnres_init_mode")
         if self.residual_combine not in ("mean", "sum"):

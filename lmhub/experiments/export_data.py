@@ -124,7 +124,6 @@ def _sanitize(value: Any, identities: tuple[str, ...] | None = None) -> Any:
             if identity:
                 value = re.sub(r"(?<!\w)" + re.escape(identity) + r"(?!\w)",
                                "[redacted-identity]", value, flags=re.IGNORECASE)
-        value = re.sub(r"/Users/[^\s\"<>]*", "[redacted-path]", value)
         value = re.sub(r"(?<!\w)[A-Za-z]:[\\/][^\s\"<>]+", "[redacted-path]", value)
         return re.sub(r"(?:^|(?<=[\s\"'=]))/(?:Users|home|var|tmp|opt|private|etc|root|Volumes)(?:/[^\s\"<>]*)+", "[redacted-path]", value)
     if isinstance(value, float) and not math.isfinite(value):
@@ -164,11 +163,16 @@ def _research_landscape() -> dict[str, Any]:
 
 
 _COST_FIELDS = ("params_total", "params_active", "params_effective", "flops_per_token",
-                "fixed_state_bytes", "kv_or_state_bytes_per_token")
+                "fixed_state_bytes", "kv_or_state_bytes_per_token", "params_dense_equiv",
+                "effective_depth", "algorithmic_flops_per_token",
+                "executed_reference_flops_per_token", "cost_basis", "comparison_basis")
 _CONFIG_FIELDS = ("d_model", "n_layers", "n_heads", "n_kv_heads", "head_dim", "d_ff",
                   "mixer", "pe", "residual", "norm", "ffn", "loop_mode", "memory_aug",
                   "moe_num_experts", "moe_top_k", "chunk_size", "beta_max", "learnable_sink",
-                  "output_gate", "use_xsa")
+                  "output_gate", "use_xsa", "loop_repeats", "loop_share_global_kv",
+                  "moe_expert_dim", "moe_latent_dim", "moe_loop_router_mode",
+                  "engram_table_size", "engram_dim", "engram_ngram",
+                  "kv_lora_rank", "q_lora_rank", "rope_head_dim", "dsa_indexer_dim")
 
 
 def _compact_benchmark(value: Any, *, root: bool = True) -> Any:
@@ -205,12 +209,21 @@ def _build_research_atlas() -> dict[str, Any]:
         torch.set_num_threads(1)
         for name, metadata in PRESET_META.items():
             config = get_preset(name)
-            cost = audit_model_cost(config)
+            cost = audit_model_cost(config, optimizer_step_tokens=4096)
+            cost["params_effective"] = math.sqrt(cost["params_total"] * cost["params_active"])
+            cost["cost_basis"] = ("algorithmic_top_k" if config.ffn in {"moe", "latent_moe"}
+                                  or config.loop_mode == "foil" else "executed_reference")
+            cost["comparison_basis"] = "architecture_cost_audit"
+            if cost["cost_basis"] == "algorithmic_top_k":
+                cost["flops_per_token"] = cost["algorithmic_flops_per_token"]
             if cost["unknown_ops"]:
                 raise ValueError(f"Incomplete cost audit for {name}: {cost['unknown_ops']}")
             cost.pop("elapsed_seconds", None)
             presets.append({"name": name, **metadata, "config_summary": {key: getattr(config, key) for key in _CONFIG_FIELDS},
-                            "config_fingerprint": config.fingerprint, "cost_audit": {key: cost[key] for key in _COST_FIELDS if key != "params_effective"}
+                            **{key: cost[key] for key in _COST_FIELDS if key in cost},
+                            **{key: getattr(config, key) for key in ("loop_repeats", "loop_share_global_kv",
+                               "moe_expert_dim", "moe_latent_dim", "moe_loop_router_mode")},
+                            "config_fingerprint": config.fingerprint, "cost_audit": {key: cost[key] for key in _COST_FIELDS if key in cost}
                             | {"unknown_ops": {}},
                             "cost_audit_complete": not bool(cost["unknown_ops"])})
     finally:
@@ -260,9 +273,9 @@ def run_vertical_tracks(*, fast: bool = False, seed: int = 42) -> dict[str, Any]
 
     dlm = run_dlm_vs_ar_multiepoch(steps=2 if fast else 8, epochs=2 if fast else 4, seed=seed)
     rl = [run_rlvr_demo(algorithm=name, steps=2 if fast else 8, mismatch_noise=noise,
-                        use_tis=tis, seed=seed)
-          for name, tis in (("grpo", False), ("grpo", True), ("gspo", True),
-                            ("cispo", True), ("reinforce_zero", False))
+                        use_tis=tis, seed=seed, completion_tokens=4, inner_updates=2, kl_coef=0.0)
+          for name, tis in (("grpo", False), ("grpo", True), ("gspo", False),
+                            ("cispo", False), ("reinforce_zero", False))
           for noise in (0.0, 0.6)]
     return _sanitize({
         "dlm_multiepoch": dlm,
@@ -289,7 +302,7 @@ def export_observatory_data(output_dir: str | Path = "website/src/data", fast: b
     # Serialize everything before writing: malformed metadata must not truncate an export.
     documents = [json.dumps(_sanitize(data), ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
                  for data in (_compact_benchmark(benchmark), atlas)]
-    if any("/Users/" in document for document in documents):
+    if any(re.search(r"/(?:Users|home)/", document) for document in documents):
         raise ValueError("Local user path in observatory export")
     directory = Path(output_dir)
     directory.mkdir(parents=True, exist_ok=True)
@@ -300,13 +313,13 @@ def export_observatory_data(output_dir: str | Path = "website/src/data", fast: b
     t3_path = repo_root / "configs/scaling/t3.json"
     if t3_path.is_file():
         t3_doc = json.dumps(_sanitize(json.loads(t3_path.read_text(encoding="utf-8"))), ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
-        if "/Users/" in t3_doc:
+        if re.search(r"/(?:Users|home)/", t3_doc):
             raise ValueError("Local user path in t3 export")
         (directory / "t3_scaling.json").write_text(t3_doc, encoding="utf-8")
     arena_files = sorted((repo_root / "results/arena").glob("*.json")) if (repo_root / "results/arena").is_dir() else []
     arena_cards = [_sanitize(json.loads(p.read_text(encoding="utf-8"))) for p in arena_files]
     arena_doc = json.dumps(arena_cards, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
-    if "/Users/" in arena_doc:
+    if re.search(r"/(?:Users|home)/", arena_doc):
         raise ValueError("Local user path in arena export")
     (directory / "arena_cards.json").write_text(arena_doc, encoding="utf-8")
     return paths

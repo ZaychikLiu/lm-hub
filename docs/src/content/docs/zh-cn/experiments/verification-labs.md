@@ -1,6 +1,6 @@
 ---
-title: 假设验证实验室（24 项）
-description: 可由 CLI 单独触发并复现的 24 项控制变量验证实验。
+title: 假设验证实验室（30 项）
+description: 可由 CLI 单独触发并复现的 30 项控制变量验证实验。
 ---
 
 所有实验均可在本地 CPU 秒级确定性复现（详见[交互实验室视图](https://zaychikliu.github.io/lm-hub/#ablations)）：
@@ -35,3 +35,9 @@ python3 -m lmhub conjectures --all
 | `model_carving_vs_batch_early_exit` | `depth` | Static carving and batch utilization | `python3 -m lmhub conjectures --lab model_carving_vs_batch_early_exit` | mechanism_demonstrated |
 | `platos_key_procrustes_transfer` | `representation` | Orthogonal feature-space transfer | `python3 -m lmhub conjectures --lab platos_key_procrustes_transfer` | verified |
 | `convextok_lp_bound_and_i32_audit` | `tokenization` | Vocabulary compression and counter width | `python3 -m lmhub conjectures --lab convextok_lp_bound_and_i32_audit` | verified |
+| `loop_moe_router_specialization_vs_collapse` | `routing` | Loop expert specialization | `python3 -m lmhub conjectures --lab loop_moe_router_specialization_vs_collapse` | verified |
+| `loop_kv_augmentation_idempotence_and_cache_oracle` | `oracles` | Loop cache augmentation oracle | `python3 -m lmhub conjectures --lab loop_kv_augmentation_idempotence_and_cache_oracle` | verified |
+| `loop_residual_conditioning_and_depth_stability` | `depth` | Loop residual conditioning | `python3 -m lmhub conjectures --lab loop_residual_conditioning_and_depth_stability` | verified |
+| `mor_moe_joint_routing_and_fragmentation` | `routing` | Joint depth and expert routing | `python3 -m lmhub conjectures --lab mor_moe_joint_routing_and_fragmentation` | verified |
+| `sparse_moe_algorithmic_vs_executed_flops_audit` | `compute` | Sparse expert cost accounting | `python3 -m lmhub conjectures --lab sparse_moe_algorithmic_vs_executed_flops_audit` | verified |
+| `mla_qknorm_absorption_and_loop_count_params_oracle` | `oracles` | Latent attention and depth oracles | `python3 -m lmhub conjectures --lab mla_qknorm_absorption_and_loop_count_params_oracle` | verified |

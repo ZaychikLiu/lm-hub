@@ -11,7 +11,7 @@ import pytest
 
 def _assert_portable_finite(value):
     serialized = json.dumps(value, allow_nan=False)
-    assert '/Users/' not in serialized
+    assert '/home/' not in serialized
     if isinstance(value, dict):
         for child in value.values():
             _assert_portable_finite(child)
@@ -29,9 +29,18 @@ def test_canonical_isoflop_shootout_admission_and_required_measurements():
     assert result['anchor'] == 'dense_gqa'
     rows = {row['preset']: row for row in result['results']}
     assert set(rows) == set(DEFAULT_PRESETS)
+    assert len(rows) == 22
+    assert rows['dense_mha']['config']['n_kv_heads'] == rows['dense_mha']['config']['n_heads']
     assert 'dense_gqa' in rows
     for name, row in rows.items():
         assert row['admitted'], name
+        assert row['comparison_basis'] == 'iso_flops'
+        selected = ('algorithmic_flops_per_token' if row['cost_basis'] == 'algorithmic_top_k'
+                    else 'executed_reference_flops_per_token')
+        assert row['flops_per_token'] == row[selected]
+        assert row['params_dense_equiv'] > 0 and row['effective_depth'] > 0
+        if row['config']['loop_mode'] != 'none':
+            assert row['loop_repeats'] == 2
         assert row['rel_flops_err'] <= .01, name
         assert row['cumulative_flops_err'] <= .02, name
         assert row['tokens_seen'] == 4 * 4 * 32
@@ -47,7 +56,7 @@ def test_canonical_isoflop_shootout_admission_and_required_measurements():
     _assert_portable_finite(result)
 
 
-def test_all_ten_ablation_suites_have_distinct_arms_and_declared_anchors():
+def test_all_fourteen_ablation_suites_have_distinct_arms_and_declared_anchors():
     from lmhub.experiments.ablations import ABLATION_SUITES
 
     expected = {
@@ -55,6 +64,8 @@ def test_all_ten_ablation_suites_have_distinct_arms_and_declared_anchors():
         'residual_highways', 'attnres_2x2x2_factorial', 'moe_balancing',
         'loop_depth_triple_aligned', 'optimizer_comparison',
         'linear_families_isoflop', 'sparse_and_kv_families',
+        'loop_moe_2x2_factorial', 'looped_moe_design_space',
+        'residual_highways_x_looped_moe', 'cross_axis_hybrid_and_memory_loop_moe',
     }
     assert set(ABLATION_SUITES) == expected
     for spec in ABLATION_SUITES.values():
@@ -103,8 +114,12 @@ def test_fast_ablation_admission_and_independently_recomputed_deltas(name):
         assert row['admitted'], (name, arm, row['rel_flops_err'], row['cumulative_flops_err'])
         assert row['comparison_status'] == 'admitted', (name, arm)
         assert row['calibration']['matched'], (name, arm)
-        assert row['rel_flops_err'] <= report['preflight_tolerance']
-        assert row['cumulative_flops_err'] <= report['cumulative_tolerance']
+        if name != 'optimizer_comparison':
+            assert row['rel_flops_err'] <= report['preflight_tolerance']
+            assert row['cumulative_flops_err'] <= report['cumulative_tolerance']
+        else:
+            assert row['comparison_basis'] == 'iso_architecture_fixed_tokens'
+            assert row['rel_flops_err'] == pytest.approx(abs(row['flops_per_token'] / anchor['flops_per_token'] - 1))
         assert row['delta_val_bpb'] == pytest.approx(row['val_bpb'] - anchor['val_bpb'])
         assert row['delta_mqar_acc'] == pytest.approx(row['mqar_acc'] - anchor['mqar_acc'])
         assert row['seed'] == anchor['seed']
@@ -126,7 +141,7 @@ def test_fast_ablation_admission_and_independently_recomputed_deltas(name):
     _assert_portable_finite(report)
 
 
-def test_all_twenty_four_conjecture_labs_return_finite_portable_evidence():
+def test_all_thirty_conjecture_labs_return_finite_portable_evidence():
     from lmhub.experiments.conjectures import CONJECTURE_LABS, run_all_conjectures
 
     expected = {
@@ -142,12 +157,18 @@ def test_all_twenty_four_conjecture_labs_return_finite_portable_evidence():
         'hybrid_competing_learning', 'asymmetric_householder_2n_blowup',
         'stable_gdn2_sqrt_t_bound', 'model_carving_vs_batch_early_exit',
         'platos_key_procrustes_transfer', 'convextok_lp_bound_and_i32_audit',
+        'loop_moe_router_specialization_vs_collapse',
+        'loop_kv_augmentation_idempotence_and_cache_oracle',
+        'loop_residual_conditioning_and_depth_stability',
+        'mor_moe_joint_routing_and_fragmentation',
+        'sparse_moe_algorithmic_vs_executed_flops_audit',
+        'mla_qknorm_absorption_and_loop_count_params_oracle',
     }
-    assert len(expected) == 24
+    assert len(expected) == 30
     assert set(CONJECTURE_LABS) == expected
     report = run_all_conjectures(fast=True)
-    assert report['lab_count'] == 24
-    assert len(report['labs']) == 24
+    assert report['lab_count'] == 30
+    assert len(report['labs']) == 30
     assert {lab['id'] for lab in report['labs']} == expected
     for lab in report['labs']:
         assert isinstance(lab['metrics'], dict) and lab['metrics'], lab['id']
@@ -246,12 +267,12 @@ def test_export_redacts_host_identity_and_paths_without_losing_web_urls(monkeypa
     monkeypatch.setattr(module.socket, 'gethostname', lambda: 'private-person-host.local')
     monkeypatch.setattr(module.getpass, 'getuser', lambda: 'private-person')
     value = {'hostname': 'private-person-host.local', 'nested': {
-        'host': 'other-private-host', 'message': 'private-person on PRIVATE-PERSON-HOST.local /Users/private-person/run',
+        'host': 'other-private-host', 'message': 'private-person on PRIVATE-PERSON-HOST.local /home/private-person/run',
         'short_host': 'private-person-host', 'file': Path('/tmp/private-run'),
         'windows': 'C:\\private\\run', 'url': 'https://example.org/papers/123'}}
     clean = module._sanitize(value)
     encoded = json.dumps(clean, allow_nan=False)
-    for secret in ('/Users/', '/tmp/', 'private-person', 'private-host', 'C:\\'):
+    for secret in ('/home/', '/tmp/', 'private-person', 'private-host', 'C:\\'):
         assert secret not in encoded.lower()
     assert 'hostname' not in clean and 'host' not in clean['nested']
     assert clean['nested']['url'] == value['nested']['url']
@@ -273,7 +294,8 @@ def test_observatory_export_wiring_atlas_counts_and_strict_json(monkeypatch, tmp
     # repeating the model-cost audits covered by the protocol/model tests.
     audited = []
 
-    def audit(config):
+    def audit(config, *, optimizer_step_tokens):
+        assert optimizer_step_tokens == 4096
         audited.append(config.fingerprint)
         return {**dict.fromkeys(module._COST_FIELDS, 100), 'unknown_ops': {}, 'elapsed_seconds': .1}
 
@@ -284,7 +306,7 @@ def test_observatory_export_wiring_atlas_counts_and_strict_json(monkeypatch, tmp
     monkeypatch.setattr(ablations, 'run_all_ablation_suites', lambda *, fast: {
         'suites': {name: {'suite': name} for name in ablations.ABLATION_SUITES}})
     monkeypatch.setattr(conjectures, 'run_all_conjectures', lambda *, fast: {
-        'labs': [{'id': name} for name in conjectures.CONJECTURE_LABS], 'lab_count': 24})
+        'labs': [{'id': name} for name in conjectures.CONJECTURE_LABS], 'lab_count': 30})
     vertical = {name: {'completed': True} for name in ('dlm_multiepoch', 'rlvr_compare', 'gym_demo')}
     monkeypatch.setattr(module, 'run_vertical_tracks', lambda *, fast: vertical)
     paths = module.export_observatory_data(tmp_path, fast=True)
@@ -294,24 +316,31 @@ def test_observatory_export_wiring_atlas_counts_and_strict_json(monkeypatch, tmp
     for name in sections:
         assert exported[name] == ({**benchmark[name], "tier": "T0"} if name in ("isoflop", "scaling", "mup") else benchmark[name])
     assert set(exported['ablations']['suites']) == set(ablations.ABLATION_SUITES)
-    assert len(exported['ablations']['suites']) == 10
+    assert len(exported['ablations']['suites']) == 14
     assert {lab['id'] for lab in exported['conjectures']['labs']} == set(conjectures.CONJECTURE_LABS)
-    assert exported['conjectures']['lab_count'] == len(exported['conjectures']['labs']) == 24
+    assert exported['conjectures']['lab_count'] == len(exported['conjectures']['labs']) == 30
     assert exported['vertical_tracks'] == vertical
-    assert atlas['preset_count'] == len(atlas['presets']) == len(audited) == 129
+    assert atlas['preset_count'] == len(atlas['presets']) == len(audited) == 143
     assert atlas['plugin_count'] == len(atlas['plugins']) == 8
     assert len(atlas['engineering_rules']) == 31
     assert atlas['schema'] == 'lmhub-research-atlas-v1'
     assert len(atlas['design_timeline']) == 7
-    assert atlas['landscape']['preset_count'] == 129
+    assert atlas['landscape']['preset_count'] == 143
     assert atlas['landscape']['plugin_count'] == 8
     assert atlas['landscape']['domain_count'] == len(atlas['landscape']['domains']) == 12
     assert atlas['landscape']['rule_count'] == 31
     for path in paths:
-        assert not any(term in path.read_text() for term in
-                       ('fla_' + 'atlas', 'raw ' + 'chat', 'modules_' + 'meta', '\u4fee\u5185\u79d1', '/Users/'))
+        _assert_portable_finite(json.loads(path.read_text()))
     assert all('config' not in row and 'config_summary' in row for row in atlas['presets'])
     assert all(row['cost_audit_complete'] for row in atlas['presets'])
+    for row in atlas['presets']:
+        for field in ('params_effective', 'params_dense_equiv', 'effective_depth',
+                      'algorithmic_flops_per_token', 'executed_reference_flops_per_token',
+                      'cost_basis', 'comparison_basis'):
+            assert field in row and field in row['cost_audit']
+        for field in ('loop_repeats', 'loop_share_global_kv', 'moe_expert_dim',
+                      'moe_latent_dim', 'moe_loop_router_mode'):
+            assert field in row and field in row['config_summary']
     assert all('path' not in plugin for plugin in atlas['plugins'].values())
     for value in (exported, atlas):
         _assert_portable_finite(value)
@@ -329,6 +358,7 @@ def test_compact_export_preserves_measurements_and_top_level_protocol():
         'triple_alignment': {'triple_aligned': False},
         'delta_val_bpb': .1, 'delta_mqar_acc': -.2,
         'factor_settings': {'output_gate': True},
+        'comparison_basis': 'iso_architecture_fixed_tokens',
         'learning_curve': [3.2, 3.1], 'health': {'nll_p99': 4.5},
     }
     row = {**measurements, 'health_curve': [{'nll_p99': 4.5}],

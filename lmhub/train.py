@@ -139,6 +139,25 @@ class _CheckpointState:
             else:
                 set_optimizer_state_dict(self.model, self.optimizer, state, options=options)
         else:
+            if self.optimizer is not None and len(state["param_groups"]) == 1 and len(self.optimizer.param_groups) > 1:
+                # Older checkpoints stored model-order parameters in one AdamW group.
+                old_group = state["param_groups"][0]
+                parameters = list(self.model.parameters())
+                if len(old_group["params"]) != len(parameters):
+                    raise ValueError("Legacy optimizer parameter count mismatch")
+                old_ids = {id(p): key for p, key in zip(parameters, old_group["params"])}
+                current = self.optimizer.state_dict()
+                migrated = {"state": {}, "param_groups": []}
+                for live, saved in zip(self.optimizer.param_groups, current["param_groups"]):
+                    group = {**old_group, **saved}
+                    for key in ("lr", "betas", "eps", "amsgrad"):
+                        if key in old_group:
+                            group[key] = old_group[key]
+                    migrated["param_groups"].append(group)
+                    for p, key in zip(live["params"], saved["params"]):
+                        if old_ids[id(p)] in state["state"]:
+                            migrated["state"][key] = state["state"][old_ids[id(p)]]
+                state = migrated
             (self.optimizer or self.model).load_state_dict(state)
 
 
@@ -252,7 +271,8 @@ def train(args):
     elif distributed:
         model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[local] if device.type == 'cuda' else None)
     base = model.module if hasattr(model, 'module') else model
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    from lmhub.optim.optimizers import build_optimizer
+    optimizer = build_optimizer(base, name="adamw", lr=args.lr, weight_decay=args.weight_decay)
     checkpoint_model = _CheckpointState(base, fsdp=backend == 'fsdp2')
     checkpoint_optimizer = _CheckpointState(base, optimizer, fsdp=backend == 'fsdp2')
     stream = TrainingStream(config, args, rank, world)
@@ -295,7 +315,7 @@ def train(args):
             lr = learning_rate(step, args.steps, args.lr, args.warmup_steps, args.lr_schedule)
             for group in optimizer.param_groups:
                 group['lr'] = lr
-            loss_value = 0.
+            loss_value = ce_value = aux_value = 0.
             for micro in range(args.grad_accum):
                 x, y = stream.batch()
                 if tpu:
@@ -307,11 +327,14 @@ def train(args):
                     model.set_requires_gradient_sync(micro + 1 == args.grad_accum)
                 with sync:
                     with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=args.bf16):
-                        loss = model(x, y)['loss'] / args.grad_accum
+                        outputs = model(x, y)
+                        loss = outputs['loss'] / args.grad_accum
                     if not torch.isfinite(loss):
                         raise FloatingPointError('Non-finite training loss')
                     loss.backward()
                 loss_value += float(loss.detach())
+                ce_value += float(outputs["ce_loss"].detach()) / args.grad_accum
+                aux_value += float(outputs["aux_loss"].detach()) / args.grad_accum
             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip, error_if_nonfinite=True)
             if tpu:
                 from lmhub.backends.tpu_xla import optimizer_step
@@ -321,7 +344,7 @@ def train(args):
             base.update_moe_biases()
             state.update(step=step, cumulative_flops=state['cumulative_flops'] + per_step,
                          tokens=state['tokens'] + tokens_per_step)
-            event = {'step': step, 'train_loss': loss_value, 'lr': lr, 'grad_norm': float(grad_norm),
+            event = {'step': step, 'train_loss': loss_value, 'ce_loss': ce_value, 'aux_loss': aux_value, 'lr': lr, 'grad_norm': float(grad_norm),
                      'cumulative_flops': state['cumulative_flops']}
             if step % args.eval_every == 0 or step == args.steps:
                 metrics = evaluate_bpb_and_cdf(model, validation)

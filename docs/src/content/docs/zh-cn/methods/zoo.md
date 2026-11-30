@@ -1,9 +1,9 @@
 ---
-title: 模型预设目录（129 个架构）
-description: 按 10 大家族分类的 129 个规范五轴架构预设清单。
+title: 模型预设目录（143 个架构）
+description: 按 10 大家族分类的 143 个规范五轴架构预设清单。
 ---
 
-本页由 `website/src/data/research_atlas.json` 自动生成，覆盖全部 **10 个架构家族、129 个规范预设**。在[观测台图谱](https://zaychikliu.github.io/lm-hub/#atlas)可按家族筛选、预览架构图或载入五轴设计器。
+本页由 `website/src/data/research_atlas.json` 自动生成，覆盖全部 **10 个架构家族、143 个规范预设**。在[观测台图谱](https://zaychikliu.github.io/lm-hub/#atlas)可按家族筛选、预览架构图或载入五轴设计器。
 
 ## 稠密基线 (`baseline`, 4)
 
@@ -88,24 +88,37 @@ description: 按 10 大家族分类的 129 个规范五轴架构预设清单。
 | `yoco` (YOCO) | `yoco` / `rope` / `prenorm` / `swiglu` / `none` | Cache once across the decoder midpoint. | 2405.05254 |
 | `yoco_pp` (YOCO++) | `yoco_pp` / `rope` / `prenorm` / `swiglu` / `none` | Shared cross-layer decoder context. | — |
 
-## 循环深度 (`looped`, 15)
+## 循环深度 (`looped`, 28)
 
 | 预设 (`id`) | 核心轴 (`mixer` / `pe` / `residual` / `ffn` / `loop`) | 关键机制 | arXiv |
 |---|---|---|---|
+| `loop_attnres_moe` (loop attnres moe) | `gqa` / `rope` / `block_attnres` / `moe` / `prc` | Iteration-specific depth attention with sparse experts. | — |
 | `loop_circle` (loop circle) | `gqa` / `rope` / `prenorm` / `swiglu` / `circle` | Tied depth with circle recurrence. | — |
 | `loop_deeploop` (DeepLoop) | `gqa` / `rope` / `prenorm` / `swiglu` / `deeploop` | Scaled residuals stabilize a tied repeated stack. | — |
 | `loop_discoloop` (loop discoloop) | `gqa` / `rope` / `prenorm` / `swiglu` / `discoloop` | Tied depth with discoloop recurrence. | — |
+| `loop_engram_moe` (loop engram moe) | `gqa` / `rope` / `prenorm` / `moe` / `prc` | Recurrent sparse experts with hashed n-gram memory. | — |
 | `loop_fixed_recursive` (loop fixed recursive) | `gqa` / `rope` / `prenorm` / `swiglu` / `fixed_recursive` | Tied depth with fixed_recursive recurrence. | — |
 | `loop_foil` (loop foil) | `gqa` / `rope` / `prenorm` / `moe` / `foil` | Tied depth with foil recurrence. | — |
 | `loop_huginn` (loop huginn) | `gqa` / `rope` / `prenorm` / `swiglu` / `huginn` | Tied depth with huginn recurrence. | — |
+| `loop_hybrid_kda_mla_moe` (loop hybrid kda mla moe) | `gqa` / `nope` / `prenorm` / `moe` / `prc` | Recurrent and latent attention with a shared global cache. | — |
+| `loop_iter_adaln_moe` (loop iter adaln moe) | `gqa` / `rope` / `prenorm` / `moe` / `prc` | Iteration-conditioned normalization with sparse experts. | — |
+| `loop_latent_moe` (loop latent moe) | `gqa` / `rope` / `prenorm` / `latent_moe` / `prc` | Recurrent expert dispatch in a compressed latent space. | — |
+| `loop_loom_moe` (loop loom moe) | `gqa` / `rope` / `prenorm` / `moe` / `prc` | Iteration-specific routers with normalized expert outputs. | — |
 | `loop_loopformer` (loop loopformer) | `gqa` / `rope` / `prenorm` / `swiglu` / `loopformer` | Tied depth with loopformer recurrence. | — |
+| `loop_mhc_moe` (loop mhc moe) | `gqa` / `rope` / `mhc` / `moe` / `prc` | Recurrent sparse experts with manifold residual routing. | — |
 | `loop_mor` (Mixture of Recursions) | `gqa` / `rope` / `prenorm` / `swiglu` / `mor` | Route individual tokens through repeated depth. | — |
+| `loop_mor_moe` (loop mor moe) | `gqa` / `rope` / `prenorm` / `moe` / `mor` | Token-wise adaptive recursion through sparse experts. | — |
 | `loop_ouro` (Ouro Multi-exit) | `gqa` / `rope` / `prenorm` / `swiglu` / `ouro` | Learn a distribution over recurrent exits. | — |
+| `loop_ouro_moe` (loop ouro moe) | `gqa` / `rope` / `prenorm` / `moe` / `ouro` | Multi-exit supervision of recurrent sparse experts. | — |
 | `loop_plt` (loop plt) | `gqa` / `rope` / `prenorm` / `swiglu` / `plt` | Tied depth with plt recurrence. | — |
 | `loop_prc` (Prelude–Recurrent–Coda) | `gqa` / `rope` / `prenorm` / `swiglu` / `prc` | Repeat a tied core between untied endpoints. | — |
+| `loop_prc_moe` (loop prc moe) | `gqa` / `rope` / `prenorm` / `moe` / `prc` | Sparse experts in a tied recurrent core. | — |
+| `loop_shared_pool_moe` (loop shared pool moe) | `gqa` / `rope` / `prenorm` / `moe` / `prc` | A shared expert pool across recurrent layers. | — |
 | `loop_shift1_fbt` (loop shift1 fbt) | `gqa` / `rope` / `prenorm` / `swiglu` / `shift1_fbt` | Tied depth with shift1_fbt recurrence. | — |
 | `loop_urm` (Universal Reasoning Model) | `gqa` / `rope` / `prenorm` / `conv_swiglu` / `fixed_recursive` | Causal ConvSwiGLU with truncated loop backpropagation. | 2512.14693 |
+| `loop_urm_moe` (loop urm moe) | `gqa` / `rope` / `prenorm` / `moe` / `fixed_recursive` | Convolutional experts with truncated recurrent backpropagation. | — |
 | `loop_ut_act` (loop ut act) | `gqa` / `rope` / `prenorm` / `swiglu` / `ut_act` | Tied depth with ut_act recurrence. | — |
+| `loop_yoco_u_moe` (loop yoco u moe) | `yoco` / `rope` / `prenorm` / `moe` / `yoco_u` | Repeated self decoding with one shared cross-decoder cache. | — |
 | `t3_looped_moe` (t3 looped moe) | `mha` / `rope` / `prenorm` / `moe` / `prc` | Shared expert core repeated between independent endpoints. | — |
 
 ## 残差通道 (`residual`, 20)
@@ -133,10 +146,11 @@ description: 按 10 大家族分类的 129 个规范五轴架构预设清单。
 | `whitematter` (whitematter) | `gqa` / `rope` / `whitematter` / `swiglu` / `none` | whitematter depth information routing. | — |
 | `xhc` (xhc) | `gqa` / `rope` / `xhc` / `swiglu` / `none` | xhc depth information routing. | — |
 
-## 混合专家 (`moe`, 8)
+## 混合专家 (`moe`, 9)
 
 | 预设 (`id`) | 核心轴 (`mixer` / `pe` / `residual` / `ffn` / `loop`) | 关键机制 | arXiv |
 |---|---|---|---|
+| `engram_moe` (engram moe) | `gqa` / `rope` / `prenorm` / `moe` / `none` | Sparse experts augmented with hashed n-gram memory. | — |
 | `latent_moe` (Latent MoE) | `gqa` / `rope` / `prenorm` / `latent_moe` / `none` | Dispatch experts in a narrower latent space. | — |
 | `moe_aux_free` (Auxiliary-free MoE) | `gqa` / `rope` / `prenorm` / `moe` / `none` | Fine-grained experts with unbiased output weights. | 2412.19437 |
 | `moe_hash` (Hash-routed MoE) | `gqa` / `rope` / `prenorm` / `moe` / `none` | Deterministic token-ID expert selection. | — |

@@ -91,7 +91,10 @@ def _observations(value, result=None):
                     else:
                         _observations(entry, result)
             elif isinstance(item, dict):
-                _observations(item, result)
+                if key == "routing_entropy_by_step":
+                    result.setdefault(key, []).append(item)
+                else:
+                    _observations(item, result)
     elif isinstance(value, (list, tuple)):
         for item in value:
             _observations(item, result)
@@ -164,6 +167,8 @@ class InternalHealthMonitor:
             "moe_load_cv": _reduce(observations, ("moe_load_cv", "load_cv")),
             "moe_dead_frac": _reduce(observations, ("moe_dead_frac", "dead_frac", "dead_expert_frac")),
             "moe_tie_ratio": _reduce(observations, ("moe_tie_ratio", "tie_ratio")),
+            "cross_loop_jaccard": _reduce(observations, ("cross_loop_jaccard",), "mean"),
+            "routing_entropy_by_step": observations.get("routing_entropy_by_step", []),
             "effective_rank": None, "nll_p99": None, "alerts": [],
         }
         # Pre-normalization/residual observations expose outliers that a later
@@ -213,7 +218,13 @@ class InternalHealthMonitor:
                      if p.ndim >= 2 and bool(torch.isfinite(p).all())}
             result["effective_rank"] = sum(ranks.values()) / len(ranks) if ranks else None
             result["effective_rank_by_parameter"] = ranks
-            if any(rank < 1.5 and min(params[name].shape) > 2 for name, rank in ranks.items()):
+            from lmhub.models.macro.residual import HyperConnectionRouter
+            intentional_zero = {id(module.dynamic.weight) for module in model.modules()
+                                if isinstance(module, HyperConnectionRouter)}
+            intentional_zero.update(id(parameter) for name, parameter in params.items()
+                                    if name.endswith("depth_queries"))
+            if any(rank < 1.5 and min(params[name].shape) > 2
+                   and id(params[name]) not in intentional_zero for name, rank in ranks.items()):
                 result["alerts"].append("rank_collapse")
         thresholds = {"grad_norm": (1e3, "gradient_explosion"),
                       "update_to_weight_rms": (.1, "excessive_effective_learning_rate"),

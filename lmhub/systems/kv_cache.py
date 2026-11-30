@@ -29,11 +29,15 @@ class ArchMemoryProfile:
     hybrid_global_every: int = 0
     state_bytes_per_elem: float = 4.0
     kv_bytes_per_elem: float = 2.0
+    loop_repeats: int = 4
 
 
 ARCHITECTURES = ("mha", "gqa", "mqa", "mla", "gva_kv", "swa", "gdn", "kda",
                  "hybrid_3_1_gdn_full", "hybrid_3_1_kda_mla",
                  "hybrid_5_1_swa_full", "yoco")
+LOOP_ARCHITECTURES = ("Looped-Dense",
+                 "Looped-MoE (Unshared KV)", "Looped-MoE (Shared KV)",
+                 "Hybrid KDA+MLA Looped-MoE", "LatentMoE-Loop")
 
 
 class CacheMemoryResult(dict):
@@ -66,7 +70,8 @@ def compute_cache_bytes(profile: ArchMemoryProfile, seq_len: int, batch_size: in
                                  ("n_layers", "d_model", "n_heads", "n_kv_heads", "head_dim", "window_size")),
                                ("kv_lora_rank", p.kv_lora_rank, 0),
                                ("rope_head_dim", p.rope_head_dim, 0),
-                               ("hybrid_global_every", p.hybrid_global_every, 0)):
+                               ("hybrid_global_every", p.hybrid_global_every, 0),
+                               ("loop_repeats", p.loop_repeats, 1)):
         if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
             raise ValueError(f"{name} must be an integer >= {minimum}")
     if p.n_heads % p.n_kv_heads:
@@ -74,7 +79,7 @@ def compute_cache_bytes(profile: ArchMemoryProfile, seq_len: int, batch_size: in
     if any(not math.isfinite(x) or x <= 0 for x in (p.kv_bytes_per_elem, p.state_bytes_per_elem)):
         raise ValueError("element sizes must be finite and positive")
     a = "gva_kv" if p.arch_name == "gva" else p.arch_name
-    if a not in ARCHITECTURES:
+    if a not in ARCHITECTURES + LOOP_ARCHITECTURES:
         raise ValueError(f"Unknown architecture: {p.arch_name}")
     full = 2 * p.n_heads * p.head_dim * p.kv_bytes_per_elem * seq_len
     gqa = 2 * p.n_kv_heads * p.head_dim * p.kv_bytes_per_elem * seq_len
@@ -82,13 +87,20 @@ def compute_cache_bytes(profile: ArchMemoryProfile, seq_len: int, batch_size: in
     state = p.n_heads * p.head_dim ** 2 * p.state_bytes_per_elem
     state *= max(1, seq_len) if replay_ssm else 1
     kv = recurrent = 0.0
-    if a in ("gdn", "kda"):
+    if a in {"Looped-Dense", "Looped-MoE (Unshared KV)", "LatentMoE-Loop"}:
+        kv = p.n_layers * p.loop_repeats * gqa
+    elif a == "Looped-MoE (Shared KV)":
+        kv = p.n_layers * gqa
+    elif a == "Hybrid KDA+MLA Looped-MoE":
+        kv = (p.n_layers // 4) * mla
+        recurrent = (p.n_layers - p.n_layers // 4) * p.loop_repeats * state
+    elif a in ("gdn", "kda"):
         recurrent = p.n_layers * state
     elif a.startswith("hybrid_"):
         every = p.hybrid_global_every or (6 if a == "hybrid_5_1_swa_full" else 4)
         global_layers = p.n_layers // every
         local_layers = p.n_layers - global_layers
-        kv = global_layers * (mla if a == "hybrid_3_1_kda_mla" else full)
+        kv = global_layers * (mla if a == "hybrid_3_1_kda_mla" else gqa if a == "hybrid_3_1_gdn_full" else full)
         if a == "hybrid_5_1_swa_full":
             kv += local_layers * 2 * p.n_kv_heads * p.head_dim * p.kv_bytes_per_elem * min(seq_len, p.window_size)
         else:

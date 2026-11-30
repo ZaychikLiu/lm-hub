@@ -41,7 +41,7 @@ def test_cache_layout_exact_counts_and_batch_scaling(arch):
         'mqa': (12 * full / 8, 0), 'mla': (12 * mla, 0),
         'gva_kv': (12 * 3 * 16 * 2 * length, 0), 'swa': (12 * gqa / 2, 0),
         'gdn': (0, 12 * state), 'kda': (0, 12 * state),
-        'hybrid_3_1_gdn_full': (3 * full, 9 * state),
+        'hybrid_3_1_gdn_full': (3 * gqa, 9 * state),
         'hybrid_3_1_kda_mla': (3 * mla, 9 * state),
         'hybrid_5_1_swa_full': (2 * full + 10 * gqa / 2, 0),
         'yoco': (gqa, 6 * state),

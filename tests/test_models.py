@@ -26,7 +26,7 @@ def tiny_preset(name):
 
 
 def test_registry_has_all_canonical_presets():
-    assert len(PRESETS) == 129
+    assert len(PRESETS) == 143
     original = {
         'dense_gqa', 'dense_mha', 'gdn', 'kda', 'deltanet', 'gla', 'mamba2',
         'dsa', 'nsa', 'moba', 'mla', 'yoco', 'yoco_pp',
@@ -93,7 +93,7 @@ def test_preset_forward_backward_counts_and_exact_role_partition(name):
         assert counts['active'] < counts['total']
     else:
         assert counts['active'] == counts['total']
-    if model.config.loop_mode != 'none':
+    if model.config.loop_mode != 'none' or model.config.moe_shared_pool or model.config.residual == 'simple_hc':
         assert counts['dense_equiv'] > counts['active']
     else:
         assert counts['dense_equiv'] == counts['active']
@@ -118,7 +118,7 @@ CONFIG_PATHS = sorted((Path(__file__).resolve().parents[1] / 'configs').glob('*/
 
 
 def test_all_config_files_present():
-    assert len(CONFIG_PATHS) >= 129
+    assert len(CONFIG_PATHS) >= 143
 
 
 @pytest.mark.parametrize('path', CONFIG_PATHS, ids=lambda p: f'{p.parent.name}/{p.name}')

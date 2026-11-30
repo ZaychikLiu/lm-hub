@@ -101,22 +101,13 @@ const CORE_RESIDUALS = [
   'moda', 'ngpt', 'unet_skip', 'whitematter',
 ];
 
-const CORE_FFN_LOOPS = [
-  'swiglu|none',
-  'conv_swiglu|none',
-  'relu2|none',
-  'moe|none',
-  'latent_moe|none',
-  'conv_swiglu|fixed_recursive',
-  'swiglu|prc',
-  'swiglu|ouro',
-  'swiglu|huginn',
-  'swiglu|deeploop',
-  'swiglu|mor',
-  'swiglu|ut_act',
-  'swiglu|circle',
-  'swiglu|loopformer',
+const CORE_FFN_MODES = ['swiglu', 'conv_swiglu', 'relu2', 'moe', 'latent_moe'];
+const CORE_LOOP_MODES = [
+  'none', 'prc', 'foil', 'fixed_recursive', 'ouro', 'huginn',
+  'deeploop', 'discoloop', 'mor', 'ut_act', 'circle', 'loopformer', 'yoco_u',
 ];
+const CORE_MEMORY_AUGS = ['none', 'engram', 'oe', 'pkm', 'xgram'];
+const CORE_MOE_ROUTER_MODES = ['shared', 'per_step', 'step_conditioned'];
 
 export const ScalingSystemsView: React.FC<ScalingSystemsViewProps> = ({
   scaling,
@@ -173,7 +164,7 @@ export const ScalingSystemsView: React.FC<ScalingSystemsViewProps> = ({
   );
   const estimate = useMemo(() => estimateArchitectureCost(cfg), [cfg]);
 
-  // Dynamic options so ALL 129 presets appear cleanly in Composer dropdowns
+  // Dynamic options so ALL 143 presets appear cleanly in Composer dropdowns
   const mixerOptions = useMemo(
     () => Array.from(new Set([...CORE_MIXERS, cfg.mixer ?? 'gqa'])),
     [cfg.mixer],
@@ -182,9 +173,17 @@ export const ScalingSystemsView: React.FC<ScalingSystemsViewProps> = ({
     () => Array.from(new Set([...CORE_RESIDUALS, cfg.residual ?? 'prenorm'])),
     [cfg.residual],
   );
-  const ffnLoopOptions = useMemo(
-    () => Array.from(new Set([...CORE_FFN_LOOPS, `${cfg.ffn ?? 'swiglu'}|${cfg.loop_mode ?? 'none'}`])),
-    [cfg.ffn, cfg.loop_mode],
+  const ffnOptions = useMemo(
+    () => Array.from(new Set([...CORE_FFN_MODES, cfg.ffn ?? 'swiglu'])),
+    [cfg.ffn],
+  );
+  const loopOptions = useMemo(
+    () => Array.from(new Set([...CORE_LOOP_MODES, cfg.loop_mode ?? 'none'])),
+    [cfg.loop_mode],
+  );
+  const memoryOptions = useMemo(
+    () => Array.from(new Set([...CORE_MEMORY_AUGS, cfg.memory_aug ?? 'none'])),
+    [cfg.memory_aug],
   );
   const widthLayerValue = `${cfg.d_model ?? 768}|${cfg.n_layers ?? 12}`;
   const widthLayerOptions = useMemo(
@@ -296,12 +295,20 @@ export const ScalingSystemsView: React.FC<ScalingSystemsViewProps> = ({
         : name.includes('hybrid')
           ? 'hybrid_3_1'
           : found.config_summary.mixer;
-      const defaultRepeats = name === 'loop_urm' ? 4 : 2;
+      const cs = found.config_summary;
+      const defaultRepeats =
+        typeof cs.loop_repeats === 'number' && cs.loop_repeats > 0
+          ? cs.loop_repeats
+          : name === 'loop_urm' || name === 'loop_urm_moe'
+            ? 4
+            : 2;
       setCfg((prev) => ({
         ...prev,
-        ...found.config_summary,
+        ...cs,
         mixer: effectiveMixer,
         loop_repeats: defaultRepeats,
+        loop_share_global_kv: Boolean(cs.loop_share_global_kv),
+        moe_loop_router_mode: cs.moe_loop_router_mode ?? 'shared',
       }));
     }
   };
@@ -950,17 +957,40 @@ export const ScalingSystemsView: React.FC<ScalingSystemsViewProps> = ({
                 </label>
 
                 <label className="kv-item">
-                  <span>FFN / MoE & Loop</span>
+                  <span>FFN / MoE</span>
                   <select
-                    value={`${cfg.ffn}|${cfg.loop_mode}`}
-                    onChange={(e) => {
-                      const [ffn, loop_mode] = e.target.value.split('|');
-                      setCfg({ ...cfg, ffn, loop_mode });
-                    }}
+                    value={cfg.ffn ?? 'swiglu'}
+                    onChange={(e) => setCfg({ ...cfg, ffn: e.target.value })}
                     style={{ width: '100%', marginTop: 4, background: 'transparent', border: 0, color: 'var(--ink-strong)', fontWeight: 600 }}
                   >
-                    {ffnLoopOptions.map((val) => (
-                      <option key={val} value={val}>{val.replace('|', ' · loop:')}</option>
+                    {ffnOptions.map((val) => (
+                      <option key={val} value={val}>{val}</option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="kv-item">
+                  <span>Loop Mode</span>
+                  <select
+                    value={cfg.loop_mode ?? 'none'}
+                    onChange={(e) => setCfg({ ...cfg, loop_mode: e.target.value })}
+                    style={{ width: '100%', marginTop: 4, background: 'transparent', border: 0, color: 'var(--ink-strong)', fontWeight: 600 }}
+                  >
+                    {loopOptions.map((val) => (
+                      <option key={val} value={val}>{val}</option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="kv-item">
+                  <span>Memory Aug</span>
+                  <select
+                    value={cfg.memory_aug ?? 'none'}
+                    onChange={(e) => setCfg({ ...cfg, memory_aug: e.target.value })}
+                    style={{ width: '100%', marginTop: 4, background: 'transparent', border: 0, color: 'var(--ink-strong)', fontWeight: 600 }}
+                  >
+                    {memoryOptions.map((val) => (
+                      <option key={val} value={val}>{val}</option>
                     ))}
                   </select>
                 </label>
@@ -982,6 +1012,50 @@ export const ScalingSystemsView: React.FC<ScalingSystemsViewProps> = ({
                     })}
                   </select>
                 </label>
+
+                {(cfg.loop_mode ?? 'none') !== 'none' && (
+                  <>
+                    <label className="kv-item">
+                      <span>Loop Repeats (R)</span>
+                      <select
+                        value={String(cfg.loop_repeats ?? 2)}
+                        onChange={(e) => setCfg({ ...cfg, loop_repeats: Number(e.target.value) })}
+                        style={{ width: '100%', marginTop: 4, background: 'transparent', border: 0, color: 'var(--ink-strong)', fontWeight: 600 }}
+                      >
+                        {[1, 2, 3, 4, 6, 8].map((r) => (
+                          <option key={r} value={String(r)}>{r}×</option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <label className="kv-item">
+                      <span>Share Global KV</span>
+                      <select
+                        value={cfg.loop_share_global_kv ? 'true' : 'false'}
+                        onChange={(e) => setCfg({ ...cfg, loop_share_global_kv: e.target.value === 'true' })}
+                        style={{ width: '100%', marginTop: 4, background: 'transparent', border: 0, color: 'var(--ink-strong)', fontWeight: 600 }}
+                      >
+                        <option value="false">Unshared (R× KV)</option>
+                        <option value="true">Shared (1× KV)</option>
+                      </select>
+                    </label>
+                  </>
+                )}
+
+                {(cfg.loop_mode ?? 'none') !== 'none' && (cfg.ffn === 'moe' || cfg.ffn === 'latent_moe') && (
+                  <label className="kv-item">
+                    <span>MoE Loop Router</span>
+                    <select
+                      value={cfg.moe_loop_router_mode ?? 'shared'}
+                      onChange={(e) => setCfg({ ...cfg, moe_loop_router_mode: e.target.value })}
+                      style={{ width: '100%', marginTop: 4, background: 'transparent', border: 0, color: 'var(--ink-strong)', fontWeight: 600 }}
+                    >
+                      {CORE_MOE_ROUTER_MODES.map((rm) => (
+                        <option key={rm} value={rm}>{rm}</option>
+                      ))}
+                    </select>
+                  </label>
+                )}
               </div>
 
               <div className="kv-item">
@@ -1009,16 +1083,20 @@ export const ScalingSystemsView: React.FC<ScalingSystemsViewProps> = ({
                   <strong>{fmtCount(estimate.paramsTotal)} · {fmtCount(estimate.paramsActive)}</strong>
                 </div>
                 <div className="kv-item">
+                  <span>Dense-Equiv / Eff Depth</span>
+                  <strong>{fmtCount(estimate.paramsDenseEquiv)} · L={estimate.effectiveDepth}</strong>
+                </div>
+                <div className="kv-item">
                   <span>{t(lang, 'flopsPerTok')} (6N+Attn)</span>
                   <strong>{fmtFlops(estimate.flopsPerToken)}</strong>
                 </div>
                 <div className="kv-item">
-                  <span>{t(lang, 'kvPerTok')}</span>
-                  <strong>{fmtBytes(estimate.kvOrStateBytesPerToken)}</strong>
+                  <span>{t(lang, 'kvPerTok')} / {t(lang, 'fixedState')}</span>
+                  <strong>{fmtBytes(estimate.kvOrStateBytesPerToken)} · {fmtBytes(estimate.fixedStateBytes)}</strong>
                 </div>
                 <div className="kv-item">
-                  <span>{t(lang, 'fixedState')}</span>
-                  <strong>{fmtBytes(estimate.fixedStateBytes)}</strong>
+                  <span>Decode Weight Traffic · AI</span>
+                  <strong>{fmtBytes(estimate.decodeWeightReadBytes)} · {fmtNum(estimate.decodeArithmeticIntensity, 1)} FLOP/B</strong>
                 </div>
               </div>
             </div>

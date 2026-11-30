@@ -42,15 +42,17 @@ class SparseAttentionMixer(nn.Module):
         self.block_size = config.qsa_pool_size if mixer_type == "qsa" else config.sparse_block_size
         self.mixer_type, self.pe_type = mixer_type, pe_type
         self.n_heads, self.head_dim = config.n_heads, config.head_dim
+        self.n_kv_heads = config.n_kv_heads
         width = self.n_heads * self.head_dim
+        kv_width = self.n_kv_heads * self.head_dim
         self.q_proj = nn.Linear(config.d_model, width, bias=False)
-        self.k_proj = nn.Linear(config.d_model, width, bias=False)
-        self.v_proj = nn.Linear(config.d_model, width, bias=False)
+        self.k_proj = nn.Linear(config.d_model, kv_width, bias=False)
+        self.v_proj = nn.Linear(config.d_model, kv_width, bias=False)
         self.out_proj = nn.Linear(width, config.d_model, bias=False)
         self.q_norm = RMSNorm(self.head_dim, config.norm_eps) if config.qk_norm and not config.key_norm_only else nn.Identity()
         self.k_norm = RMSNorm(self.head_dim, config.norm_eps) if config.qk_norm or config.key_norm_only else nn.Identity()
         self.v_norm = RMSNorm(self.head_dim, config.norm_eps) if config.v_norm else nn.Identity()
-        self.k_conv = CausalShortConv1d(width, config.conv_kernel_size) if mixer_type == "moba" else nn.Identity()
+        self.k_conv = CausalShortConv1d(kv_width, config.conv_kernel_size) if mixer_type == "moba" else nn.Identity()
         self.output_gate = OutputGate(config.d_model, self.n_heads, self.head_dim, config.output_gate)
         self.rope = None
         if pe_type in {"rope", "partial_rope", "yarn", "fope"}:
@@ -73,11 +75,11 @@ class SparseAttentionMixer(nn.Module):
         # LMConfig has no dedicated DSA loss field; expose the coefficient for
         # callers to set to zero when indexer distillation is unwanted.
         self.indexer_aux_loss_coef = float(getattr(config, "dsa_aux_loss_coef", 0.01))
-        self.value_residual_logit = nn.Parameter(torch.zeros(()))
+        self.value_residual_logit = nn.Parameter(torch.zeros(())) if config.residual == "value_residual" else None
         self.last_telemetry: dict[str, float] = {}
 
     def _heads(self, x: Tensor) -> Tensor:
-        return x.view(x.shape[0], x.shape[1], self.n_heads, self.head_dim).transpose(1, 2)
+        return x.view(x.shape[0], x.shape[1], -1, self.head_dim).transpose(1, 2)
 
     def _value_input(self, value: Tensor, target: Tensor) -> Tensor:
         if value.ndim == 3:
@@ -148,22 +150,24 @@ class SparseAttentionMixer(nn.Module):
         if length < 1:
             raise ValueError("Sparse attention requires a nonempty sequence")
         q = self.q_norm(self._heads(self.q_proj(x)))
-        k = self.k_norm(self._heads(self.k_conv(self.k_proj(x))))
-        v = self.v_norm(self._heads(self.v_proj(x)))
-        if shared_kv is not None:
+        if shared_kv is None:
+            k = self.k_norm(self._heads(self.k_conv(self.k_proj(x))))
+            v = self.v_norm(self._heads(self.v_proj(x)))
+        else:
             k, v = shared_kv
-            if k.shape != q.shape or v.shape != q.shape:
-                raise ValueError("Sparse shared KV must have shape (B, H, T, D)")
-        if v0 is not None:
-            mix = self.value_residual_logit.sigmoid()
-            v = (1 - mix) * v + mix * self._value_input(v0, v)
-        if v_aug is not None:
-            v = v + self._value_input(v_aug, v)
         if self.rope is not None:
             cos, sin = self.rope(length, device=x.device, dtype=q.dtype)
             q = apply_rotary_emb(q, cos, sin)
             if shared_kv is None:
                 k = apply_rotary_emb(k, cos, sin)
+        base_kv = (k, v)
+        k = k.repeat_interleave(self.n_heads // k.shape[1], dim=1)
+        v = v.repeat_interleave(self.n_heads // v.shape[1], dim=1)
+        if v0 is not None:
+            mix = self.value_residual_logit.sigmoid() if self.value_residual_logit is not None else 0.5
+            v = (1 - mix) * v + mix * self._value_input(v0, v)
+        if v_aug is not None:
+            v = v + self._value_input(v_aug, v)
         scores = _fp32_matmul(q, k.transpose(-1, -2)) / math.sqrt(self.head_dim)
         if self.config.logit_softcap > 0:
             cap = self.config.logit_softcap
@@ -243,7 +247,7 @@ class SparseAttentionMixer(nn.Module):
             self.last_telemetry = {"attn_entropy": _safe_float(entropy),
                 "selected_fraction": _safe_float(selected_mask.float().mean()),
                 "max_attn_logit": _safe_float(scores.masked_fill(~causal, -torch.inf).amax())}
-        extras = {"kv": (k, v), "v": v, "telemetry": self.last_telemetry}
+        extras = {"kv": base_kv, "v": v, "telemetry": self.last_telemetry}
         if self.mixer_type == "dsa" and self.config.dsa_share_indexer:
             extras["shared_indexer_logits"] = index_scores
         return out, aux, extras

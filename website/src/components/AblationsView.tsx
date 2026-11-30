@@ -298,6 +298,11 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
                   {t(lang, 'anchorWord')}: <strong className="mono">{activeSuite.anchor_arm}</strong>
                 </div>
                 <div>{activeSuite.source_provenance}</div>
+                {Boolean((activeSuite as unknown as Record<string, unknown>).comparison_basis) && (
+                  <div className="mono" style={{ fontSize: 11.5 }}>
+                    {String((activeSuite as unknown as Record<string, unknown>).comparison_basis)}
+                  </div>
+                )}
               </div>
             </div>
 
@@ -443,7 +448,7 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
         )}
       </div>
 
-      {/* 2. Verification Labs (24 Labs, Recursive Object/Sparkline Renderers + Pagination) */}
+      {/* 2. Verification Labs (30 Labs, Recursive Object/Sparkline Renderers + Pagination) */}
       <div style={{ marginBottom: 24 }}>
         <div className="section-head" style={{ marginBottom: 12 }}>
           <div>
@@ -454,7 +459,7 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
           <input
             type="search"
             className="search-input"
-            placeholder={lang === 'zh' ? '筛选验证实验室（如 rope, fp4, muon）...' : 'Filter 24 labs (e.g. rope, fp4, muon)...'}
+            placeholder={lang === 'zh' ? '筛选验证实验室（如 rope, fp4, muon）...' : 'Filter 30 labs (e.g. rope, fp4, muon)...'}
             value={labSearch}
             onChange={(e) => {
               setLabSearch(e.target.value);
