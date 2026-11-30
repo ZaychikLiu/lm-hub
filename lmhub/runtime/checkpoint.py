@@ -105,6 +105,48 @@ def load_checkpoint(checkpoint_dir, model=None, optimizer=None, *, model_hash,
     return state
 
 
+def load_weights_for_transfer(
+    checkpoint_dir,
+    model=None,
+    *,
+    map_location="cpu",
+    allowed_config_changes=("seq_len", "rope_base", "yarn_scale"),
+    target_config=None,
+) -> dict:
+    """Load verified weights only for Stage-2 context extension or transfer.
+
+    Verifies checkpoint integrity and rejects architectural mismatches outside
+    ``allowed_config_changes``. Optimizer, RNG, and data stream state are not
+    restored. Returns portable SHA-256 provenance without local host paths.
+    """
+    import torch
+    path = Path(checkpoint_dir)
+    manifest = verify_checkpoint(path)
+    state = json.loads((path / "trainer_state.json").read_text(encoding="utf-8"))
+    allowed = set(allowed_config_changes) | {"description", "name", "lm_z_loss_coef"}
+    target_cfg = target_config if target_config is not None else getattr(model, "config", None)
+    if target_cfg is not None and "config" in state:
+        parent_cfg = state["config"]
+        target_dict = target_cfg.to_dict() if hasattr(target_cfg, "to_dict") else dict(target_cfg)
+        mismatched = [
+            key for key in set(parent_cfg) | set(target_dict)
+            if key not in allowed and parent_cfg.get(key) != target_dict.get(key)
+        ]
+        if mismatched:
+            raise ValueError(f"Transfer checkpoint structural mismatch on: {sorted(mismatched)}")
+    if model is not None:
+        weights = torch.load(path / "model.pt", map_location=map_location, weights_only=True)
+        model.load_state_dict(weights)
+    return {
+        "parent_checkpoint_sha256": _signature(path / "complete.json")["sha256"],
+        "parent_model_sha256": manifest["files"]["model.pt"]["sha256"],
+        "parent_model_hash": state.get("model_hash"),
+        "parent_protocol_hash": state.get("protocol_hash"),
+        "parent_step": state.get("step"),
+        "parent_tokens": state.get("tokens"),
+    }
+
+
 def resolve_checkpoint(output_dir, resume="auto"):
     if resume == "never":
         return None

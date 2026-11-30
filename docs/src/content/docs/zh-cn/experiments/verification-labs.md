@@ -1,6 +1,6 @@
 ---
-title: 假设验证实验室（36 项）
-description: 可由 CLI 单独触发并复现的 36 项控制变量验证实验。
+title: 假设验证实验室（42 项）
+description: 可由 CLI 单独触发并复现的 42 项控制变量验证实验。
 ---
 
 所有实验均可在本地 CPU 秒级确定性复现（详见[交互实验室视图](https://zaychikliu.github.io/lm-hub/#ablations)）：
@@ -47,3 +47,9 @@ python3 -m lmhub conjectures --all
 | [`mla_qknorm_absorption_and_loop_count_params_oracle`](https://zaychikliu.github.io/lm-hub/#ablations?lab=mla_qknorm_absorption_and_loop_count_params_oracle) | `oracles` | Latent attention and depth oracles | `python3 -m lmhub conjectures --lab mla_qknorm_absorption_and_loop_count_params_oracle` | verified |
 | [`derf_vs_dyt_and_norm_jacobian_bounds`](https://zaychikliu.github.io/lm-hub/#ablations?lab=derf_vs_dyt_and_norm_jacobian_bounds) | `numerics` | Normalization Jacobian bounds | `python3 -m lmhub conjectures --lab derf_vs_dyt_and_norm_jacobian_bounds` | verified |
 | [`dr_grpo_and_gmpo_variance_stability`](https://zaychikliu.github.io/lm-hub/#ablations?lab=dr_grpo_and_gmpo_variance_stability) | `rl` | Policy normalization and ratio variance | `python3 -m lmhub conjectures --lab dr_grpo_and_gmpo_variance_stability` | verified |
+| [`precond_gdn_atk_eigenstability`](https://zaychikliu.github.io/lm-hub/#ablations?lab=precond_gdn_atk_eigenstability) | `numerics` | ATK preconditioning and parity | `python3 -m lmhub conjectures --lab precond_gdn_atk_eigenstability` | verified |
+| [`momentum_deltanet_and_gka_parity`](https://zaychikliu.github.io/lm-hub/#ablations?lab=momentum_deltanet_and_gka_parity) | `numerics` | Momentum DeltaNet and GKA Chebyshev oracle | `python3 -m lmhub conjectures --lab momentum_deltanet_and_gka_parity` | verified |
+| [`stickbreaking_parallax_and_cla_kv`](https://zaychikliu.github.io/lm-hub/#ablations?lab=stickbreaking_parallax_and_cla_kv) | `kv_friendly` | Stick-breaking, Parallax, and KV sharing | `python3 -m lmhub conjectures --lab stickbreaking_parallax_and_cla_kv` | verified |
+| [`polar_express_vs_ns_and_psgd_shampoo`](https://zaychikliu.github.io/lm-hub/#ablations?lab=polar_express_vs_ns_and_psgd_shampoo) | `optimizer` | Polar Express, PSGD-Kron, and Shampoo | `python3 -m lmhub conjectures --lab polar_express_vs_ns_and_psgd_shampoo` | verified |
+| [`doc_packing_and_kv_quant_fidelity`](https://zaychikliu.github.io/lm-hub/#ablations?lab=doc_packing_and_kv_quant_fidelity) | `causality` | Packed boundary isolation and KV quantization | `python3 -m lmhub conjectures --lab doc_packing_and_kv_quant_fidelity` | verified |
+| [`completep_and_posttrain_invariants`](https://zaychikliu.github.io/lm-hub/#ablations?lab=completep_and_posttrain_invariants) | `scaling` | CompleteP scaling and post-training invariants | `python3 -m lmhub conjectures --lab completep_and_posttrain_invariants` | verified |

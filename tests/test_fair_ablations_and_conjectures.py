@@ -126,7 +126,7 @@ def test_fast_ablation_admission_and_independently_recomputed_deltas(name):
     assert anchor['rel_flops_err'] == 0
     if name == 'optimizer_comparison':
         from lmhub.optim.optimizers import SUPPORTED_OPTIMIZERS
-        assert len(rows) == 24
+        assert len(rows) == 28
         assert {row['factor_settings']['optimizer'] for row in rows.values()} == set(SUPPORTED_OPTIMIZERS)
         assert all(row['calibration']['evaluations'] > 0
                    for arm, row in rows.items() if arm != report['anchor_arm'])
@@ -142,45 +142,68 @@ def test_fast_ablation_admission_and_independently_recomputed_deltas(name):
     _assert_portable_finite(report)
 
 
-def test_all_thirty_six_conjecture_labs_return_finite_portable_evidence():
-    from lmhub.experiments.conjectures import CONJECTURE_LABS, run_all_conjectures
+EXPECTED_CONJECTURE_LABS = (
+    'beta_householder_bf16_ceiling', 'v_quant_mxfp8_causality_leak',
+    'expert_choice_future_leakage_vs_dlm', 'attention_key_shift_invariance',
+    'rope_slash_pattern_and_drope', 'shortconv_kv_alignment_and_dynamic',
+    'ttt_mlp_layer1_fight', 'lact_dot_vs_squared_loss',
+    'dlm_multiepoch_and_order_mixture', 'rlvr_mismatch_tis_gspo_rzero',
+    'sparse_rl_lora_bf16_vanishing_sr', 'hyperball_angular_lr_control',
+    'muon_momentum_warmup_and_contra_soft', 'rht_protected_moe_combine',
+    'neumann_flashbias_stochastic_spec_oracles', 'engram_wd_phonebook_and_nc1_tracking',
+    'fp4_tail_exposure_cdf_odo_and_cancellation', 'swa_expert_collapse_sink_rescue',
+    'hybrid_competing_learning', 'asymmetric_householder_2n_blowup',
+    'stable_gdn2_sqrt_t_bound', 'model_carving_vs_batch_early_exit',
+    'platos_key_procrustes_transfer', 'convextok_lp_bound_and_i32_audit',
+    'loop_moe_router_specialization_vs_collapse',
+    'loop_kv_augmentation_idempotence_and_cache_oracle',
+    'loop_residual_conditioning_and_depth_stability',
+    'mor_moe_joint_routing_and_fragmentation',
+    'sparse_moe_algorithmic_vs_executed_flops_audit',
+    'mla_qknorm_absorption_and_loop_count_params_oracle',
+    'derf_vs_dyt_and_norm_jacobian_bounds',
+    'dr_grpo_and_gmpo_variance_stability',
+    'gdn2_spectral_clamp_vs_jproj', 'stiefel_analytic_msign_vs_lbfgs',
+    'situ_glu_vs_swiglu_alignment', 'moegate_renorm_and_scoring_rules',
+    'precond_gdn_atk_eigenstability', 'momentum_deltanet_and_gka_parity',
+    'stickbreaking_parallax_and_cla_kv', 'polar_express_vs_ns_and_psgd_shampoo',
+    'doc_packing_and_kv_quant_fidelity', 'completep_and_posttrain_invariants',
+)
 
-    expected = {
-        'beta_householder_bf16_ceiling', 'v_quant_mxfp8_causality_leak',
-        'expert_choice_future_leakage_vs_dlm', 'attention_key_shift_invariance',
-        'rope_slash_pattern_and_drope', 'shortconv_kv_alignment_and_dynamic',
-        'ttt_mlp_layer1_fight', 'lact_dot_vs_squared_loss',
-        'dlm_multiepoch_and_order_mixture', 'rlvr_mismatch_tis_gspo_rzero',
-        'sparse_rl_lora_bf16_vanishing_sr', 'hyperball_angular_lr_control',
-        'muon_momentum_warmup_and_contra_soft', 'rht_protected_moe_combine',
-        'neumann_flashbias_stochastic_spec_oracles', 'engram_wd_phonebook_and_nc1_tracking',
-        'fp4_tail_exposure_cdf_odo_and_cancellation', 'swa_expert_collapse_sink_rescue',
-        'hybrid_competing_learning', 'asymmetric_householder_2n_blowup',
-        'stable_gdn2_sqrt_t_bound', 'model_carving_vs_batch_early_exit',
-        'platos_key_procrustes_transfer', 'convextok_lp_bound_and_i32_audit',
-        'loop_moe_router_specialization_vs_collapse',
-        'loop_kv_augmentation_idempotence_and_cache_oracle',
-        'loop_residual_conditioning_and_depth_stability',
-        'mor_moe_joint_routing_and_fragmentation',
-        'sparse_moe_algorithmic_vs_executed_flops_audit',
-        'mla_qknorm_absorption_and_loop_count_params_oracle',
-        'derf_vs_dyt_and_norm_jacobian_bounds',
-        'dr_grpo_and_gmpo_variance_stability',
-        'gdn2_spectral_clamp_vs_jproj', 'stiefel_analytic_msign_vs_lbfgs',
-        'situ_glu_vs_swiglu_alignment', 'moegate_renorm_and_scoring_rules',
-    }
-    assert len(expected) == 36
-    assert set(CONJECTURE_LABS) == expected
-    report = run_all_conjectures(fast=True)
-    assert report['lab_count'] == 36
-    assert len(report['labs']) == 36
+
+def test_all_forty_two_conjecture_labs_registered_and_aggregated(monkeypatch):
+    import lmhub.experiments.conjectures as conjectures
+
+    expected = set(EXPECTED_CONJECTURE_LABS)
+    assert len(expected) == 42
+    assert set(conjectures.CONJECTURE_LABS) == expected
+    monkeypatch.setattr(conjectures, 'run_conjecture', lambda lab_id, *, fast=False, seed=42: {
+        'id': lab_id,
+        'verdict': 'verified',
+        'metrics': {'ok': 1.0},
+        'hypothesis': 'h',
+        'controls': 'c',
+        'caveat': 'v',
+        'source_provenance': 'p',
+    })
+    report = conjectures.run_all_conjectures(fast=True)
+    assert report['lab_count'] == 42
+    assert len(report['labs']) == 42
     assert {lab['id'] for lab in report['labs']} == expected
-    for lab in report['labs']:
-        assert isinstance(lab['metrics'], dict) and lab['metrics'], lab['id']
-        assert lab['verdict'] in {'verified', 'falsified', 'mixed', 'mechanism_demonstrated'}
-        for key in ('hypothesis', 'controls', 'caveat', 'source_provenance'):
-            assert lab[key], (lab['id'], key)
     _assert_portable_finite(report)
+
+
+@pytest.mark.parametrize('lab_id', sorted(EXPECTED_CONJECTURE_LABS))
+def test_conjecture_lab_returns_finite_portable_evidence(lab_id):
+    from lmhub.experiments.conjectures import run_conjecture
+
+    lab = run_conjecture(lab_id, fast=True)
+    assert lab['id'] == lab_id
+    assert isinstance(lab['metrics'], dict) and lab['metrics'], lab_id
+    assert lab['verdict'] in {'verified', 'falsified', 'mixed', 'mechanism_demonstrated'}
+    for key in ('hypothesis', 'controls', 'caveat', 'source_provenance'):
+        assert lab[key], (lab_id, key)
+    _assert_portable_finite(lab)
 
 
 def test_conjecture_reproducibility_and_caller_rng_restoration():
@@ -311,7 +334,7 @@ def test_observatory_export_wiring_atlas_counts_and_strict_json(monkeypatch, tmp
     monkeypatch.setattr(ablations, 'run_all_ablation_suites', lambda *, fast: {
         'suites': {name: {'suite': name} for name in ablations.ABLATION_SUITES}})
     monkeypatch.setattr(conjectures, 'run_all_conjectures', lambda *, fast: {
-        'labs': [{'id': name} for name in conjectures.CONJECTURE_LABS], 'lab_count': 36})
+        'labs': [{'id': name} for name in conjectures.CONJECTURE_LABS], 'lab_count': 42})
     vertical = {name: {'completed': True} for name in ('dlm_multiepoch', 'rlvr_compare', 'gym_demo')}
     monkeypatch.setattr(module, 'run_vertical_tracks', lambda *, fast: vertical)
     paths = module.export_observatory_data(tmp_path, fast=True)
@@ -325,14 +348,14 @@ def test_observatory_export_wiring_atlas_counts_and_strict_json(monkeypatch, tmp
     assert set(exported['ablations']['suites']) == set(ablations.ABLATION_SUITES)
     assert len(exported['ablations']['suites']) == 14
     assert {lab['id'] for lab in exported['conjectures']['labs']} == set(conjectures.CONJECTURE_LABS)
-    assert exported['conjectures']['lab_count'] == len(exported['conjectures']['labs']) == 36
+    assert exported['conjectures']['lab_count'] == len(exported['conjectures']['labs']) == 42
     assert exported['vertical_tracks'] == vertical
-    assert atlas['preset_count'] == len(atlas['presets']) == len(audited) == 212
+    assert atlas['preset_count'] == len(atlas['presets']) == len(audited) == 244
     assert atlas['plugin_count'] == len(atlas['plugins']) == 8
     assert len(atlas['engineering_rules']) == 31
     assert atlas['schema'] == 'lmhub-research-atlas-v1'
     assert len(atlas['design_timeline']) == 7
-    assert atlas['landscape']['preset_count'] == 212
+    assert atlas['landscape']['preset_count'] == 244
     assert atlas['landscape']['plugin_count'] == 8
     assert atlas['landscape']['domain_count'] == len(atlas['landscape']['domains']) == 12
     assert atlas['landscape']['rule_count'] == 31

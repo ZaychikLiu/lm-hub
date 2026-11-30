@@ -46,6 +46,7 @@ def analyze_roofline(
     loop_repeats: int = 1, num_experts: int = 1, top_k: int = 1,
     expert_fraction: float = 0.0,
     tpa_rank: int = 2, memory_profile: ArchMemoryProfile | None = None,
+    fa4_emulated_exp: bool = False,
 ) -> dict[str, Any]:
     """Estimate prefill/decode FLOPs, traffic and latency on one accelerator.
 
@@ -139,13 +140,34 @@ def analyze_roofline(
                    + _LINEAR_EFFICIENCY * linear) / (n_layers * loop_repeats))
     peak = peaks[precision] * efficiency * 1e12
     bw = hw.hbm_bw_tb_s * 1e12
-    sfu_rate = hw.bf16_tflops * 1e12 * _SFU_TO_BF16_RATIO
-    prefill_sfu_ops = (5 * b * h * (full * causal_pairs + window * window_pairs)
-                       + 4 * b * linear * h * d * s)
-    decode_sfu_ops = 5 * b * h * (full * s + window * w) + 4 * b * linear * h * d
+    sfu_tflops = getattr(hw, "sfu_tflops", None)
+    if sfu_tflops is not None:
+        if not math.isfinite(sfu_tflops) or sfu_tflops <= 0:
+            raise ValueError("Hardware sfu_tflops must be finite and positive")
+        sfu_rate = sfu_tflops * 1e12
+    else:
+        sfu_rate = hw.bf16_tflops * 1e12 * _SFU_TO_BF16_RATIO
+    attn_pairs_prefill = full * causal_pairs + window * window_pairs
+    attn_pairs_decode = full * s + window * w
+    if fa4_emulated_exp:
+        # FlashAttention-4 FMA polynomial exp2 emulation offloads O(S^2) exp from SFU
+        # onto vector/FMA units, leaving only O(S) row reciprocals on SFU.
+        prefill_sfu_ops = b * h * (full * s + window * w) + 4 * b * linear * h * d * s
+        decode_sfu_ops = b * h * (full + window) + 4 * b * linear * h * d
+        fma_rate = hw.bf16_tflops * 1e12 * 0.06
+        prefill_fma_ops = 8 * b * h * attn_pairs_prefill
+        decode_fma_ops = 8 * b * h * attn_pairs_decode
+    else:
+        prefill_sfu_ops = 5 * b * h * attn_pairs_prefill + 4 * b * linear * h * d * s
+        decode_sfu_ops = 5 * b * h * attn_pairs_decode + 4 * b * linear * h * d
+        fma_rate = 1.0
+        prefill_fma_ops = 0.0
+        decode_fma_ops = 0.0
 
-    def stage(flops: float, traffic: float, sfu: float, cache_io: float) -> tuple[float, str]:
-        compute_s, memory_s, sfu_s = flops / peak, traffic / bw, sfu / sfu_rate
+    def stage(flops: float, traffic: float, sfu: float, cache_io: float,
+              extra_fma_ops: float = 0.0) -> tuple[float, str]:
+        compute_s = flops / peak + (extra_fma_ops / fma_rate if extra_fma_ops else 0.0)
+        memory_s, sfu_s = traffic / bw, sfu / sfu_rate
         if sfu_s > max(compute_s, memory_s):
             bottleneck = "SFU"
         elif compute_s >= memory_s:
@@ -155,9 +177,9 @@ def analyze_roofline(
         return max(compute_s, memory_s, sfu_s), bottleneck
 
     prefill_s, prefill_bottleneck = stage(prefill_flops, prefill_traffic, prefill_sfu_ops,
-                                         prefill_traffic - weights)
+                                         prefill_traffic - weights, prefill_fma_ops)
     decode_s, decode_bottleneck = stage(decode_flops, decode_traffic, decode_sfu_ops,
-                                       kv_traffic + state_traffic + cache_write)
+                                       kv_traffic + state_traffic + cache_write, decode_fma_ops)
     ratio = n_heads / n_kv_heads
     resident_bytes = params_total_b * 1e9 * weight_bytes + cache["total_bytes"]
     warnings = []
@@ -189,7 +211,9 @@ def analyze_roofline(
         "assumptions": {
             "full_kernel_efficiency": _FULL_EFFICIENCY,
             "linear_kernel_efficiency": _LINEAR_EFFICIENCY,
-            "sfu_ops_per_bf16_flop": _SFU_TO_BF16_RATIO,
+            "sfu_ops_per_bf16_flop": (sfu_rate / 1e12) / hw.bf16_tflops,
+            "sfu_tflops": sfu_rate / 1e12,
+            "fa4_emulated_exp": bool(fa4_emulated_exp),
             "window_size": profile.window_size,
             "latencies_are_estimates": True,
             "prefill": "causal FlashAttention; linear chunkwise state retained on chip",
@@ -225,7 +249,9 @@ def linear_vs_full_crossover(
 
 
 def analyze_lm_config_systems(config, hardware_id="h100_sxm", *, batch_size=1,
-                              seq_len=None, precision="bf16") -> dict[str, Any]:
+                              seq_len=None, precision="bf16",
+                              kv_precision: str | None = None,
+                              fa4_emulated_exp: bool = False) -> dict[str, Any]:
     """Bridge configuration dimensions to analytical roofline/cache estimates.
 
     Parameter counts approximate projection and FFN matrices plus embeddings;
@@ -234,8 +260,13 @@ def analyze_lm_config_systems(config, hardware_id="h100_sxm", *, batch_size=1,
     Loops use fixed maximum depth, with uniformly repeated physical layers.
     """
     sizes = {"bf16": 2.0, "fp16": 2.0, "fp8": 1.0, "fp4": 0.5}
+    kv_sizes = {**sizes, "int8": 1.0, "int4": 0.5}
     if precision not in sizes:
         raise ValueError(f"Unsupported precision {precision!r}")
+    kv_prec = precision if kv_precision is None else kv_precision
+    if kv_prec not in kv_sizes:
+        raise ValueError(f"Unsupported kv_precision {kv_prec!r}")
+    kv_elem_bytes = kv_sizes[kv_prec]
     length = config.seq_len if seq_len is None else seq_len
     repeats = config.loop_repeats if config.loop_mode != "none" else 1
     arch = "gva_kv" if config.mixer == "gva" else config.mixer
@@ -257,7 +288,7 @@ def analyze_lm_config_systems(config, hardware_id="h100_sxm", *, batch_size=1,
         n_heads=config.n_heads, n_kv_heads=config.n_kv_heads, head_dim=config.head_dim,
         kv_lora_rank=config.kv_lora_rank, rope_head_dim=config.rope_head_dim,
         window_size=config.window_size, hybrid_global_every=every,
-        kv_bytes_per_elem=sizes[precision], tpa_rank=getattr(config, "tpa_rank", 2),
+        kv_bytes_per_elem=kv_elem_bytes, tpa_rank=getattr(config, "tpa_rank", 2),
         loop_repeats=repeats, cache_repeats=repeats,
         share_loop_kv=(config.loop_share_global_kv or config.loop_mode == "plt")
                       and arch != "swa")
@@ -291,13 +322,15 @@ def analyze_lm_config_systems(config, hardware_id="h100_sxm", *, batch_size=1,
     result = analyze_roofline(
         hardware_id, arch, active / 1e9, total / 1e9, config.n_layers,
         h, k, hd, length, batch_size=batch_size, precision=precision,
-        weight_bytes=sizes[precision], kv_bytes=sizes[precision],
+        weight_bytes=sizes[precision], kv_bytes=kv_elem_bytes,
         kv_lora_rank=config.kv_lora_rank, rope_head_dim=config.rope_head_dim,
         params_unique_active_b=active / 1e9, params_compute_active_b=compute / 1e9,
         loop_repeats=repeats, num_experts=experts, top_k=top_k,
         expert_fraction=config.n_layers * expert * experts / total if moe else 0.0,
-        tpa_rank=profile.tpa_rank, memory_profile=profile)
+        tpa_rank=profile.tpa_rank, memory_profile=profile,
+        fa4_emulated_exp=fa4_emulated_exp)
     result["cache"] = {key: value for key, value in cache.items() if not callable(value)}
+    result["kv_precision"] = kv_prec
     result["params_total_b"] = total / 1e9
     result["assumptions"]["parameter_count"] = "Analytical matrix estimate; excludes norms, biases and auxiliary modules"
     result["assumptions"]["loop_depth"] = "All physical layers repeated at fixed maximum depth"

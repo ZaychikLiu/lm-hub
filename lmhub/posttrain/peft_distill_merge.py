@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import math
 from collections.abc import Mapping, Sequence
+from typing import Any
 
 import torch
 from torch import Tensor, nn
@@ -19,13 +20,14 @@ import torch.nn.functional as F
 class LoRALinear(nn.Module):
     """Freeze a linear layer and train a scaled, initially zero low-rank update."""
 
-    def __init__(self, base_linear: nn.Linear, rank: int = 4, alpha: float = 8.0):
+    def __init__(self, base_linear: nn.Linear, rank: int = 4, alpha: float = 8.0, rslora: bool = False):
         super().__init__()
         if not isinstance(base_linear, nn.Linear) or rank < 1:
             raise ValueError("base_linear must be Linear and rank must be positive")
         self.base = base_linear
         self.base.requires_grad_(False)
-        self.rank, self.alpha = rank, float(alpha)
+        self.rank, self.alpha, self.rslora = rank, float(alpha), bool(rslora)
+        self.scaling = self.alpha / (math.sqrt(self.rank) if self.rslora else self.rank)
         self.in_features, self.out_features = base_linear.in_features, base_linear.out_features
         self.lora_A = nn.Parameter(base_linear.weight.new_empty(rank, self.in_features))
         self.lora_B = nn.Parameter(base_linear.weight.new_zeros(self.out_features, rank))
@@ -33,7 +35,7 @@ class LoRALinear(nn.Module):
 
     @property
     def weight(self) -> Tensor:
-        return self.base.weight + (self.alpha / self.rank) * (self.lora_B @ self.lora_A)
+        return self.base.weight + self.scaling * (self.lora_B @ self.lora_A)
 
     @property
     def bias(self) -> Tensor | None:
@@ -42,12 +44,28 @@ class LoRALinear(nn.Module):
     def forward(self, x: Tensor) -> Tensor:
         return F.linear(x, self.weight, self.bias)
 
+    def merge_to_linear(self) -> nn.Linear:
+        """Materialize a standalone nn.Linear containing the merged adapter weights."""
+        has_bias = self.base.bias is not None
+        merged = nn.Linear(
+            self.in_features,
+            self.out_features,
+            bias=has_bias,
+            device=self.base.weight.device,
+            dtype=self.base.weight.dtype,
+        )
+        with torch.no_grad():
+            merged.weight.copy_(self.weight.detach().to(merged.weight.dtype))
+            if has_bias:
+                merged.bias.copy_(self.base.bias.detach().to(merged.bias.dtype))
+        return merged
+
 
 class DoRALinear(LoRALinear):
     """Learn output-row magnitudes separately from LoRA weight directions."""
 
-    def __init__(self, base_linear: nn.Linear, rank: int = 4, alpha: float = 8.0):
-        super().__init__(base_linear, rank, alpha)
+    def __init__(self, base_linear: nn.Linear, rank: int = 4, alpha: float = 8.0, rslora: bool = False):
+        super().__init__(base_linear, rank, alpha, rslora=rslora)
         self.magnitude = nn.Parameter(base_linear.weight.detach().float().norm(dim=1).to(base_linear.weight.dtype))
         self.magnitude._lmhub_role = "gate_1d"
 
@@ -59,7 +77,8 @@ class DoRALinear(LoRALinear):
 
 
 def inject_lora(model: nn.Module, target_substrings=("q_proj", "v_proj"),
-                rank: int = 4, use_dora: bool = False) -> nn.Module:
+                rank: int = 4, use_dora: bool = False, alpha: float = 8.0,
+                rslora: bool = False) -> nn.Module:
     """Freeze the model, replace matching linears in place, and return it."""
     matches = [(name, module) for name, module in model.named_modules()
                if isinstance(module, nn.Linear) and any(s in name for s in target_substrings)]
@@ -70,8 +89,38 @@ def inject_lora(model: nn.Module, target_substrings=("q_proj", "v_proj"),
     for name, module in matches:
         parent_name, _, child = name.rpartition(".")
         parent = model.get_submodule(parent_name) if parent_name else model
-        setattr(parent, child, adapter(module, rank=rank))
+        setattr(parent, child, adapter(module, rank=rank, alpha=alpha, rslora=rslora))
     return model
+
+
+def lora_plus_param_groups(model: nn.Module, lr: float, lr_ratio: float = 16.0) -> list[dict[str, Any]]:
+    """Build LoRA+ optimizer parameter groups with ``lr_ratio * lr`` on ``lora_B``."""
+    if lr <= 0 or not math.isfinite(lr) or lr_ratio <= 0 or not math.isfinite(lr_ratio):
+        raise ValueError("lr and lr_ratio must be positive and finite")
+    b_ids = {
+        id(module.lora_B)
+        for module in model.modules()
+        if isinstance(module, LoRALinear) and module.lora_B.requires_grad
+    }
+    base_params: list[nn.Parameter] = []
+    b_params: list[nn.Parameter] = []
+    seen: set[int] = set()
+    for name, param in model.named_parameters():
+        if not param.requires_grad or id(param) in seen:
+            continue
+        seen.add(id(param))
+        if id(param) in b_ids or name == "lora_B" or name.endswith(".lora_B"):
+            b_params.append(param)
+        else:
+            base_params.append(param)
+    groups: list[dict[str, Any]] = []
+    if base_params:
+        groups.append({"params": base_params, "lr": float(lr)})
+    if b_params:
+        groups.append({"params": b_params, "lr": float(lr) * float(lr_ratio)})
+    if not groups:
+        raise ValueError("No trainable parameters found in model")
+    return groups
 
 
 def _masked_mean(values: Tensor, mask: Tensor) -> Tensor:
@@ -245,8 +294,8 @@ def upcycle_layers(model: nn.Module, repeat_factor: int = 2) -> nn.Module:
 class NoRALinear(LoRALinear):
     """Column-normalized down-projection (arXiv:2608.31036), or NoRA-init."""
     def __init__(self, base_linear: nn.Linear, rank: int = 4, alpha: float = 8.0,
-                 init_only: bool = False):
-        super().__init__(base_linear, rank, alpha)
+                 init_only: bool = False, rslora: bool = False):
+        super().__init__(base_linear, rank, alpha, rslora=rslora)
         self.init_only = bool(init_only)
         with torch.no_grad():
             self.lora_A.copy_(F.normalize(self.lora_A.float(), dim=0).to(self.lora_A))
@@ -254,11 +303,12 @@ class NoRALinear(LoRALinear):
     @property
     def weight(self) -> Tensor:
         down = self.lora_A if self.init_only else F.normalize(self.lora_A.float(), dim=0).to(self.lora_A)
-        return self.base.weight + (self.alpha/self.rank) * (self.lora_B @ down)
+        return self.base.weight + self.scaling * (self.lora_B @ down)
 
 
 def inject_nora(model: nn.Module, target_substrings=("q_proj", "v_proj"),
-                rank: int = 4, alpha: float = 8.0, init_only: bool = False) -> nn.Module:
+                rank: int = 4, alpha: float = 8.0, init_only: bool = False,
+                rslora: bool = False) -> nn.Module:
     """Freeze the base and replace matching linears with NoRA adapters in place."""
     matches = [(name, module) for name, module in model.named_modules()
                if isinstance(module, nn.Linear) and any(s in name for s in target_substrings)]
@@ -270,7 +320,7 @@ def inject_nora(model: nn.Module, target_substrings=("q_proj", "v_proj"),
     for name, module in matches:
         parent_name, _, child = name.rpartition('.')
         parent = model.get_submodule(parent_name) if parent_name else model
-        setattr(parent, child, NoRALinear(module, rank, alpha, init_only))
+        setattr(parent, child, NoRALinear(module, rank, alpha, init_only, rslora=rslora))
     return model
 
 
@@ -316,3 +366,91 @@ def entmax_loss(logits: Tensor, targets: Tensor, alpha: float = 1.5) -> Tensor:
     centered = z-z.amax(-1, keepdim=True).detach()
     values = (probs*centered).sum(-1) + entropy - centered.gather(-1, safe_targets.unsqueeze(-1)).squeeze(-1)
     return _masked_mean(values, valid)
+
+
+def sampled_opd_advantage_loss(
+    logp_student: Tensor,
+    logp_teacher: Tensor,
+    mask: Tensor | None = None,
+    logp_old: Tensor | None = None,
+    clip_eps: float = 0.2,
+    outcome_adv: Tensor | None = None,
+    kd_coef: float = 1.0,
+) -> Tensor:
+    """Sampled-token on-policy distillation surrogate with optional PPO clipping and outcome advantage."""
+    if logp_student.shape != logp_teacher.shape:
+        raise ValueError("logp_student and logp_teacher must have identical shapes")
+    if logp_old is not None and logp_old.shape != logp_student.shape:
+        raise ValueError("logp_old must match logp_student shape")
+    if clip_eps < 0 or not math.isfinite(clip_eps) or kd_coef < 0 or not math.isfinite(kd_coef):
+        raise ValueError("clip_eps and kd_coef must be finite and nonnegative")
+    valid = torch.ones_like(logp_student, dtype=torch.bool) if mask is None else mask.bool()
+    if valid.shape != logp_student.shape:
+        raise ValueError("mask must match logp_student shape")
+    cur = torch.where(valid, logp_student.float(), 0.0)
+    teacher = torch.where(valid, logp_teacher.detach().float(), 0.0)
+    old = cur.detach() if logp_old is None else torch.where(valid, logp_old.detach().float(), 0.0)
+    adv = kd_coef * (teacher - old)
+    if outcome_adv is not None:
+        oa = outcome_adv.detach().float()
+        if oa.ndim == cur.ndim - 1 and oa.shape == cur.shape[:-1]:
+            oa = oa.unsqueeze(-1)
+        elif oa.shape != cur.shape:
+            raise ValueError("outcome_adv must match logp_student or its leading sequence shape")
+        adv = adv + oa
+    ratio = (cur - old).clamp(-60, 60).exp()
+    surrogate = torch.minimum(ratio * adv, ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * adv)
+    return -_masked_mean(surrogate, valid)
+
+
+def generalized_jsd_loss(
+    student_logits: Tensor,
+    teacher_logits: Tensor,
+    mask: Tensor | None = None,
+    beta: float = 0.5,
+    temperature: float = 1.0,
+) -> Tensor:
+    """Generalized Jensen-Shannon divergence (GKD) between teacher and student logits."""
+    if not 0.0 <= beta <= 1.0 or not math.isfinite(beta):
+        raise ValueError("beta must be in [0, 1]")
+    if temperature <= 0 or not math.isfinite(temperature):
+        raise ValueError("temperature must be positive and finite")
+    student, teacher = _log_probs(student_logits / temperature, teacher_logits / temperature)
+    if beta == 0.0:
+        per_token = (teacher.exp() * (teacher - student)).sum(-1)
+    elif beta == 1.0:
+        per_token = (student.exp() * (student - teacher)).sum(-1)
+    else:
+        mix_log = torch.logaddexp(student + math.log(1.0 - beta), teacher + math.log(beta))
+        kl_teacher = (teacher.exp() * (teacher - mix_log)).sum(-1)
+        kl_student = (student.exp() * (student - mix_log)).sum(-1)
+        per_token = beta * kl_teacher + (1.0 - beta) * kl_student
+    active = torch.ones_like(per_token) if mask is None else mask
+    return (temperature ** 2) * _masked_mean(per_token, active)
+
+
+def tail_sft_loss(
+    logits: Tensor,
+    targets: Tensor,
+    mask: Tensor | None = None,
+    prob_threshold: float = 0.5,
+) -> Tensor:
+    """Tail-token SFT loss focusing cross-entropy on tokens with ``p(target) < prob_threshold``."""
+    if targets.shape != logits.shape[:-1]:
+        raise ValueError("targets must match logits leading dimensions")
+    if not 0.0 <= prob_threshold <= 1.0 or not math.isfinite(prob_threshold):
+        raise ValueError("prob_threshold must be in [0, 1]")
+    valid = targets.ne(-100)
+    if mask is not None:
+        if mask.shape != targets.shape:
+            raise ValueError("mask must match targets shape")
+        valid = valid & mask.bool()
+    nll = F.cross_entropy(
+        logits.float().reshape(-1, logits.shape[-1]),
+        targets.reshape(-1),
+        reduction="none",
+        ignore_index=-100,
+    ).reshape_as(targets)
+    target_prob = (-nll).exp().detach()
+    tail_valid = valid & (target_prob < prob_threshold)
+    return _masked_mean(nll, tail_valid)

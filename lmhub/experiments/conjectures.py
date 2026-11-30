@@ -985,6 +985,404 @@ def _moegate_scoring_lab(fast, seed):
     return {'expected_risks':scores,'tsallis_gradient_error':error,'routing':routing,'softcap_maxima':caps,'checks':checks}, 'verified' if all(checks.values()) else 'falsified'
 
 
+def _precond_gdn_atk_lab(fast, seed):
+    import math
+    from lmhub.models.registry import build_model, get_preset
+    from lmhub.models.mixers.linear import LinearAttentionMixer
+    from lmhub.optim.parity import check_chunk_vs_recurrent_parity
+
+    seq_len = 16 if fast else 32
+    tokens = torch.randint(0, 32, (2, seq_len))
+    x = torch.randn(1, 32 if fast else 64, 16)
+    x_burst = x.clone()
+    x_burst[:, 8:16] *= 50.0
+    rows, checks = {}, {}
+    for name in ('precond_gdn', 'precond_kda'):
+        torch.manual_seed(seed)
+        cfg = get_preset(name, vocab_size=32, seq_len=32, d_model=16, n_layers=2,
+                         n_heads=2, n_kv_heads=2, head_dim=8, d_ff=32, chunk_size=8)
+        model = build_model(cfg)
+        parity = check_chunk_vs_recurrent_parity(model, tokens)
+        model.train()
+        out = model(tokens, targets=tokens.roll(-1, dims=1))
+        out['loss'].backward()
+        grads = [p.grad for p in model.parameters() if p.grad is not None]
+        grads_finite = bool(grads) and all(bool(torch.isfinite(g).all()) for g in grads)
+
+        mixer = model.blocks[0].mixer
+        assert isinstance(mixer, LinearAttentionMixer)
+        prepared = mixer._prepare(x_burst)
+        q, k, v, log_a, beta, _ = prepared
+        with torch.no_grad():
+            rec_out, rec_state = mixer._special(x_burst, 'recurrent', *prepared)
+            chk_out, chk_state = mixer._special(x_burst, 'chunkwise', *prepared)
+            g_atk = -F.softplus(mixer._project(mixer.atk_decay_proj, x_burst).float().reshape(1, x_burst.shape[1], mixer.n_heads, 1).transpose(1, 2))
+            beta_atk = mixer._project(mixer.atk_beta_proj, x_burst).float().reshape(1, x_burst.shape[1], mixer.n_heads, 1).transpose(1, 2).sigmoid()
+            squash_x = max(1.0 + 1e-6, float(cfg.precond_squash_x))
+            log_squash_x = math.log(squash_x)
+            log_scale = mixer.log_atk_scale.float()[None]
+            atk = torch.zeros(1, mixer.n_heads, mixer.head_dim, dtype=torch.float32)
+            m_vals, spec_norms = [], []
+            for t in range(x_burst.shape[1]):
+                ki = k[:, :, t]
+                atk = g_atk[:, :, t].exp() * atk + beta_atk[:, :, t] * ki.square()
+                r = (atk + 1e-6).log() - log_scale
+                s = r / (1.0 + r.abs())
+                m_pre = (-log_squash_x * s).exp()
+                m_vals.append(m_pre)
+                k_pre = ki * m_pre
+                a_t = log_a[:, :, t].exp()
+                diag_a = torch.diag_embed(a_t.expand(-1, -1, mixer.head_dim))
+                trans = diag_a - beta[:, :, t].unsqueeze(-1) * k_pre.unsqueeze(-1) * ki.unsqueeze(-2)
+                spec_norms.append(torch.linalg.matrix_norm(trans, ord=2))
+            m_all = torch.stack(m_vals, dim=2)
+            spec_all = torch.stack(spec_norms, dim=2)
+        mixer_diff = float((rec_out - chk_out).abs().max())
+        state_diff = max(float((a - b).abs().max()) for a, b in zip(rec_state, chk_state))
+        state_norm = float(rec_state[0].norm())
+        rows[name] = {
+            'model_parity_max_abs_diff': parity['max_abs_diff'],
+            'mixer_output_max_abs_diff': mixer_diff,
+            'mixer_state_max_abs_diff': state_diff,
+            'm_pre_min': m_all.min(), 'm_pre_max': m_all.max(),
+            'squash_lower': 1.0 / squash_x, 'squash_upper': squash_x,
+            'max_transition_spectral_norm': spec_all.max(),
+            'final_state_norm': state_norm, 'grads_finite': grads_finite,
+        }
+        checks[f'{name}_model_parity'] = bool(parity['finite'] and parity['max_abs_diff'] < 1e-4)
+        checks[f'{name}_mixer_parity'] = bool(mixer_diff < 1e-4 and state_diff < 1e-4)
+        checks[f'{name}_atk_bounded'] = bool(m_all.min() >= 1.0 / squash_x - 1e-6 and m_all.max() <= squash_x + 1e-6)
+        checks[f'{name}_state_finite'] = bool(torch.isfinite(rec_state[0]).all() and state_norm < 1e4 and torch.isfinite(spec_all).all())
+        checks[f'{name}_grads_finite'] = grads_finite
+    return {'comparisons': rows, 'checks': checks}, 'verified' if all(checks.values()) else 'falsified'
+
+
+def _momentum_gka_lab(fast, seed):
+    from lmhub.models.registry import build_model, get_preset
+    from lmhub.models.mixers.linear import LinearAttentionMixer
+    from lmhub.optim.parity import check_chunk_vs_recurrent_parity
+
+    seq_len = 16 if fast else 32
+    tokens = torch.randint(0, 32, (2, seq_len))
+    rows, checks = {}, {}
+    for name in ('momentum_deltanet', 'gka'):
+        torch.manual_seed(seed)
+        cfg = get_preset(name, vocab_size=32, seq_len=32, d_model=16, n_layers=2,
+                         n_heads=2, n_kv_heads=2, head_dim=8, d_ff=32, chunk_size=8)
+        model = build_model(cfg)
+        parity = check_chunk_vs_recurrent_parity(model, tokens)
+        model.train()
+        out = model(tokens, targets=tokens.roll(-1, dims=1))
+        out['loss'].backward()
+        grads = [p.grad for p in model.parameters() if p.grad is not None]
+        grads_finite = bool(grads) and all(bool(torch.isfinite(g).all()) for g in grads)
+        mixer = model.blocks[0].mixer
+        x = torch.randn(2, seq_len, 16)
+        prepared = mixer._prepare(x)
+        with torch.no_grad():
+            if name == 'momentum_deltanet':
+                rec_out, rec_st = mixer._momentum_deltanet(x, 'recurrent', *prepared[:5])
+                chk_out, chk_st = mixer._momentum_deltanet(x, 'chunkwise', *prepared[:5])
+            else:
+                rec_out, rec_st = mixer._gka(x, 'recurrent', *prepared[:4])
+                chk_out, chk_st = mixer._gka(x, 'chunkwise', *prepared[:4])
+        mixer_diff = float((rec_out - chk_out).abs().max())
+        state_diff = max(float((a - b).abs().max()) for a, b in zip(rec_st, chk_st))
+        rows[name] = {
+            'model_parity_max_abs_diff': parity['max_abs_diff'],
+            'mixer_output_max_abs_diff': mixer_diff,
+            'mixer_state_max_abs_diff': state_diff,
+            'state_norms': [float(s.norm()) for s in rec_st],
+            'grads_finite': grads_finite,
+        }
+        checks[f'{name}_model_parity'] = bool(parity['finite'] and parity['max_abs_diff'] < 1e-4)
+        checks[f'{name}_mixer_parity'] = bool(mixer_diff < 1e-4 and state_diff < 1e-4)
+        checks[f'{name}_dual_state_active'] = all(float(s.norm()) > 0 for s in rec_st)
+        checks[f'{name}_grads_finite'] = grads_finite
+
+    # Verify Chebyshev ridge solver against exact torch.linalg.solve.
+    keys = torch.randn(2, 2, 12, 8)
+    gram = keys.transpose(-2, -1) @ keys
+    rhs = torch.randn(2, 2, 8)
+    lamb = 0.05 * gram.square().sum(dim=(-2, -1)).sqrt() + 1e-3
+    eye = torch.eye(8).expand_as(gram)
+    exact = torch.linalg.solve(gram + lamb[..., None, None] * eye, rhs.unsqueeze(-1)).squeeze(-1)
+    cheb_8 = LinearAttentionMixer._solve_chebyshev(gram, lamb, rhs, 8)
+    cheb_24 = LinearAttentionMixer._solve_chebyshev(gram, lamb, rhs, 24)
+    err_8 = float((cheb_8 - exact).abs().max())
+    err_24 = float((cheb_24 - exact).abs().max())
+    rows['chebyshev_ridge_oracle'] = {'max_abs_err_8': err_8, 'max_abs_err_24': err_24}
+    checks['chebyshev_converges'] = bool(err_24 <= err_8 + 1e-6 and err_24 < 1e-4)
+    return {'comparisons': rows, 'checks': checks}, 'verified' if all(checks.values()) else 'falsified'
+
+
+def _stickbreaking_parallax_cla_lab(fast, seed):
+    from lmhub.models.registry import build_model, get_preset
+    from lmhub.protocol.compute import audit_model_cost
+
+    seq_len = 16 if fast else 32
+    common = dict(vocab_size=32, seq_len=seq_len, d_model=16, n_layers=4,
+                  n_heads=4, n_kv_heads=2, head_dim=4, d_ff=24)
+    audits, checks = {}, {}
+    tokens = torch.randint(0, 32, (2, seq_len))
+    altered = tokens.clone()
+    half = seq_len // 2
+    altered[:, half:] = (altered[:, half:] + 1) % 32
+    models = {}
+    for name in ('dense_gqa', 'stickbreaking_attn', 'parallax', 'cla_gqa', 'ced_gqa'):
+        torch.manual_seed(seed)
+        cfg = get_preset(name, **common)
+        audit = audit_model_cost(cfg)
+        audits[name] = {
+            'kv_or_state_bytes_per_token': audit['kv_or_state_bytes_per_token'],
+            'params_total': audit['params_total'],
+            'unknown_ops': audit['unknown_ops'],
+        }
+        checks[f'{name}_unknown_ops_empty'] = not audit['unknown_ops']
+        model = build_model(cfg).eval()
+        models[name] = model
+        with torch.no_grad():
+            a = model(tokens)['logits']
+            b = model(altered)['logits']
+        prefix_diff = float((a[:, :half] - b[:, :half]).abs().max())
+        audits[name]['prefix_causal_diff'] = prefix_diff
+        checks[f'{name}_causal'] = bool(prefix_diff < 1e-5)
+        model.train()
+        out = model(tokens, targets=tokens.roll(-1, dims=1))
+        out['loss'].backward()
+        grads = [p.grad for p in model.parameters() if p.grad is not None]
+        checks[f'{name}_grads_finite'] = bool(grads) and all(bool(torch.isfinite(g).all()) for g in grads)
+
+    dense_kv = audits['dense_gqa']['kv_or_state_bytes_per_token']
+    checks['cla_halves_kv'] = audits['cla_gqa']['kv_or_state_bytes_per_token'] == 0.5 * dense_kv
+    checks['ced_halves_kv'] = audits['ced_gqa']['kv_or_state_bytes_per_token'] == 0.5 * dense_kv
+    checks['cla_consumer_layers'] = [b.mixer.is_shared_kv_consumer for b in models['cla_gqa'].blocks] == [False, True, False, True]
+    checks['ced_consumer_layers'] = [b.mixer.is_shared_kv_consumer for b in models['ced_gqa'].blocks] == [False, False, True, True]
+
+    # Verify stick-breaking weight sum <= 1 and parallax residual query activity.
+    z = torch.randn(2, 4, seq_len, seq_len)
+    mask = torch.ones(seq_len, seq_len, dtype=torch.bool).tril()
+    z_m = z.masked_fill(~mask, 0.0)
+    log_s = F.logsigmoid(z_m)
+    log_1ms = F.logsigmoid(-z_m).masked_fill(~mask, 0.0)
+    prefix = log_1ms.cumsum(-1, dtype=torch.float32)
+    diag_prefix = prefix.diagonal(dim1=-2, dim2=-1)[..., :, None]
+    sb_weights = (log_s + (diag_prefix - prefix).clamp(max=0.0)).exp().masked_fill(~mask, 0.0)
+    checks['stickbreaking_subprob'] = bool((sb_weights >= 0).all() and (sb_weights.sum(-1) <= 1.0 + 1e-6).all())
+
+    p_model = models['parallax'].eval()
+    with torch.no_grad():
+        with_r = p_model(tokens)['logits']
+        for block in p_model.blocks:
+            block.mixer.r_proj.weight.zero_()
+        without_r = p_model(tokens)['logits']
+    r_delta = float((with_r - without_r).abs().max())
+    audits['parallax']['residual_query_delta'] = r_delta
+    checks['parallax_residual_active'] = r_delta > 1e-5
+    return {'models': audits, 'checks': checks}, 'verified' if all(checks.values()) else 'falsified'
+
+
+def _polar_psgd_shampoo_lab(fast, seed):
+    import math
+    from lmhub.models.registry import build_model
+    from lmhub.optim.optimizers import build_optimizer, newton_schulz_5, polar_express_msign
+    from lmhub.protocol.compute import audit_model_cost
+
+    u, _ = torch.linalg.qr(torch.randn(16, 8))
+    v, _ = torch.linalg.qr(torch.randn(8, 8))
+    singular = torch.logspace(-2, 1, 8)
+    g = (u * singular) @ v.T
+    polar_ref = u @ v.T
+    eye = torch.eye(8)
+    msign_rows, checks = {}, {}
+    for steps in (3, 5, 8):
+        pe = polar_express_msign(g, steps=steps)
+        ns = newton_schulz_5(g, steps=steps, mode='quintic')
+        msign_rows[str(steps)] = {
+            'polar_express_ortho_err': float(torch.linalg.matrix_norm(pe.T @ pe - eye, ord='fro')),
+            'quintic_ns_ortho_err': float(torch.linalg.matrix_norm(ns.T @ ns - eye, ord='fro')),
+            'polar_express_polar_err': float(torch.linalg.matrix_norm(pe - polar_ref, ord='fro')),
+            'quintic_ns_polar_err': float(torch.linalg.matrix_norm(ns - polar_ref, ord='fro')),
+        }
+    checks['polar_express_tighter_at_5'] = msign_rows['5']['polar_express_ortho_err'] < msign_rows['5']['quintic_ns_ortho_err']
+    checks['polar_express_improves_with_steps'] = msign_rows['8']['polar_express_ortho_err'] <= msign_rows['3']['polar_express_ortho_err'] + 1e-6
+
+    cfg = _config().with_updates(n_layers=2)
+    audit = audit_model_cost(cfg)
+    tokens = torch.randint(0, cfg.vocab_size, (2, 16))
+    targets = tokens.roll(-1, dims=1)
+    n_steps = 3 if fast else 5
+    opt_rows = {}
+    for opt_name in ('psgd_kron', 'shampoo_hybrid', 'newton_muon', 'polar_express_hybrid'):
+        torch.manual_seed(seed)
+        model = build_model(cfg)
+        initial = model.blocks[0].mixer.q_proj.weight.detach().clone()
+        opt = build_optimizer(model, opt_name, lr=1e-3, weight_decay=0.01)
+        losses = []
+        for _ in range(n_steps):
+            opt.zero_grad(set_to_none=True)
+            loss = model(tokens, targets=targets)['loss']
+            loss.backward()
+            opt.step()
+            losses.append(float(loss.detach()))
+        all_finite = all(math.isfinite(val) for val in losses) and all(
+            bool(torch.isfinite(p).all()) for p in model.parameters()
+        )
+        moved = float((model.blocks[0].mixer.q_proj.weight.detach() - initial).norm())
+        cost_flops = audit['optimizer_flops_by_name'][opt_name]
+        opt_rows[opt_name] = {'losses': losses, 'weight_delta_norm': moved,
+                              'optimizer_flops': cost_flops, 'all_finite': all_finite}
+        checks[f'{opt_name}_finite'] = all_finite
+        checks[f'{opt_name}_updated'] = moved > 0
+        checks[f'{opt_name}_audited'] = cost_flops > 0
+    return {'msign_comparison': msign_rows, 'optimizers': opt_rows, 'checks': checks}, 'verified' if all(checks.values()) else 'falsified'
+
+
+def _doc_packing_kv_quant_lab(fast, seed):
+    from lmhub.models.registry import build_model, get_preset
+    from lmhub.optim.parity import check_doc_boundary_isolation
+    from lmhub.optim.precision import measure_kv_quant_distortion
+
+    doc_len = 6 if fast else 12
+    doc_a = torch.randint(0, 32, (2, doc_len))
+    doc_b = torch.randint(0, 32, (2, doc_len))
+    packing, checks = {}, {}
+    for name in ('dense_gqa', 'gdn'):
+        torch.manual_seed(seed)
+        cfg = get_preset(name, vocab_size=32, seq_len=32, d_model=16, n_layers=2,
+                         n_heads=2, n_kv_heads=2, head_dim=8, d_ff=32)
+        model = build_model(cfg)
+        report = check_doc_boundary_isolation(model, doc_a, doc_b)
+        packing[name] = {
+            'isolated': report['isolated'],
+            'doc_a_max_abs_diff': report['doc_a_max_abs_diff'],
+            'doc_b_max_abs_diff': report['doc_b_max_abs_diff'],
+            'naive_concat_leak_max_abs_diff': report['naive_concat_leak_max_abs_diff'],
+        }
+        checks[f'{name}_isolated'] = bool(report['isolated'])
+        checks[f'{name}_naive_leaks'] = bool(report['naive_leaks'])
+
+    q = torch.randn(2, 2, 16 if fast else 32, 16)
+    k = torch.randn(2, 2, 16 if fast else 32, 16)
+    v = torch.randn(2, 2, 16 if fast else 32, 16)
+    kv_dist = measure_kv_quant_distortion(
+        q, k, v, modes=('fp8_e4m3', 'kivi_int4', 'turboquant_3bit'), group_size=16, seed=seed,
+    )
+    for mode in ('fp8_e4m3', 'kivi_int4', 'turboquant_3bit'):
+        checks[f'{mode}_cosine_ok'] = kv_dist[mode]['attn_out_cosine_sim'] > 0.9
+    checks['fp8_lowest_mse'] = (
+        kv_dist['fp8_e4m3']['attn_out_mse'] < kv_dist['kivi_int4']['attn_out_mse']
+        and kv_dist['fp8_e4m3']['attn_out_mse'] < kv_dist['turboquant_3bit']['attn_out_mse']
+    )
+    return {'doc_packing': packing, 'kv_quant_distortion': kv_dist, 'checks': checks}, 'verified' if all(checks.values()) else 'falsified'
+
+
+def _completep_posttrain_lab(fast, seed):
+    import math
+    from lmhub.models.registry import build_model
+    from lmhub.scaling.mup import apply_completep_scaling
+    from lmhub.rl.algorithms import dpo_loss, simpo_loss
+    from lmhub.inference.decoding import tree_speculative_verify
+
+    checks = {}
+    tokens = torch.randint(0, 17, (2, 12))
+    targets = tokens.roll(-1, dims=1)
+    completep_rows = {}
+    for depth in (2, 6):
+        torch.manual_seed(seed)
+        model = build_model(_config().with_updates(n_layers=depth))
+        model, opt = apply_completep_scaling(
+            model, base_width=16, base_depth=2, base_lr=1e-3,
+            optimizer_name='adamw', alpha_depth=1.0, base_eps=1e-8,
+        )
+        matrix_eps = next(g['eps'] for g in opt.param_groups if g.get('role') == 'matrix_muon')
+        before = model.blocks[0].mixer.q_proj.weight.detach().clone()
+        for _ in range(2 if fast else 4):
+            opt.zero_grad(set_to_none=True)
+            loss = model(tokens, targets=targets)['loss']
+            loss.backward()
+            opt.step()
+        completep_rows[f'L{depth}'] = {
+            'residual_scale': model.loop.residual_scale,
+            'matrix_eps': matrix_eps,
+            'final_loss': float(loss.detach()),
+            'weight_delta_norm': float((model.blocks[0].mixer.q_proj.weight.detach() - before).norm()),
+        }
+        checks[f'completep_L{depth}_finite'] = math.isfinite(completep_rows[f'L{depth}']['final_loss'])
+        checks[f'completep_L{depth}_updated'] = completep_rows[f'L{depth}']['weight_delta_norm'] > 0
+    checks['completep_residual_ratio'] = abs(completep_rows['L6']['residual_scale'] - (2.0 / 6.0)) < 1e-6
+    checks['completep_eps_scales_down'] = completep_rows['L6']['matrix_eps'] < completep_rows['L2']['matrix_eps']
+
+    # DPO preference ordering and reference detachment invariants.
+    ref_c = torch.full((4, 6), -1.2, requires_grad=True)
+    ref_r = torch.full((4, 6), -1.2, requires_grad=True)
+    pol_c_good = (ref_c.detach() + 0.4).requires_grad_()
+    pol_r_good = (ref_r.detach() - 0.4).requires_grad_()
+    loss_good = dpo_loss(pol_c_good, pol_r_good, ref_c, ref_r, beta=0.1)
+    loss_good.backward()
+    loss_bad = dpo_loss(ref_c.detach() - 0.4, ref_r.detach() + 0.4, ref_c.detach(), ref_r.detach(), beta=0.1)
+    checks['dpo_ordering'] = bool(loss_good.detach() < loss_bad.detach())
+    checks['dpo_ref_detached'] = ref_c.grad is None and ref_r.grad is None
+    checks['dpo_policy_grad_finite'] = bool(torch.isfinite(pol_c_good.grad).all() and torch.isfinite(pol_r_good.grad).all())
+
+    # SimPO length-normalization invariance and margin monotonicity.
+    c4 = torch.full((2, 4), -0.5, requires_grad=True)
+    r4 = torch.full((2, 4), -1.2, requires_grad=True)
+    c8 = torch.full((2, 8), -0.5, requires_grad=True)
+    r8 = torch.full((2, 8), -1.2, requires_grad=True)
+    simpo_4 = simpo_loss(c4, r4, beta=2.0, gamma=0.5)
+    simpo_8 = simpo_loss(c8, r8, beta=2.0, gamma=0.5)
+    simpo_hi_gamma = simpo_loss(c4.detach(), r4.detach(), beta=2.0, gamma=1.2)
+    simpo_4.backward()
+    checks['simpo_length_invariant'] = bool((simpo_4 - simpo_8).abs() < 1e-6)
+    checks['simpo_margin_monotone'] = bool(simpo_hi_gamma > simpo_4.detach())
+    checks['simpo_grad_finite'] = bool(torch.isfinite(c4.grad).all() and torch.isfinite(r4.grad).all())
+
+    # Tree speculative verification (greedy and stochastic invariants).
+    parents = [-1, 0, 0, 1, 2]
+    tree_tokens = torch.tensor([1, 2, 0, 3, 1], dtype=torch.long)
+    draft_probs = torch.tensor([
+        [0.1, 0.7, 0.1, 0.1],
+        [0.1, 0.1, 0.7, 0.1],
+        [0.6, 0.2, 0.1, 0.1],
+        [0.1, 0.1, 0.1, 0.7],
+        [0.1, 0.6, 0.2, 0.1],
+    ])
+    target_probs = torch.tensor([
+        [0.05, 0.80, 0.10, 0.05],  # root -> prefers token 1 (node 0)
+        [0.05, 0.05, 0.85, 0.05],  # after node 0 -> prefers token 2 (node 1)
+        [0.70, 0.10, 0.10, 0.10],  # after node 1 -> prefers token 0 (rejected by node 3=token 3)
+        [0.25, 0.25, 0.25, 0.25],
+        [0.25, 0.25, 0.25, 0.25],
+        [0.25, 0.25, 0.25, 0.25],
+    ])
+    greedy = tree_speculative_verify(tree_tokens, parents, draft_probs, target_probs, stochastic=False)
+    checks['tree_greedy_path'] = (
+        greedy['accepted_indices'] == [0, 1]
+        and greedy['tokens'].tolist() == [1, 2, 0]
+        and greedy['rejected'] is True
+    )
+    gen = torch.Generator().manual_seed(seed)
+    valid_chains = True
+    for _ in range(32 if fast else 128):
+        draw = tree_speculative_verify(tree_tokens, parents, draft_probs, target_probs, stochastic=True, generator=gen)
+        acc = draw['accepted_indices']
+        for pos, node in enumerate(acc):
+            expected_parent = -1 if pos == 0 else acc[pos - 1]
+            if parents[node] != expected_parent:
+                valid_chains = False
+        if draw['tokens'].numel() == 0 or (draw['tokens'] < 0).any() or (draw['tokens'] >= 4).any():
+            valid_chains = False
+    checks['tree_stochastic_chains_valid'] = valid_chains
+    return {
+        'completep': completep_rows,
+        'dpo': {'loss_good': loss_good, 'loss_bad': loss_bad},
+        'simpo': {'len4': simpo_4, 'len8': simpo_8, 'hi_gamma': simpo_hi_gamma},
+        'tree_greedy': {'accepted_indices': greedy['accepted_indices'], 'tokens': greedy['tokens']},
+        'checks': checks,
+    }, 'verified' if all(checks.values()) else 'falsified'
+
+
 _SPECS = [
  ('gdn2_spectral_clamp_vs_jproj','GDN-2 contraction controls','numerics','https://spaces.ac.cn/archives/11945','Decay clipping and write projection contract constructed asymmetric steps.',_gdn2_clamp_projection,'Actual mixer projections, shared unaligned erase/write directions and near-unit decay.','Finite T0 probes; erasure preservation is checked only where the original scalar erasure is feasible.'),
  ('stiefel_analytic_msign_vs_lbfgs','Stiefel analytic tangent map','optimizer','https://spaces.ac.cn/archives/11864','Square analytic directions match the dual; tall QR and full maps preserve tangent constraints.',_stiefel_analytic_lab,'Shared square 8x8 and tall 64x8 inputs.','Tall-map feasibility and implementation parity do not establish rectangular spectral steepest-descent optimality.'),
@@ -1023,6 +1421,12 @@ _SPECS = [
  ('mla_qknorm_absorption_and_loop_count_params_oracle','Latent attention and depth oracles','oracles','Latent attention and depth oracles','Latent attention and depth oracles',_mla_oracle,'Identical attention weights; independent parameter and execution counts.','Single-token FP32 attention algebra and micro-model counts.'),
  ('derf_vs_dyt_and_norm_jacobian_bounds','Normalization Jacobian bounds','numerics','Normalization finite gradient probes','Initialized norms satisfy explicit forward and Jacobian bounds on finite probes.',_norm_jacobian_bounds,'Shared dimensions and input scales with unit cotangents; forward/backward CostLedger coverage.','Finite initialized-parameter checks, not a proof about learned parameters or training stability.'),
  ('dr_grpo_and_gmpo_variance_stability','Policy normalization and ratio variance','rl','Policy objective finite rollout probes','Fixed-denominator Dr GRPO and geometric GMPO match their normalization oracles.',_rl_bias_variance,'Identical rewards, variable lengths, finite log ratios and zero KL.','Finite rollout bounds do not establish universal variance reduction or statistical unbiasedness.'),
+ ('precond_gdn_atk_eigenstability','ATK preconditioning and parity','numerics','Precond-GDN and Precond-KDA diagonal ATK preconditioner stability analysis','Squashed diagonal ATK preconditioning remains strictly bounded under burst keys while preserving FP32 chunk-vs-recurrent parity.',_precond_gdn_atk_lab,'Identical burst inputs across chunkwise and recurrent modes on two-layer micro models and standalone mixers.','Finite micro probes check boundedness and parity; they do not establish large-scale pretraining accuracy.'),
+ ('momentum_deltanet_and_gka_parity','Momentum DeltaNet and GKA Chebyshev oracle','numerics','Momentum DeltaNet (arXiv:2605.05838) and GKA Chebyshev ridge retrieval','Momentum DeltaNet dual states and GKA Chebyshev ridge updates maintain FP32 chunk-vs-recurrent parity and converge to the exact linear ridge solve.',_momentum_gka_lab,'Shared seeded inputs across chunkwise/recurrent paths and exact torch.linalg.solve ridge oracle.','Chebyshev iteration tolerances depend on ridge ratio and conditioning; finite probes only.'),
+ ('stickbreaking_parallax_and_cla_kv','Stick-breaking, Parallax, and KV sharing','kv_friendly','Stick-breaking attention, Parallax (arXiv:2605.29157), and CLA/CED KV sharing','Stick-breaking sub-probability weights, Parallax residual query corrections, and CLA/CED KV sharing preserve causality while CLA/CED halve per-token KV cache bytes.',_stickbreaking_parallax_cla_lab,'Matched four-layer micro dimensions across dense_gqa, stickbreaking_attn, parallax, cla_gqa, and ced_gqa.','Analytical KV cache accounting assumes shared-layer reuse in decode.'),
+ ('polar_express_vs_ns_and_psgd_shampoo','Polar Express, PSGD-Kron, and Shampoo','optimizer','Polar Express (arXiv:2505.16932) vs quintic Newton-Schulz and second-order matrix optimizers','Polar Express lowers orthogonality error on ill-conditioned matrices vs quintic NS at 5 steps, and PSGD-Kron, Shampoo, Polar-Express, and Newton-Muon execute finite cost-audited updates.',_polar_psgd_shampoo_lab,'Shared ill-conditioned 16x8 SVD reference matrix and identical two-layer micro model training steps.','Short synthetic optimization trajectories do not rank optimizer pretraining efficiency.'),
+ ('doc_packing_and_kv_quant_fidelity','Packed boundary isolation and KV quantization','causality','Packed cu_seqlens boundary isolation and KV cache quantization distortion','Packed cu_seqlens execution eliminates cross-document leakage on both attention and recurrent mixers while FP8, KIVI-4, and TurboQuant-3 retain high attention cosine similarity.',_doc_packing_kv_quant_lab,'Identical document prefixes with and without cu_seqlens boundaries; shared Q/K/V tensors across quantization modes.','Simulated CPU KV quantization measures numerical distortion rather than hardware kernel throughput.'),
+ ('completep_and_posttrain_invariants','CompleteP scaling and post-training invariants','scaling','CompleteP width/depth scaling (arXiv:2505.01618), DPO/SimPO preferences, and tree speculative verification','CompleteP scales residual branches as L^-1 and internal eps, DPO/SimPO preserve preference ordering and length invariance, and tree verification yields valid prefix chains.',_completep_posttrain_lab,'Matched width/depth micro models, detached reference log-probs, uniform-length preference pairs, and exact 5-node speculative trees.','Compact unit invariants verify mathematical contracts rather than downstream alignment quality.'),
 ]
 CONJECTURE_LABS: dict[str, dict] = {
     key: {'id':key,'title':title,'category':category,'source_provenance':source,

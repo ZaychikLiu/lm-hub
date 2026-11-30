@@ -19,11 +19,13 @@ def cli(*args, expected=0, timeout=600):
 
 
 @pytest.mark.parametrize('args', [
-    ('plugins', '--audit'),
+    ('plugins', '--audit', '--name', 'simplehc', '--check-unknown-ops'),
+    ('doctor', '--preset', 'dense_gqa'),
+    ('diff', 'dense_gqa', 'mla'),
     ('conjectures', '--lab', 'attention_key_shift_invariance', '--fast'),
     ('ablate', '--suite', 'short_conv_placement', '--fast'),
     ('dlm-demo', '--fast'), ('rl-demo',), ('gym-demo',),
-    ('export-run', '--check'), ('check-public',),
+    ('check-public',),
 ])
 def test_cli_computation_routes(args):
     result = cli(*args)

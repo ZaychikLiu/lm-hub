@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
+import math
 from typing import Any, Literal
 
 FamilyName = Literal[
@@ -32,6 +33,7 @@ MixerType = Literal[
     "gqa",
     "mqa",
     "swa",
+    "chunk_attn",
     "mla",
     "gva",
     "yoco",
@@ -76,9 +78,29 @@ MixerType = Literal[
     "fix", "mom", "comba", "rodimus", "ham", "cobs", "entmax_attn",
     "gau_relu2", "row_l2_attn", "mova", "kv_mirror", "cyfa", "gsa2", "kla",
     "eda", "lightning", "nha", "csa2", "ksa", "orthros", "maglev", "mlstm",
+    "abc",
+    "based",
+    "rebased",
+    "simple_gla",
+    "lightnet",
+    "hgrn",
+    "mamba1",
+    "rwkv6",
+    "precond_gdn",
+    "precond_kda",
+    "momentum_deltanet",
+    "gka",
+    "raven",
+    "gated_oja",
+    "stickbreaking_attn",
+    "parallax",
+    "cat_attn",
+    "dosa",
+    "infllm_v2",
+    "twilight",
 ]
 
-PEType = Literal["rope", "partial_rope", "yarn", "nope", "fope", "alibi", "grape", "drope", "rope_2d", "half_truncated_rope"]
+PEType = Literal["rope", "partial_rope", "yarn", "nope", "fope", "alibi", "grape", "drope", "rope_2d", "half_truncated_rope", "pope"]
 NormType = Literal["rmsnorm", "zero_centered_rmsnorm", "gated_norm", "dyt", "layernorm", "param_free_rmsnorm", "seednorm", "avnorm", "derf"]
 ResidualType = Literal[
     "denseformer", "laurel", "mudd",
@@ -103,7 +125,7 @@ ResidualType = Literal[
     "post_ln_revival",
     "unet_skip", "mhar", "lr_attnres", "whitematter", "sandwich", "ddl",
 ]
-FFNType = Literal["situ_glu", "swiglu", "conv_swiglu", "relu2", "moe", "latent_moe"]
+FFNType = Literal["situ_glu", "swiglu", "conv_swiglu", "relu2", "powlu", "moe", "latent_moe"]
 RouterBalanceType = Literal[
     "relu_routing",
     "aux_loss",
@@ -335,6 +357,26 @@ class LMConfig:
     moe_bottleneck_norm: bool = False
     moe_renorm: bool = True
 
+    kv_share_mode: Literal["none", "cla", "ced"] = "none"
+    talking_heads: bool = False
+    bitnet_ternary: bool = False
+    precond_squash_x: float = 1.5
+    gka_ridge_ratio: float = 0.02
+    gka_cheb_iters: int = 8
+    twilight_top_p: float = 0.9
+    powlu_degree: int = 3
+
+    attn_temp_mode: Literal["none", "irope", "ssmax", "yarn_mscale"] = "none"
+    attn_temp_scale: float = 0.1
+    attn_temp_floor: float = 8192.0
+    hybrid_global_rope_base: float = 0.0
+    attn_logit_softcap: float | None = None
+    kv_equal_global_only: bool = False
+    kv_share_tail_layers: int = 0
+    use_layer_scalar: bool = False
+    lm_z_loss_coef: float = 0.0
+    mtp_mode: Literal["parallel_linear", "sequential_block"] = "parallel_linear"
+
     def resolved_layer_mixers(self) -> tuple[str, ...]:
         """Return the concrete mixer type for each transformer layer."""
         if self.layer_mixers:
@@ -412,8 +454,13 @@ class LMConfig:
             raise ValueError(f"d_model ({self.d_model}) must be divisible by n_heads ({self.n_heads})")
         if self.n_heads % self.n_kv_heads != 0:
             raise ValueError(f"n_heads ({self.n_heads}) must be divisible by n_kv_heads ({self.n_kv_heads})")
-        if self.mixer == "kda" and self.chunk_size > 32:
+        mixers = self.resolved_layer_mixers()
+        if "kda" in mixers and self.chunk_size > 32:
             raise ValueError("KDA chunk_size should be <= 32 (16 recommended for FP32 range safety)")
+        if (self.pe == "pope" or "pope" in self.resolved_layer_pes()) and (self.head_dim < 2 or self.head_dim % 2 != 0):
+            raise ValueError("PoPE requires head_dim >= 2 and even head_dim")
+        if self.kv_share_mode in ("cla", "ced") and self.n_layers < 2:
+            raise ValueError("cla and ced kv_share_mode require n_layers >= 2")
         if not 0 < self.beta_max <= 1.95:
             raise ValueError("beta_max must stay in (0, 1.95] to avoid BF16 Householder reflection blow-up")
         if self.loop_mode in ("prc", "fixed_recursive") and (self.loop_prelude_layers + self.loop_coda_layers) >= self.n_layers:
@@ -451,4 +498,31 @@ class LMConfig:
             raise ValueError("Invalid tensor rank, meta-token count, or chunk stride")
         if self.use_hnet_chunk and self.n_layers >= 3 and self.loop_mode != "none":
             raise ValueError("Hierarchical chunking currently requires loop_mode=none")
-        self.resolved_layer_mixers()
+        if self.kv_share_mode not in ("none", "cla", "ced"):
+            raise ValueError("kv_share_mode must be none, cla, or ced")
+        if not 1.0 <= self.precond_squash_x <= 2.0:
+            raise ValueError("precond_squash_x must be in [1.0, 2.0]")
+        if not (math.isfinite(self.gka_ridge_ratio) and self.gka_ridge_ratio > 0):
+            raise ValueError("gka_ridge_ratio must be finite and positive")
+        if self.gka_cheb_iters < 1:
+            raise ValueError("gka_cheb_iters must be >= 1")
+        if not 0 < self.twilight_top_p <= 1.0:
+            raise ValueError("twilight_top_p must be in (0, 1.0]")
+        if self.powlu_degree < 2:
+            raise ValueError("powlu_degree must be >= 2")
+        if self.attn_temp_mode not in ("none", "irope", "ssmax", "yarn_mscale"):
+            raise ValueError("Unknown attn_temp_mode")
+        if not (math.isfinite(self.attn_temp_scale) and self.attn_temp_scale >= 0):
+            raise ValueError("attn_temp_scale must be finite and >= 0")
+        if not (math.isfinite(self.attn_temp_floor) and self.attn_temp_floor > 0):
+            raise ValueError("attn_temp_floor must be finite and > 0")
+        if not (math.isfinite(self.hybrid_global_rope_base) and self.hybrid_global_rope_base >= 0):
+            raise ValueError("hybrid_global_rope_base must be finite and >= 0")
+        if self.attn_logit_softcap is not None and not (math.isfinite(self.attn_logit_softcap) and self.attn_logit_softcap >= 0):
+            raise ValueError("attn_logit_softcap must be None or finite >= 0")
+        if self.kv_share_tail_layers < 0:
+            raise ValueError("kv_share_tail_layers must be >= 0")
+        if not (math.isfinite(self.lm_z_loss_coef) and self.lm_z_loss_coef >= 0):
+            raise ValueError("lm_z_loss_coef must be finite and >= 0")
+        if self.mtp_mode not in ("parallel_linear", "sequential_block"):
+            raise ValueError("Unknown mtp_mode")

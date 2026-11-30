@@ -28,10 +28,32 @@ def test_notes_rounding_chart_routes_and_preset_links(exports):
         for row in bench['isoflop']['results']:
             assert f"#results?run={row['preset']}" in page
         zoo = generator.zoo_page(atlas, zh=zh)
+        assert '[arXiv:arXiv:' not in zoo
         for row in atlas['presets']:
             assert f"#atlas?preset={row['name']}" in zoo
+            assert f"`{row.get('tier') or 'study'}`" in zoo
             if row.get('arxiv_id'):
-                assert f"[arXiv:{row['arxiv_id']}](https://arxiv.org/abs/{row['arxiv_id']})" in zoo
+                raw_id = str(row['arxiv_id']).removeprefix('arXiv:').strip()
+                assert f"[arXiv:{raw_id}](https://arxiv.org/abs/{raw_id})" in zoo
+
+
+def test_zoo_page_strips_arxiv_prefix_and_renders_tier():
+    atlas = {
+        'presets': [{
+            'name': 'demo_preset',
+            'family': 'baseline',
+            'tier': 'flagship',
+            'title': 'Demo Preset',
+            'tagline': 'Short demo.',
+            'arxiv_id': 'arXiv:2501.00001',
+            'config_summary': {'mixer': 'gqa', 'pe': 'rope', 'residual': 'prenorm', 'ffn': 'swiglu', 'loop_mode': 'none'},
+        }]
+    }
+    for zh in (False, True):
+        page = generator.zoo_page(atlas, zh=zh)
+        assert '`flagship`' in page
+        assert '[arXiv:2501.00001](https://arxiv.org/abs/2501.00001)' in page
+        assert 'arXiv:arXiv:' not in page
 
 
 def test_ablations_and_labs_follow_exported_membership(exports):
@@ -61,17 +83,22 @@ def test_parity_detects_headings_and_exact_or_lower_bound_metadata(tmp_path, mon
     website = tmp_path / 'website'
     website.mkdir()
     metadata = website / 'index.html'
-    metadata.write_text('<title>212 Architectures, 36 Labs</title><meta content="150+ architecture presets">')
-    data = {'research_atlas.json': {'presets': [{}] * 212},
-            'benchmark_data.json': {'conjectures': {'labs': [{}] * 36}, 'ablations': {'suites': {}}}}
+    metadata.write_text('<title>244 Architectures, 28 Optimizers, 42 Labs</title><meta content="150+ architecture presets">')
+    data = {'research_atlas.json': {'presets': [{}] * 244, 'optimizer_count': 28},
+            'benchmark_data.json': {'conjectures': {'labs': [{}] * 42}, 'ablations': {'suites': {}}}}
     monkeypatch.setattr(generator, 'ROOT', tmp_path)
     monkeypatch.setattr(generator, 'DOCS', docs)
     monkeypatch.setattr(generator, 'load_json', data.__getitem__)
     assert generator.check_parity() == []
     (zh / 'sample.md').write_text('No section yet\n')
-    metadata.write_text('<title>213 Architectures, 37 Labs</title>')
+    metadata.write_text('<title>245 Architectures, 29 Optimizers, 43 Labs</title>')
     errors = generator.check_parity()
     assert any('Heading parity' in error for error in errors)
-    assert sum('metadata count mismatch' in error for error in errors) == 2
-    metadata.write_text('<title>213+ Architectures</title>')
+    assert sum('metadata count mismatch' in error for error in errors) == 3
+    metadata.write_text('<title>245+ Architectures</title>')
     assert any('metadata count mismatch' in error for error in generator.check_parity())
+    (zh / 'sample.md').write_text('## 第一节\n')
+    metadata.write_text('<title>244 Architectures</title>')
+    (docs / 'sample.md').write_text('## First\n[Bad](/lm-hub/#not_a_tab?foo=1)\n')
+    link_errors = generator.check_parity()
+    assert any('#not_a_tab' in error for error in link_errors)

@@ -18,4 +18,9 @@ description: 使用 site.local.json 配置目录，并在 CPU、DDP、FSDP2 与 
 
 ## 看门狗与断点续训
 
-`launch/watchdog.sh` 在遭遇瞬态中断时自动使用 `--resume auto` 重启，并在触及平滑墙钟预算退出（exit code `3`，已保存完整检查点）时干净终止。
+`launch/watchdog.sh` 在遭遇瞬态中断时自动使用 `--resume auto` 重启，并在触及平滑墙钟预算退出（exit code `3`，已保存完整检查点）时干净终止；Stage-2 上下文扩展可通过 `load_weights_for_transfer`（或 `lmhub train --init-from`）仅放行 `seq_len` / `rope_base` / `yarn_scale` 等受控字段迁移。
+
+## 注意力与 TPU 算子分发层（`lmhub/backends/`）
+
+- **`lmhub/backends/kernels.py`**：`detect_kernel_capabilities()`、`dispatch_attention`（支持 `t_q != t_k` 矩形因果对齐及 `FakeTensorMode` 强制参照回退）与 `dispatch_sparse_attention_hook`（覆盖 30 种线性算子与 12 种稀疏 `FlexAttention` 钩子）。
+- **`lmhub/backends/tpu_kernels.py`**：`tpu_splash_attention`（矩形因果对齐）与面向静态 XLA 图编译的 `pad_to_xla_bucket`。

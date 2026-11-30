@@ -25,4 +25,9 @@ Precedence: **CLI flags > `--site-config` > `LMHUB_*` env vars > defaults**.
 
 ## Watchdog & Resume Safety
 
-`launch/watchdog.sh` automatically restarts transient failures with `--resume auto`, while halting immediately on graceful wall-budget exits (`exit code 3` after saving an atomic checkpoint). `lmhub/runtime/checkpoint.py` verifies `model_hash`, `protocol_hash`, `mode`, step count, and SHA-256 digests before rewinding `metrics.jsonl`.
+`launch/watchdog.sh` automatically restarts transient failures with `--resume auto`, while halting immediately on graceful wall-budget exits (`exit code 3` after saving an atomic checkpoint). `lmhub/runtime/checkpoint.py` verifies `model_hash`, `protocol_hash`, `mode`, step count, and SHA-256 digests before rewinding `metrics.jsonl`. For Stage-2 context transfer, `load_weights_for_transfer` (or `lmhub train --init-from`) permits audited `seq_len`/`rope_base`/`yarn_scale` deltas while rejecting hidden structural mismatches.
+
+## Attention & TPU Kernel Dispatchers (`lmhub/backends/`)
+
+- **`lmhub/backends/kernels.py`**: `detect_kernel_capabilities()`, `dispatch_attention` (rectangular `t_q != t_k` causal parity, `FakeTensorMode`-safe reference fallback), and `dispatch_sparse_attention_hook` covering 30 linear mixers and 12 sparse `FlexAttention` hooks.
+- **`lmhub/backends/tpu_kernels.py`**: `tpu_splash_attention` (rectangular causal parity) and `pad_to_xla_bucket` for static XLA shapes.

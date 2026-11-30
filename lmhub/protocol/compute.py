@@ -25,6 +25,7 @@ MUON_OPTIMIZERS = frozenset({
     'muon_hybrid', 'normuon_hybrid', 'anvil_hybrid', 'streaming_muon', 'sso_hybrid', 'dion_hybrid',
     'contra_soft_muon', 'transport_muon', 'muonr_hybrid', 'polar_adamw',
     'scion_hybrid', 'echelon_hybrid', 'muon_clip', 'cautious_muon',
+    'polar_express_hybrid', 'newton_muon', 'psgd_kron', 'shampoo_hybrid',
 })
 OPTIMIZER_COST_KEYS = {name: name for name in MUON_OPTIMIZERS}
 OPTIMIZER_COST_KEYS.update({name: name for name in ('adamw', 'adam_atan2',
@@ -35,30 +36,61 @@ OPTIMIZER_COST_KEYS.update({name: name for name in ('adamw', 'adam_atan2',
 LINEAR_MIXERS = frozenset(LINEAR_MIXER_TYPES)
 _FUNC_NAME_CACHE: dict[Any, str] = {}
 _COST_AUDIT_CACHE: OrderedDict[tuple, dict[str, Any]] = OrderedDict()
+_ROOT_PLUGIN_SIGNATURE: tuple[Path, tuple] | None = None
 
 
 def clear_cost_audit_cache() -> None:
     """Discard completed graph traces (including nested proof ledgers)."""
+    global _ROOT_PLUGIN_SIGNATURE
     _COST_AUDIT_CACHE.clear()
+    _ROOT_PLUGIN_SIGNATURE = None
+
+
+def _scan_plugin_root(root: Path) -> tuple:
+    if not root.exists():
+        return ((str(root), None),)
+    paths = [root, *(p for p in root.rglob('*')
+                     if '__pycache__' not in p.parts and p.suffix != '.pyc')]
+    entries = []
+    for path in sorted(paths):
+        stat = path.stat()
+        entries.append((str(path), stat.st_mtime_ns, stat.st_size))
+    return tuple(entries)
 
 
 def _plugin_signature() -> tuple:
-    # Include external roots and package directories: additions/removals and
-    # implementation edits must invalidate traces, not only manifest changes.
+    # Cache the built-in ROOT snapshot until clear_cost_audit_cache() so
+    # cache hits avoid walking lmhub/methods/ repeatedly; external roots in
+    # LMHUB_METHOD_PATHS are still checked to detect plugin edits.
+    global _ROOT_PLUGIN_SIGNATURE
     from lmhub.models.plugins import ROOT
-    roots = [ROOT, *(Path(p).expanduser() for p in
-                    os.environ.get('LMHUB_METHOD_PATHS', '').split(os.pathsep) if p)]
-    entries = []
-    for root in dict.fromkeys(p.resolve() for p in roots):
-        if not root.exists():
-            entries.append((str(root), None))
+    root_resolved = ROOT.resolve()
+    if _ROOT_PLUGIN_SIGNATURE is None or _ROOT_PLUGIN_SIGNATURE[0] != root_resolved:
+        _ROOT_PLUGIN_SIGNATURE = (root_resolved, _scan_plugin_root(root_resolved))
+    base_entries = _ROOT_PLUGIN_SIGNATURE[1]
+    extra_env = os.environ.get('LMHUB_METHOD_PATHS', '')
+    if not extra_env:
+        return base_entries
+    entries = list(base_entries)
+    seen = {root_resolved}
+    for raw in extra_env.split(os.pathsep):
+        if not raw:
             continue
-        paths = [root, *(p for p in root.rglob('*')
-                         if '__pycache__' not in p.parts and p.suffix != '.pyc')]
-        for path in sorted(paths):
-            stat = path.stat()
-            entries.append((str(path), stat.st_mtime_ns, stat.st_size))
+        resolved = Path(raw).expanduser().resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        entries.extend(_scan_plugin_root(resolved))
     return tuple(entries)
+
+
+def _unwrap_weight(module):
+    if module is None:
+        return None
+    param_list = getattr(getattr(module, 'parametrizations', None), 'weight', None)
+    if param_list is not None and hasattr(param_list, 'original'):
+        return param_list.original
+    return getattr(module, 'weight', module)
 
 
 def _tensors(value):
@@ -72,26 +104,26 @@ class CostLedger(TorchDispatchMode):
         '_linalg_check_errors', '_local_scalar_dense', '_reshape_alias', '_to_copy', '_unsafe_view', '_unsafe_view_copy',
         'alias', 'alias_copy', 'all', 'any', 'arange', 'argmax',
         'argmin', 'as_strided', 'as_strided_copy', 'bernoulli_', 'bitwise_and', 'bitwise_not',
-        'bitwise_or', 'broadcast_to', 'cat', 'chunk', 'clone', 'conj',
+        'bitwise_or', 'bitwise_xor', 'broadcast_to', 'cat', 'chunk', 'clone', 'conj',
         'constant_pad_nd', 'contiguous', 'copy', 'copy_', 'detach', 'detach_',
         'detach_copy', 'device', 'diag_embed', 'diagonal', 'diagonal_backward', 'diagonal_copy',
-        'embedding', 'embedding_dense_backward', 'empty', 'empty_like', 'empty_strided', 'eq',
+        'diagonal_scatter', 'embedding', 'embedding_dense_backward', 'empty', 'empty_like', 'empty_strided', 'eq',
         'expand', 'expand_as', 'expand_copy', 'eye', 'fill', 'fill_',
         'flatten', 'flip', 'full', 'full_like', 'gather', 'ge',
         'gt', 'index', 'index_add', 'index_add_', 'index_copy', 'index_copy_',
-        'index_put', 'index_put_', 'index_select', 'is_same_size', 'isfinite', 'isinf',
-        'isnan', 'item', 'le', 'lift_fresh', 'lift_fresh_copy', 'linspace', 'logical_and',
-        'logical_and_', 'logical_not', 'logical_or', 'lt', 'mT', 'masked_fill',
-        'masked_fill_', 'movedim', 'nan_to_num', 'narrow', 'narrow_copy', 'ne',
+        'index_fill', 'index_fill_', 'index_put', 'index_put_', 'index_select', 'is_same_size', 'isfinite', 'isinf',
+        'isnan', 'isneginf', 'isposinf', 'item', 'le', 'lift_fresh', 'lift_fresh_copy', 'linspace', 'logical_and',
+        'logical_and_', 'logical_not', 'logical_or', 'logical_xor', 'lt', 'mT', 'masked_fill',
+        'masked_fill_', 'masked_scatter', 'masked_scatter_', 'masked_select', 'movedim', 'nan_to_num', 'narrow', 'narrow_copy', 'ne',
         'new_empty', 'new_empty_strided', 'new_full', 'new_ones', 'new_zeros', 'nonzero',
-        'normal_', 'ones', 'ones_like', 'permute', 'permute_copy', 'rand',
+        'normal_', 'ones', 'ones_like', 'permute', 'permute_copy', 'put_', 'rand',
         'randint', 'randn', 'repeat', 'repeat_interleave', 'reshape', 'reshape_copy',
         'resize_', 'resolve_conj', 'resolve_neg', 'roll', 'scalar_tensor', 'scatter',
-        'scatter_', 'scatter_add', 'scatter_add_', 'select', 'select_backward', 'select_copy',
-        'set_', 'size', 'slice', 'slice_backward', 'slice_copy', 'sort_values',
+        'scatter_', 'scatter_add', 'scatter_add_', 'scatter_reduce', 'scatter_reduce_', 'select', 'select_backward', 'select_copy',
+        'select_scatter', 'set_', 'size', 'slice', 'slice_backward', 'slice_copy', 'slice_scatter', 'sort_values',
         'split', 'split_copy', 'split_with_sizes', 'split_with_sizes_copy', 'squeeze', 'squeeze_',
         'squeeze_backward', 'squeeze_copy', 'stack', 'sum_to_size', 'sym_numel', 'sym_size',
-        'sym_storage_offset', 'sym_stride', 't', 't_copy', 'to', 'transpose',
+        'sym_storage_offset', 'sym_stride', 't', 't_copy', 'take', 'take_along_dim', 'to', 'transpose',
         'transpose_copy', 'tril', 'tril_', 'triu', 'triu_', 'unbind',
         'unbind_copy', 'unflatten', 'unflatten_dense_tensors', 'unfold', 'uniform_', 'unsqueeze',
         'unsqueeze_', 'unsqueeze_backward', 'unsqueeze_copy', 'view', 'view_as_complex', 'view_as_real',
@@ -101,19 +133,21 @@ class CostLedger(TorchDispatchMode):
         'add': 1, 'add_': 1, 'sub': 1, 'sub_': 1,
         'mul': 1, 'mul_': 1, 'div': 1, 'div_': 1,
         'true_divide': 1, 'neg': 1, 'abs': 1, 'exp': 1,
-        'exp_': 1, 'log': 1, 'log2': 1, 'expm1': 2,
-        'log1p': 2, 'erf': 4, 'atan2': 4, 'hypot': 3,
-        'silu': 4, 'sigmoid': 3, 'tanh': 6, 'rsqrt': 2,
-        'sqrt': 1, 'pow': 1, 'square': 1, 'reciprocal': 1,
+        'exp_': 1, 'log': 1, 'log_': 1, 'log2': 1, 'log2_': 1, 'expm1': 2, 'expm1_': 2,
+        'log1p': 2, 'log1p_': 2, 'erf': 4, 'erf_': 4, 'atan2': 4, 'hypot': 3,
+        'silu': 4, 'silu_': 4, 'sigmoid': 3, 'sigmoid_': 3, 'tanh': 6, 'tanh_': 6, 'rsqrt': 2,
+        'sqrt': 1, 'pow': 1, 'square': 1, 'square_': 1, 'reciprocal': 1, 'reciprocal_': 1,
         'rsub': 1, 'floor_divide': 1, 'remainder': 1, 'softplus': 4,
-        'softplus_backward': 5, 'cos': 1, 'sin': 1, 'relu': 1,
-        'relu_': 1, 'clamp': 2, 'clamp_': 2, 'clamp_min': 1, 'clamp_max': 1,
+        'softplus_backward': 5, 'cos': 1, 'sin': 1, 'tan': 2, 'asin': 4, 'acos': 4, 'atan': 4,
+        'sinh': 3, 'cosh': 3, 'asinh': 4, 'acosh': 4, 'atanh': 4, 'relu': 1,
+        'relu_': 1, 'clamp': 2, 'clamp_': 2, 'clamp_min': 1, 'clamp_min_': 1, 'clamp_max': 1, 'clamp_max_': 1,
         'maximum': 1, 'minimum': 1, 'silu_backward': 8, 'sigmoid_backward': 3,
         'tanh_backward': 3, 'threshold_backward': 1, 'gelu': 8, 'gelu_backward': 12,
-        'lerp': 3, 'lerp_': 3, 'elu': 4, 'elu_backward': 5,
+        'lerp': 3, 'lerp_': 3, 'elu': 4, 'elu_backward': 5, 'selu': 4, 'celu': 4,
+        'mish': 6, 'mish_backward': 8,
         'logaddexp': 5, 'logaddexp2': 5, 'addcmul': 3, 'addcmul_': 3,
-        'addcdiv': 3, 'addcdiv_': 3, 'fmod': 1, 'trunc': 1,
-        'floor': 1, 'ceil': 1, 'round': 1, 'sign': 1,
+        'addcdiv': 3, 'addcdiv_': 3, 'fmod': 1, 'trunc': 1, 'trunc_': 1,
+        'floor': 1, 'floor_': 1, 'ceil': 1, 'ceil_': 1, 'round': 1, 'round_': 1, 'sign': 1, 'sign_': 1,
         'sgn': 1, 'hardtanh': 2, 'hardtanh_backward': 2, 'leaky_relu': 2,
         'leaky_relu_backward': 2, 'xlogy': 2, 'log_sigmoid': 4, 'log_sigmoid_backward': 5,
         'neg_': 1, 'abs_': 1, 'sqrt_': 1, 'rsqrt_': 2,
@@ -219,26 +253,36 @@ class CostLedger(TorchDispatchMode):
             # depends on tensor values and cannot be measured with FakeTensor.
             matrix = 12 * math.prod(a.shape[:-2]) * a.shape[-1] ** 3
             vector = 18 * a.numel()
-        elif name in ('linalg_qr', 'qr', 'linalg_svd', 'svd', '_linalg_svd', 'linalg_eigh', 'linalg_inv'):
+        elif name in ('dot', 'vdot'):
+            matrix = 2 * ts[0].numel()
+        elif name == 'mv':
+            a = args[0]
+            matrix = 2 * a.shape[0] * a.shape[1]
+        elif name in ('outer', 'ger'):
+            matrix = 2 * outs[0].numel()
+        elif name in ('linalg_qr', 'qr', 'linalg_svd', 'svd', '_linalg_svd', 'linalg_eigh', '_linalg_eigh', 'eigh', 'linalg_inv'):
             a = args[0]
             m, k_dim = a.shape[-2], a.shape[-1]
             matrix = math.prod(a.shape[:-2]) * 4 * max(m, k_dim) * (min(m, k_dim) ** 2)
-        elif name in ('cumprod', 'logcumsumexp'):
+        elif name in ('cumprod', 'logcumsumexp', 'cummax', 'cummin'):
             vector = 2 * ts[0].numel()
         elif name in ('linalg_vector_norm', 'linalg_matrix_norm', 'norm', 'std', 'var', 'var_mean'):
             vector = (5 if name in ('std', 'var', 'var_mean') else 3) * ts[0].numel()
         elif name == 'logsumexp':
             vector = 3 * ts[0].numel() + n
         elif name == 'cumsum':
-            vector = ts[0].numel() - ts[0].numel() // max(1, ts[0].shape[args[1]])
+            dim = args[1] if len(args) > 1 else kwargs.get('dim', 0)
+            vector = ts[0].numel() - ts[0].numel() // max(1, ts[0].shape[dim])
+        elif name == 'diff':
+            vector = n
         elif 'softmax' in name or name == 'softmin':
             vector = (5 if 'backward' not in name else 4) * (outs[0].numel() if outs else 0)
         elif name == 'log_sigmoid_forward':
             vector = 4 * ts[0].numel()
         elif name in self.ELEMENT:
             vector = self.ELEMENT[name] * n
-        elif name in ('sum', 'mean', 'amax', 'amin', 'max', 'min', 'prod', 'argmax', 'argmin', 'topk', 'sort'):
-            vector = ts[0].numel() * (2 if name == 'mean' else 1)
+        elif name in ('sum', 'mean', 'amax', 'amin', 'max', 'min', 'prod', 'argmax', 'argmin', 'topk', 'sort', 'argsort', 'kthvalue', 'median', 'quantile', 'nanmean', 'nansum', 'count_nonzero'):
+            vector = ts[0].numel() * (2 if name in ('mean', 'nanmean') else 1)
         elif name in ('native_layer_norm', 'native_layer_norm_backward', 'native_group_norm', 'native_batch_norm', 'native_batch_norm_backward'):
             vector = ts[0].numel() * (8 if 'backward' not in name else 16)
         elif name in ('nll_loss_forward', 'nll_loss_backward', 'nll_loss2d_forward', 'nll_loss2d_backward'):
@@ -270,11 +314,26 @@ def _optimizer_flops(model, name='adamw', *, roles=None):
         if name in MUON_OPTIMIZERS and id(p) in matrix_ids and p.ndim == 2:
             m, n = sorted(p.shape)
             # Per NS step: XX^T, A^2, polynomial times X; plus vector ops.
-            if name in {'muon_hybrid', 'normuon_hybrid', 'muon_clip', 'cautious_muon'}:
+            if name in {'muon_hybrid', 'normuon_hybrid', 'muon_clip', 'cautious_muon', 'polar_express_hybrid'}:
                 total += 5 * (4*m*m*n + 2*m*m*m + 3*m*m + 3*m*n) + 10*p.numel()
                 if name == 'cautious_muon':
                     # Agreement product, mask reduction/rescaling, masked update.
                     total += 4 * p.numel() + 2
+            elif name == 'newton_muon':
+                # Elementwise Adam moment preconditioning plus 5-step Polar Express NS.
+                total += 5 * (4*m*m*n + 2*m*m*m + 3*m*m + 3*m*n) + 18*p.numel()
+            elif name == 'psgd_kron':
+                if n <= 1024:
+                    # Whitening, Q_L/Q_R updates, preconditioned direction, and update scaling.
+                    total += 6*m*n*(m+n) + 2*(m**3 + n**3) + 6*(m*m + n*n) + 13*m*n
+                else:
+                    total += 15 * p.numel()
+            elif name == 'shampoo_hybrid':
+                if n <= 1024:
+                    # Kronecker covariance EMAs, FP64 eigh/inv-4th-root, and two-sided precondition.
+                    total += 4*m*n*(m+n) + 6*(m**3 + n**3) + 4*(m*m + n*n) + 13*m*n
+                else:
+                    total += 15 * p.numel()
             elif name == 'anvil_hybrid':
                 total += 6 * (4*m*m*n + 2*m*m*m + 3*m*m + 3*m*n) + 24*m*n
             elif name == 'streaming_muon':
@@ -314,7 +373,7 @@ def _optimizer_flops(model, name='adamw', *, roles=None):
             for module in layer.modules():
                 for qname, kname in (('q_proj', 'k_proj'), ('W_q', 'W_k'), ('wq', 'wk')):
                     q, k = getattr(module, qname, None), getattr(module, kname, None)
-                    q, k = getattr(q, 'weight', q), getattr(k, 'weight', k)
+                    q, k = _unwrap_weight(q), _unwrap_weight(k)
                     if isinstance(q, torch.Tensor) and isinstance(k, torch.Tensor):
                         # q_peak * k_peak / sqrt(head_dim).
                         total += 3
@@ -417,20 +476,68 @@ def _trace_model_cost(
     f, b = forward.theory_flops, backward.theory_flops
     combined = Counter(forward.op_counts) + Counter(backward.op_counts)
     unknown = Counter(forward.unknown_ops) + Counter(backward.unknown_ops)
+    from lmhub.models.mixers.sparse import SparseAttentionMixer
     kv_bytes = state_bytes = 0
     cached_layers = set()
     mixers = config.resolved_layer_mixers()
+    kv_share_mode = getattr(config, 'kv_share_mode', 'none')
+    kv_share_tail_layers = max(0, int(getattr(config, 'kv_share_tail_layers', 0) or 0))
+    kv_equal_global_only = bool(getattr(config, 'kv_equal_global_only', False))
+    n_blocks = len(model.blocks)
+    ced_cutoff = max(1, n_blocks - kv_share_tail_layers) if (kv_share_mode == 'ced' and kv_share_tail_layers > 0) else n_blocks // 2
+    tail_cutoff = max(1, n_blocks - kv_share_tail_layers) if kv_share_tail_layers > 0 else n_blocks
+    cla_kv_available = False
+    ced_kv_available = False
+    tail_kv_available = False
+    hysparse2_full_cached = False
+    previous_step = -1
     for layer_idx, step in model.loop.execution_plan():
         kind = mixers[layer_idx]
         mixer = model.blocks[layer_idx].mixer
+        if step != previous_step:
+            if (not config.loop_share_global_kv or kind == 'swa') and not (
+                kind in {'yoco', 'yoco_pp'} and layer_idx >= config.n_layers // 2
+            ):
+                cla_kv_available = False
+                if layer_idx < n_blocks // 2:
+                    ced_kv_available = False
+                if layer_idx < tail_cutoff:
+                    tail_kv_available = False
+            previous_step = step
         heads = getattr(mixer, 'n_heads', config.n_heads)
         dim = getattr(mixer, 'head_dim', config.head_dim)
         if kind in LINEAR_MIXERS:
-            copies = {'titans': 2, 'lact': 3, 'ttt_mlp': 3, 'mesanet': 2}.get(kind, 1)
-            copies = getattr(mixer, 'num_memories', copies) if kind == 'mom' else copies
-            elements = heads * dim * dim * copies
-            if kind in {'gsa', 'gsa2'}:
+            if kind in {'momentum_deltanet', 'gka'}:
+                elements = 2 * heads * dim * dim
+            elif kind in {'precond_gdn', 'precond_kda'}:
+                elements = heads * dim * dim + heads * dim
+            elif kind == 'abc':
+                slots = getattr(mixer, 'abc_slots', min(16, max(4, config.gsa_num_slots // 2)))
+                elements = 2 * heads * dim * slots
+            elif kind == 'raven':
+                slots = getattr(mixer, 'raven_slots', min(16, dim))
+                elements = 2 * heads * dim * slots
+            elif kind == 'based':
+                f_dim = getattr(mixer, 'based_dim', min(8, dim))
+                p = 1 + f_dim + f_dim * f_dim
+                elements = heads * p * dim + heads * p
+            elif kind == 'rebased':
+                p = dim
+                elements = heads * p * dim + heads * p
+            elif kind == 'hgrn':
+                elements = heads * dim
+            elif kind == 'mamba1':
+                d_state = getattr(mixer, 'mamba1_d_state', min(16, dim))
+                elements = heads * dim * d_state
+            elif kind in {'gsa', 'gsa2'}:
                 elements = 2 * heads * config.gsa_num_slots * dim
+            elif kind == 'cyfa':
+                slots = getattr(mixer, 'clock_slots', max(1, config.gsa_num_slots - (config.gsa_num_slots % 2 == 0)))
+                elements = 2 * heads * slots * dim
+            else:
+                copies = {'titans': 2, 'lact': 3, 'ttt_mlp': 3, 'mesanet': 2}.get(kind, 1)
+                copies = getattr(mixer, 'num_memories', copies) if kind == 'mom' else copies
+                elements = heads * dim * dim * copies
             state_bytes += 4 * elements
             if config.use_short_conv:
                 state_bytes += 4 * heads * dim * max(0, config.conv_kernel_size - 1) * sum((config.conv_on_q, config.conv_on_k, config.conv_on_v))
@@ -446,6 +553,21 @@ def _trace_model_cost(
             state_bytes += 4 * heads * dim * dim
             if config.use_short_conv:
                 state_bytes += 4 * heads * dim * max(0, config.conv_kernel_size - 1) * sum((config.conv_on_q, config.conv_on_k, config.conv_on_v))
+        if getattr(mixer, 'is_shared_kv_consumer', False):
+            continue
+        if kind not in {'yoco', 'yoco_pp', 'hysparse2', 'kv_mirror'}:
+            in_tail = (kv_share_tail_layers == 0) or (layer_idx >= tail_cutoff)
+            cla_consumer = (kv_share_mode == 'cla' and layer_idx % 2 == 1 and in_tail and cla_kv_available)
+            ced_consumer = (kv_share_mode == 'ced' and layer_idx >= ced_cutoff and ced_kv_available)
+            tail_consumer = (kv_share_mode == 'none' and kv_share_tail_layers > 0 and layer_idx >= tail_cutoff and tail_kv_available)
+            if cla_consumer or ced_consumer or tail_consumer:
+                continue
+        if kv_share_mode == 'cla' and layer_idx % 2 == 0:
+            cla_kv_available = True
+        if kv_share_mode == 'ced' and layer_idx == ced_cutoff - 1:
+            ced_kv_available = True
+        if kv_share_mode == 'none' and kv_share_tail_layers > 0 and layer_idx == tail_cutoff - 1:
+            tail_kv_available = True
         share = (config.loop_share_global_kv or config.loop_mode in {'plt', 'yoco_u'}) and kind != 'swa'
         if share and layer_idx in cached_layers:
             continue
@@ -454,15 +576,34 @@ def _trace_model_cost(
             kv_bytes += 8 * mixer.rank * (mixer.n_heads + mixer.head_dim)
         elif kind == 'hymba':
             attention = mixer.attention
-            per_token = (4 if config.kv_equal else 8) * attention.n_kv_heads * attention.head_dim
+            tied_hymba = bool(config.kv_equal) and (not hasattr(attention, 'k_proj') or attention.k_proj is None)
+            per_token = (4 if tied_hymba else 8) * attention.n_kv_heads * attention.head_dim
             kv_bytes += per_token
             if mixer.meta_tokens is not None:
                 state_bytes += per_token * mixer.meta_tokens.shape[0]
         elif kind == 'mla':
             kv_bytes += 4 * (mixer.kv_down.out_features + mixer.rope_dim)
+        elif kind == 'hysparse2':
+            full_m, local_m = mixer.full, mixer.local
+            full_h = getattr(full_m, 'n_kv_heads', config.n_kv_heads)
+            local_h = getattr(local_m, 'n_kv_heads', config.n_kv_heads)
+            full_tied = getattr(full_m, 'k_proj', None) is None
+            local_tied = getattr(local_m, 'k_proj', None) is None
+            if not hysparse2_full_cached:
+                kv_bytes += (4 if full_tied else 8) * full_h * dim
+                hysparse2_full_cached = True
+            kv_bytes += (4 if local_tied else 8) * local_h * dim
         else:
             kv_heads = getattr(mixer, 'n_kv_heads', config.n_kv_heads)
-            kv_bytes += (4 if config.kv_equal or kind == 'gva' else 8) * kv_heads * dim
+            if isinstance(mixer, SparseAttentionMixer):
+                tied_kv = False
+            elif kind == 'gva':
+                tied_kv = True
+            elif kind in {'swa', 'chunk_attn'}:
+                tied_kv = bool(config.kv_equal) and (not hasattr(mixer, 'k_proj') or mixer.k_proj is None)
+            else:
+                tied_kv = bool(config.kv_equal or kv_equal_global_only) and (not hasattr(mixer, 'k_proj') or mixer.k_proj is None)
+            kv_bytes += (4 if tied_kv else 8) * kv_heads * dim
     sparse_discount = sum(discounts)
     algorithmic = max(0, f + b - sparse_discount)
     def parameter_count(*keys, default):

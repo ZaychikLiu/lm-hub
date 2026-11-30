@@ -30,3 +30,9 @@ python3 -m lmhub eval --checkpoint runs/example/checkpoints/step-60 --probes
 ```
 
 Computes validation loss, exact bits-per-byte (`BPB`), and optional `MQAR`, `Induction`, and `NC¹` state-tracking accuracy, emitting sanitized JSON metrics.
+
+## CORE-22, Long-Context, Varlen Packing & Preparation
+
+- **`lmhub/data/core_eval.py`**: `evaluate_core22` (22 centered tasks, `smoke=True` fast CPU check) and `evaluate_long_context` (`needle_acc`, `causal_bpb`).
+- **`lmhub/data/pipeline.py` & `eval.py`**: `pack_sequences_varlen` + `check_doc_boundary_isolation`, `WeightedMixtureDataset` deterministic domain cursor persistence, `audit_tokenizer`, `paired_clustered_bootstrap`, and `min_k_percent_pp`.
+- **`lmhub/data/prepare.py`**: `prepare_dataset('synthetic' | 'local' | 'climbmix')` producing verified binary shards or manifest-only outputs without unwanted bulk downloads.

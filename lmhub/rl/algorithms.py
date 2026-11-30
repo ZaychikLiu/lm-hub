@@ -6,8 +6,11 @@ These are reference objectives, not distributed trainer implementations.
 """
 from __future__ import annotations
 
+import math
+
 import torch
 from torch import Tensor
+import torch.nn.functional as F
 
 
 def _mean(x: Tensor, mask: Tensor, token_average: bool = True) -> Tensor:
@@ -265,3 +268,344 @@ def vimco_loss(log_weights: Tensor, logp_samples: Tensor, mask: Tensor | None = 
     baseline = torch.logsumexp(replaced, -1)-log_k
     score = ((bound.unsqueeze(-1)-baseline).detach()*logp_samples).sum(-1)
     return -(bound + score-score.detach()).mean()
+
+
+def _reduce_pair_logp(logp: Tensor, mask: Tensor | None, *, average: bool) -> tuple[Tensor, Tensor | None]:
+    if mask is not None:
+        if mask.shape != logp.shape:
+            raise ValueError('logp and mask must have identical shapes')
+        valid = mask.bool()
+        masked = torch.where(valid, logp.float(), 0.0)
+        counts = valid.to(torch.float32).sum(-1)
+        total = masked.sum(-1)
+        return (total / counts.clamp_min(1) if average else total), counts > 0
+    if logp.ndim >= 2:
+        return (logp.float().mean(-1) if average else logp.float().sum(-1)), None
+    return logp.float(), None
+
+
+def _pair_mean(loss: Tensor, chosen_valid: Tensor | None, rejected_valid: Tensor | None) -> Tensor:
+    valid = chosen_valid
+    if rejected_valid is not None:
+        valid = rejected_valid if valid is None else (valid & rejected_valid)
+    if valid is None:
+        return loss.mean()
+    weights = valid.to(loss.dtype)
+    return (torch.where(valid, loss, 0.0) * weights).sum() / weights.sum().clamp_min(1)
+
+
+def dpo_loss(
+    chosen_logp: Tensor,
+    rejected_logp: Tensor,
+    ref_chosen_logp: Tensor,
+    ref_rejected_logp: Tensor,
+    chosen_mask: Tensor | None = None,
+    rejected_mask: Tensor | None = None,
+    beta: float = 0.1,
+    label_smoothing: float = 0.0,
+) -> Tensor:
+    """Direct Preference Optimization loss (Rafailov et al., 2023)."""
+    if beta <= 0 or not math.isfinite(beta):
+        raise ValueError('beta must be positive and finite')
+    if not 0.0 <= label_smoothing <= 0.5:
+        raise ValueError('label_smoothing must be in [0, 0.5]')
+    if chosen_logp.shape != ref_chosen_logp.shape or rejected_logp.shape != ref_rejected_logp.shape:
+        raise ValueError('Policy and reference log probabilities must match in shape')
+    pi_w, valid_w = _reduce_pair_logp(chosen_logp, chosen_mask, average=False)
+    pi_l, valid_l = _reduce_pair_logp(rejected_logp, rejected_mask, average=False)
+    ref_w, _ = _reduce_pair_logp(ref_chosen_logp.detach(), chosen_mask, average=False)
+    ref_l, _ = _reduce_pair_logp(ref_rejected_logp.detach(), rejected_mask, average=False)
+    if pi_w.shape != pi_l.shape:
+        raise ValueError('Reduced chosen and rejected sequence shapes must match')
+    logits = beta * ((pi_w - ref_w) - (pi_l - ref_l))
+    loss = -F.logsigmoid(logits)
+    if label_smoothing > 0.0:
+        loss = (1.0 - label_smoothing) * loss - label_smoothing * F.logsigmoid(-logits)
+    return _pair_mean(loss, valid_w, valid_l)
+
+
+def simpo_loss(
+    chosen_logp: Tensor,
+    rejected_logp: Tensor,
+    chosen_mask: Tensor | None = None,
+    rejected_mask: Tensor | None = None,
+    beta: float = 2.0,
+    gamma: float = 0.5,
+) -> Tensor:
+    """Reference-free length-normalized preference loss (Meng et al., 2024)."""
+    if beta <= 0 or not math.isfinite(beta) or gamma < 0 or not math.isfinite(gamma):
+        raise ValueError('beta must be positive and gamma nonnegative')
+    avg_w, valid_w = _reduce_pair_logp(chosen_logp, chosen_mask, average=True)
+    avg_l, valid_l = _reduce_pair_logp(rejected_logp, rejected_mask, average=True)
+    if avg_w.shape != avg_l.shape:
+        raise ValueError('Reduced chosen and rejected sequence shapes must match')
+    loss = -F.logsigmoid(beta * (avg_w - avg_l) - gamma)
+    return _pair_mean(loss, valid_w, valid_l)
+
+
+def orpo_loss(
+    chosen_logp: Tensor,
+    rejected_logp: Tensor,
+    chosen_mask: Tensor | None = None,
+    rejected_mask: Tensor | None = None,
+    lam: float = 0.1,
+) -> Tensor:
+    """Monolithic SFT plus log-odds-ratio preference loss (Hong et al., 2024)."""
+    if lam < 0 or not math.isfinite(lam):
+        raise ValueError('lam must be nonnegative and finite')
+    avg_w, valid_w = _reduce_pair_logp(chosen_logp, chosen_mask, average=True)
+    avg_l, valid_l = _reduce_pair_logp(rejected_logp, rejected_mask, average=True)
+    if avg_w.shape != avg_l.shape:
+        raise ValueError('Reduced chosen and rejected sequence shapes must match')
+
+    def _log_odds(avg_logp: Tensor) -> Tensor:
+        safe = avg_logp.clamp(max=-1e-7)
+        log_1m_p = (-torch.expm1(safe)).clamp_min(1e-7).log()
+        return avg_logp - log_1m_p
+
+    log_odds_ratio = _log_odds(avg_w) - _log_odds(avg_l)
+    loss = -avg_w + lam * (-F.logsigmoid(log_odds_ratio))
+    return _pair_mean(loss, valid_w, valid_l)
+
+
+def high_entropy_token_mask(
+    token_entropy: Tensor,
+    mask: Tensor | None = None,
+    top_frac: float = 0.2,
+) -> Tensor:
+    """Select the top ``top_frac`` highest-entropy valid tokens (Wang et al., 2025)."""
+    if not 0.0 <= top_frac <= 1.0 or not math.isfinite(top_frac):
+        raise ValueError('top_frac must be in [0, 1]')
+    if mask is not None and mask.shape != token_entropy.shape:
+        raise ValueError('mask must match token_entropy shape')
+    valid = torch.ones_like(token_entropy, dtype=torch.bool) if mask is None else mask.bool()
+    out = torch.zeros_like(token_entropy, dtype=torch.float32)
+    flat_valid = valid.reshape(-1)
+    n_valid = int(flat_valid.sum().item())
+    if n_valid == 0 or top_frac == 0.0:
+        return out
+    if top_frac == 1.0:
+        return valid.to(torch.float32)
+    flat_ent = token_entropy.detach().float().reshape(-1)
+    valid_idx = flat_valid.nonzero(as_tuple=False).squeeze(-1)
+    k = min(n_valid, max(1, math.ceil(top_frac * n_valid)))
+    chosen = valid_idx[flat_ent[valid_idx].topk(k).indices]
+    out.reshape(-1)[chosen] = 1.0
+    return out
+
+
+def clip_cov_mask(
+    logp_cur: Tensor,
+    advantages: Tensor,
+    mask: Tensor | None = None,
+    top_frac: float = 0.002,
+) -> Tensor:
+    """Mask out the top ``top_frac`` positive-covariance tokens to prevent entropy collapse."""
+    if not 0.0 <= top_frac <= 1.0 or not math.isfinite(top_frac):
+        raise ValueError('top_frac must be in [0, 1]')
+    if mask is not None and mask.shape != logp_cur.shape:
+        raise ValueError('mask must match logp_cur shape')
+    adv = advantages.detach().float()
+    if adv.ndim == logp_cur.ndim - 1 and adv.shape == logp_cur.shape[:-1]:
+        adv = adv.unsqueeze(-1).expand_as(logp_cur)
+    elif adv.shape != logp_cur.shape:
+        raise ValueError('advantages must match logp_cur or its leading dimensions')
+    valid = torch.ones_like(logp_cur, dtype=torch.bool) if mask is None else mask.bool()
+    keep = valid.to(torch.float32)
+    n_valid = int(valid.sum().item())
+    if n_valid == 0 or top_frac == 0.0:
+        return keep
+    logp_f = logp_cur.detach().float()
+    valid_f = valid.to(torch.float32)
+    mean_logp = (torch.where(valid, logp_f, 0.0) * valid_f).sum() / n_valid
+    mean_adv = (torch.where(valid, adv, 0.0) * valid_f).sum() / n_valid
+    cov = (logp_f - mean_logp) * (adv - mean_adv)
+    pos_mask = valid & (cov > 0)
+    n_pos = int(pos_mask.sum().item())
+    if n_pos == 0:
+        return keep
+    k = min(n_pos, max(1, math.ceil(top_frac * n_valid)))
+    pos_idx = pos_mask.reshape(-1).nonzero(as_tuple=False).squeeze(-1)
+    top_pos = pos_idx[cov.reshape(-1)[pos_idx].topk(k).indices]
+    keep.reshape(-1)[top_pos] = 0.0
+    return keep
+
+
+def asymmetric_advantage_weight(
+    advantages: Tensor,
+    pos_weight: float = 0.1,
+    neg_weight: float = 1.0,
+) -> Tensor:
+    """Return detached W-REINFORCE asymmetric weights for positive vs non-positive advantages."""
+    if pos_weight < 0 or neg_weight < 0 or not (math.isfinite(pos_weight) and math.isfinite(neg_weight)):
+        raise ValueError('pos_weight and neg_weight must be finite and nonnegative')
+    adv = advantages.detach()
+    dtype = adv.dtype if adv.is_floating_point() else torch.float32
+    pos = torch.full_like(adv, pos_weight, dtype=dtype)
+    neg = torch.full_like(adv, neg_weight, dtype=dtype)
+    return torch.where(adv > 0, pos, neg)
+
+
+def implicit_prm_loss(
+    logp_cur: Tensor,
+    logp_ref: Tensor,
+    outcome_labels: Tensor,
+    mask: Tensor | None = None,
+    beta: float = 0.05,
+) -> tuple[Tensor, Tensor]:
+    """PRIME implicit process reward loss and detached token-level rewards."""
+    if beta <= 0 or not math.isfinite(beta):
+        raise ValueError('beta must be positive and finite')
+    if logp_cur.shape != logp_ref.shape or logp_cur.ndim < 1:
+        raise ValueError('logp_cur and logp_ref must have identical nonempty shapes')
+    if outcome_labels.shape != logp_cur.shape[:-1]:
+        raise ValueError('outcome_labels must match leading dimensions of logp_cur')
+    if mask is not None and mask.shape != logp_cur.shape:
+        raise ValueError('mask must match logp_cur shape')
+    labels = outcome_labels.detach().float()
+    if not torch.isfinite(labels).all() or (labels < 0).any() or (labels > 1).any():
+        raise ValueError('outcome_labels must be finite and in [0, 1]')
+    valid = torch.ones_like(logp_cur, dtype=torch.bool) if mask is None else mask.bool()
+    token_rewards = beta * torch.where(valid, logp_cur.float() - logp_ref.detach().float(), 0.0)
+    seq_rewards = token_rewards.sum(-1)
+    bce = F.binary_cross_entropy_with_logits(seq_rewards, labels, reduction='none')
+    if mask is not None:
+        seq_valid = valid.any(-1)
+        weights = seq_valid.to(bce.dtype)
+        prm_loss = (torch.where(seq_valid, bce, 0.0) * weights).sum() / weights.sum().clamp_min(1)
+    else:
+        prm_loss = bce.mean()
+    return prm_loss, token_rewards.detach()
+
+
+def decoupled_gae(
+    rewards: Tensor,
+    values: Tensor,
+    mask: Tensor | None = None,
+    gamma: float = 1.0,
+    lam_actor: float = 0.95,
+    lam_critic: float = 1.0,
+) -> tuple[Tensor, Tensor]:
+    """VC-PPO decoupled GAE using distinct lambda parameters for actor and critic."""
+    if rewards.shape != values.shape or rewards.ndim < 1:
+        raise ValueError('rewards and values must have identical nonempty shapes')
+    if mask is not None and mask.shape != rewards.shape:
+        raise ValueError('mask must match rewards shape')
+    if not (0.0 <= gamma <= 1.0 and 0.0 <= lam_actor <= 1.0 and 0.0 <= lam_critic <= 1.0):
+        raise ValueError('gamma, lam_actor, and lam_critic must lie in [0, 1]')
+    r = rewards.detach().float()
+    v = values.detach().float()
+    valid = torch.ones_like(r, dtype=torch.bool) if mask is None else mask.bool()
+    valid_f = valid.to(torch.float32)
+    r = torch.where(valid, r, 0.0)
+    v = torch.where(valid, v, 0.0)
+    t_steps = r.shape[-1]
+    actor_adv = torch.zeros_like(r)
+    critic_adv = torch.zeros_like(r)
+    next_actor = torch.zeros_like(r[..., 0])
+    next_critic = torch.zeros_like(r[..., 0])
+    next_v = torch.zeros_like(r[..., 0])
+    next_valid = torch.zeros_like(valid_f[..., 0])
+    for t in range(t_steps - 1, -1, -1):
+        vt = valid_f[..., t]
+        delta = (r[..., t] + gamma * next_v * next_valid - v[..., t]) * vt
+        next_actor = (delta + gamma * lam_actor * next_valid * next_actor) * vt
+        next_critic = (delta + gamma * lam_critic * next_valid * next_critic) * vt
+        actor_adv[..., t] = next_actor
+        critic_adv[..., t] = next_critic
+        next_v = v[..., t]
+        next_valid = vt
+    value_targets = (v + critic_adv) * valid_f
+    return actor_adv, value_targets
+
+
+def ppo_value_loss(
+    values: Tensor,
+    old_values: Tensor,
+    returns: Tensor,
+    mask: Tensor | None = None,
+    clip_eps: float = 0.2,
+) -> Tensor:
+    """Clipped PPO value function loss."""
+    if values.shape != old_values.shape or values.shape != returns.shape:
+        raise ValueError('values, old_values, and returns must have identical shapes')
+    if mask is not None and mask.shape != values.shape:
+        raise ValueError('mask must match values shape')
+    if clip_eps < 0 or not math.isfinite(clip_eps):
+        raise ValueError('clip_eps must be finite and nonnegative')
+    v = values.float()
+    old_v = old_values.detach().float()
+    ret = returns.detach().float()
+    v_clipped = old_v + (v - old_v).clamp(-clip_eps, clip_eps)
+    vf_loss = 0.5 * torch.maximum((v - ret).square(), (v_clipped - ret).square())
+    active = torch.ones_like(v) if mask is None else mask
+    return _mean(vf_loss, active, token_average=True)
+
+
+def soft_overlong_reward(
+    rewards: Tensor,
+    lengths: Tensor,
+    max_len: int,
+    cache_len: int,
+    penalty: float = 1.0,
+) -> Tensor:
+    """DAPO soft overlong punishment ramping linearly over [max_len - cache_len, max_len]."""
+    if rewards.shape != lengths.shape:
+        raise ValueError('rewards and lengths must match')
+    if max_len < 1 or cache_len < 0 or cache_len > max_len:
+        raise ValueError('Require max_len >= 1 and 0 <= cache_len <= max_len')
+    if penalty < 0 or not math.isfinite(penalty):
+        raise ValueError('penalty must be finite and nonnegative')
+    lens = lengths.detach().float().clamp_min(0)
+    if cache_len == 0:
+        frac = (lens > max_len).to(torch.float32)
+    else:
+        soft_start = max_len - cache_len
+        frac = ((lens - soft_start) / cache_len).clamp(0.0, 1.0)
+    return rewards - (penalty * frac).to(rewards.dtype)
+
+
+def agentic_staleness_mask(
+    action_mask: Tensor,
+    token_policy_version: Tensor,
+    current_version: int,
+    max_staleness: int = 2,
+    truncated: Tensor | None = None,
+) -> Tensor:
+    """Filter action tokens by policy-version staleness and optional truncation flags."""
+    if action_mask.shape != token_policy_version.shape:
+        raise ValueError('action_mask and token_policy_version must match in shape')
+    if current_version < 0 or max_staleness < 0:
+        raise ValueError('current_version and max_staleness must be nonnegative')
+    age = current_version - token_policy_version.detach()
+    keep = action_mask.bool() & (age >= 0) & (age <= max_staleness)
+    if truncated is not None:
+        if truncated.ndim == action_mask.ndim - 1 and truncated.shape == action_mask.shape[:-1]:
+            not_trunc = ~truncated.bool().unsqueeze(-1)
+        elif truncated.shape == action_mask.shape:
+            not_trunc = ~truncated.bool()
+        else:
+            raise ValueError('truncated must match action_mask or its leading sequence shape')
+        keep = keep & not_trunc
+    return keep.to(torch.float32)
+
+
+def opo_loss(
+    logp_cur: Tensor,
+    logp_old: Tensor,
+    logp_ref: Tensor,
+    rewards: Tensor,
+    mask: Tensor,
+    clip_eps: float = 0.2,
+    kl_coef: float = 0.0,
+    *,
+    correction: Tensor | None = None,
+) -> Tensor:
+    """OPO: token-averaged clipped surrogate with length-weighted group baseline."""
+    cur, old, ref = _ratio_inputs(logp_cur, logp_old, logp_ref, rewards, mask)
+    if clip_eps < 0 or kl_coef < 0:
+        raise ValueError('clip_eps and kl_coef must be nonnegative')
+    lengths = torch.where(mask.bool(), mask.detach().float(), 0.0).sum(-1)
+    baseline = opo_length_weighted_baseline(rewards, lengths)
+    advantage = rewards.detach().float() - baseline
+    return _policy_loss(cur, old, ref, advantage, mask, clip_eps, clip_eps, kl_coef, True, correction)

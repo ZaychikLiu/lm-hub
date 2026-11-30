@@ -6,6 +6,7 @@ this avoids overflow for KDA's strongly decaying channels.
 """
 from __future__ import annotations
 
+import math
 import torch
 from torch import Tensor, nn
 import torch.nn.functional as F
@@ -41,13 +42,16 @@ LINEAR_MIXER_TYPES: tuple[str, ...] = (
     "ttt_linear", "ttt_mlp", "titans", "lact",
     "mom", "comba", "rodimus", "ham", "cyfa", "gsa2", "kla",
     "eda", "lightning", "deltaformer", "mlstm",
+    "abc", "based", "rebased", "simple_gla", "lightnet", "hgrn", "mamba1",
+    "rwkv6", "precond_gdn", "precond_kda", "momentum_deltanet", "gka",
+    "raven", "gated_oja",
 )
 
 
 class LinearAttentionMixer(nn.Module):
     TYPES = set(LINEAR_MIXER_TYPES)
-    _SPECIAL = TYPES - {"retnet", "gla", "deltanet", "gdn", "kda", "gdn2", "stable_gdn2",
-                        "mamba2", "hgrn2", "ttt_linear", "titans", "lightning"}
+    _SPECIAL = TYPES - {"retnet", "gla", "simple_gla", "deltanet", "gdn", "kda", "gdn2",
+                        "stable_gdn2", "mamba2", "hgrn2", "ttt_linear", "titans", "lightning"}
 
     def __init__(self, config: LMConfig, layer_idx: int, mixer_type: str):
         super().__init__()
@@ -64,20 +68,28 @@ class LinearAttentionMixer(nn.Module):
         self.config, self.layer_idx, self.mixer_type = config, layer_idx, mixer_type
         self.n_heads, self.head_dim = config.n_heads, config.head_dim
         width = config.n_heads * config.head_dim
-        self.q_proj = nn.Linear(config.d_model, width, bias=False)
-        self.k_proj = nn.Linear(config.d_model, width, bias=False)
+        self.q_proj = None if mixer_type in {"hgrn", "mamba1"} else nn.Linear(config.d_model, width, bias=False)
+        self.k_proj = None if mixer_type in {"hgrn", "mamba1"} else nn.Linear(config.d_model, width, bias=False)
         self.v_proj = nn.Linear(config.d_model, width, bias=False)
         self.out_proj = nn.Linear(width, config.d_model, bias=False)
         self.out_norm = RMSNorm(config.head_dim, config.norm_eps)
         self.output_gate = OutputGate(config.d_model, self.n_heads, self.head_dim, config.output_gate)
-        self.beta_proj = None if mixer_type == "mamba2" else nn.Linear(config.d_model, config.n_heads)
-        if mixer_type == "mamba2":
+        no_beta = {"mamba1", "mamba2", "abc", "based", "rebased", "simple_gla", "lightnet", "hgrn", "rwkv6", "gka", "raven"}
+        self.beta_proj = None if mixer_type in no_beta else nn.Linear(config.d_model, config.n_heads)
+        if mixer_type in {"mamba1", "mamba2"}:
             self.mamba_D = nn.Parameter(torch.ones(config.n_heads))
             self.mamba_D._lmhub_role = "gate_1d"
             self.mamba_z_proj = nn.Linear(config.d_model, width, bias=False)
-        channels = config.head_dim if mixer_type in {"gla", "kda", "rwkv7", "hgrn2"} else 1
-        self.decay_proj = nn.Linear(config.d_model, config.n_heads * channels)
-        self.A_log = nn.Parameter(torch.zeros(config.n_heads, channels, dtype=torch.float32))
+        channels = config.head_dim if mixer_type in {"gla", "kda", "rwkv7", "hgrn2", "hgrn", "mamba1", "precond_kda"} else 1
+        self.decay_channels = channels
+        no_decay = {"abc", "based", "rebased", "rwkv6", "raven", "retnet", "lightning", "deltanet", "ttt_linear"}
+        self.decay_proj = None if mixer_type in no_decay else nn.Linear(config.d_model, config.n_heads * channels)
+        no_a_log = no_decay | {"simple_gla", "lightnet", "hgrn", "mamba1", "precond_gdn", "precond_kda", "momentum_deltanet", "gka", "gated_oja"}
+        if mixer_type not in no_a_log:
+            self.A_log = nn.Parameter(torch.zeros(config.n_heads, channels, dtype=torch.float32))
+            self.A_log._lmhub_role = "gate_1d"
+        else:
+            self.register_parameter("A_log", None)
         self.j_proj = nn.Linear(config.d_model, width, bias=False) if mixer_type in {"gdn2", "stable_gdn2"} else None
         if mixer_type == "rwkv7":
             self.rate_proj = nn.Linear(config.d_model, width)
@@ -127,30 +139,108 @@ class LinearAttentionMixer(nn.Module):
             self.clock_proj = nn.Linear(config.d_model, config.n_heads)
         if mixer_type == "kla":
             self.noise_proj = nn.Linear(config.d_model, config.n_heads * 2)
+        if mixer_type == "abc":
+            self.abc_slots = min(16, max(4, config.gsa_num_slots // 2))
+            self.slot_proj = nn.Linear(config.d_model, config.n_heads * self.abc_slots)
+        if mixer_type == "based":
+            self.based_dim = min(8, config.head_dim)
+            self.based_q_proj = nn.Linear(config.head_dim, self.based_dim, bias=False)
+            self.based_k_proj = nn.Linear(config.head_dim, self.based_dim, bias=False)
+        if mixer_type == "rebased":
+            self.rebased_gamma = nn.Parameter(torch.ones(config.n_heads, 1, config.head_dim))
+            self.rebased_beta = nn.Parameter(torch.zeros(config.n_heads, 1, config.head_dim))
+            self.rebased_gamma._lmhub_role = "gate_1d"
+            self.rebased_beta._lmhub_role = "gate_1d"
+        if mixer_type in {"lightnet", "hgrn", "raven"}:
+            self.gate_proj = nn.Linear(config.d_model, width, bias=False)
+            self.gate_proj.weight._lmhub_role = "router"
+        if mixer_type == "mamba1":
+            self.mamba1_d_state = min(16, config.head_dim)
+            a_init = torch.arange(1, self.mamba1_d_state + 1, dtype=torch.float32).log()
+            self.mamba1_A_log = nn.Parameter(a_init.view(1, -1).expand(config.n_heads, -1).clone())
+            self.mamba1_A_log._lmhub_role = "gate_1d"
+            self.mamba1_B_proj = nn.Linear(config.d_model, config.n_heads * self.mamba1_d_state, bias=False)
+            self.mamba1_C_proj = nn.Linear(config.d_model, config.n_heads * self.mamba1_d_state, bias=False)
+            has_v_conv = config.use_short_conv and config.conv_on_v
+            self.mamba1_conv = None if has_v_conv else CausalShortConv1d(width, config.conv_kernel_size)
+        if mixer_type == "rwkv6":
+            self.rwkv6_mu = nn.Parameter(torch.full((5, config.d_model), 0.5))
+            self.rwkv6_mu._lmhub_role = "gate_1d"
+            self.rwkv6_w_base = nn.Parameter(torch.full((config.n_heads, config.head_dim), -0.5, dtype=torch.float32))
+            self.rwkv6_w_base._lmhub_role = "gate_1d"
+            lora_dim = max(8, min(32, config.d_model // 2))
+            self.rwkv6_w1 = nn.Linear(config.d_model, lora_dim, bias=False)
+            self.rwkv6_w2 = nn.Linear(lora_dim, width)
+            self.rwkv6_u = nn.Parameter(torch.zeros(config.n_heads, config.head_dim, dtype=torch.float32))
+            self.rwkv6_u._lmhub_role = "gate_1d"
+            self.rwkv6_g_proj = nn.Linear(config.d_model, width, bias=False)
+            self.rwkv6_g_proj.weight._lmhub_role = "router"
+        if mixer_type in {"precond_gdn", "precond_kda"}:
+            self.atk_decay_proj = nn.Linear(config.d_model, config.n_heads)
+            self.atk_beta_proj = nn.Linear(config.d_model, config.n_heads)
+            self.log_atk_scale = nn.Parameter(torch.zeros(config.n_heads, 1, dtype=torch.float32))
+            self.log_atk_scale._lmhub_role = "gate_1d"
+        if mixer_type == "momentum_deltanet":
+            self.momentum_p_proj = nn.Linear(config.d_model, width, bias=False)
+            self.momentum_mu_proj = nn.Linear(config.d_model, config.n_heads)
+            self.momentum_eta_proj = nn.Linear(config.d_model, config.n_heads)
+            for proj in (self.momentum_mu_proj, self.momentum_eta_proj):
+                proj.weight._lmhub_role = "router"
+                proj.bias._lmhub_role = "router"
+        if mixer_type == "gka":
+            self.gka_gk_proj = nn.Linear(config.d_model, config.n_heads)
+            self.gka_gk_proj.weight._lmhub_role = "router"
+            self.gka_gk_proj.bias._lmhub_role = "router"
+            ridge_init = math.log(max(config.gka_ridge_ratio, 1e-4))
+            self.gka_ridge_logit = nn.Parameter(torch.full((config.n_heads,), ridge_init, dtype=torch.float32))
+            self.gka_ridge_logit._lmhub_role = "gate_1d"
+        if mixer_type == "raven":
+            self.raven_slots = min(16, config.head_dim)
+            self.raven_top_k = min(2, self.raven_slots)
+            self.slot_proj = nn.Linear(config.d_model, config.n_heads * self.raven_slots)
+            self.raven_router = nn.Linear(config.d_model, config.n_heads * self.raven_slots)
         conv_cls = DynamicShortConv1d if getattr(config, "use_dynamic_short_conv", False) else CausalShortConv1d
-        tied = config.use_short_conv and getattr(config, "conv_tie_kv", False)
+        tied = config.use_short_conv and getattr(config, "conv_tie_kv", False) and self.k_proj is not None and self.v_proj is not None
         self.tied_kv_conv = TiedKVShortConv(width, config.conv_kernel_size) if tied else None
         self.qkvo_rope = RotaryEmbedding(config.head_dim, base=config.rope_base) if getattr(config, "use_qkvo_rope", False) else None
+        has_proj = {"q": self.q_proj is not None, "k": self.k_proj is not None, "v": self.v_proj is not None}
         self.convs = nn.ModuleDict({
             name: conv_cls(width, config.conv_kernel_size)
             for name, enabled in (("q", config.conv_on_q), ("k", config.conv_on_k), ("v", config.conv_on_v))
-            if config.use_short_conv and enabled and not (tied and name in {"k", "v"})
+            if config.use_short_conv and enabled and has_proj[name] and not (tied and name in {"k", "v"})
         })
         self.last_telemetry: dict[str, float] = {}
 
+    def set_step(self, step: int) -> None:
+        if self.qkvo_rope is not None and callable(getattr(self.qkvo_rope, "set_step", None)):
+            self.qkvo_rope.set_step(step)
+
     def _apply(self, fn, recurse=True):
         # Module.bfloat16()/half() must not quantize the decay parameter island.
-        decay_data = self.A_log.data
-        decay_grad = self.A_log.grad
+        decay_data = self.A_log.data if self.A_log is not None else None
+        decay_grad = self.A_log.grad if self.A_log is not None else None
+        m1_param = getattr(self, "mamba1_A_log", None)
+        m1_data = m1_param.data if m1_param is not None else None
+        m1_grad = m1_param.grad if m1_param is not None else None
         super()._apply(fn, recurse=recurse)
-        self.A_log.data = decay_data.to(device=self.A_log.device, dtype=torch.float32)
-        if decay_grad is not None:
-            self.A_log.grad.data = decay_grad.to(device=self.A_log.device, dtype=torch.float32)
+        if self.A_log is not None and decay_data is not None:
+            self.A_log.data = decay_data.to(device=self.A_log.device, dtype=torch.float32)
+            if decay_grad is not None:
+                self.A_log.grad.data = decay_grad.to(device=self.A_log.device, dtype=torch.float32)
+        if m1_param is not None and m1_data is not None:
+            m1_param.data = m1_data.to(device=m1_param.device, dtype=torch.float32)
+            if m1_grad is not None:
+                m1_param.grad.data = m1_grad.to(device=m1_param.device, dtype=torch.float32)
         return self
 
     @staticmethod
-    def _project(layer, x):
-        return layer(x.to(layer.weight.dtype))
+    def _param_dtype(layer):
+        param = next(layer.parameters(), None)
+        return param.dtype if param is not None else torch.float32
+
+    @classmethod
+    def _project(cls, layer, x):
+        return layer(x.to(cls._param_dtype(layer)))
 
     def _rms(self, x):
         return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + self.config.norm_eps)
@@ -217,7 +307,369 @@ class LinearAttentionMixer(nn.Module):
         grad1 = key.unsqueeze(-1) * torch.cat((dgate, dup), -1).unsqueeze(-2)
         return grad1, grad2
 
-    def _special(self, x, mode, q, k, v, log_a, beta, j):
+    @staticmethod
+    def _pack_state(state):
+        if isinstance(state, Tensor):
+            return state.float()
+        if all(s.shape == state[0].shape for s in state):
+            return torch.stack([s.float() for s in state], dim=2)
+        b, h = state[0].shape[:2]
+        return torch.cat([s.float().reshape(b, h, -1) for s in state], dim=-1)
+
+    @staticmethod
+    def _unpack_state(initial_state, shapes, device):
+        if initial_state is None:
+            return tuple(torch.zeros(shape, device=device, dtype=torch.float32) for shape in shapes)
+        if isinstance(initial_state, (tuple, list)):
+            if len(initial_state) != len(shapes):
+                raise ValueError(f"Expected {len(shapes)} state tensors, got {len(initial_state)}")
+            return tuple(s.to(device=device, dtype=torch.float32).reshape(shape)
+                         for s, shape in zip(initial_state, shapes))
+        packed = initial_state.to(device=device, dtype=torch.float32)
+        if len(shapes) == 1:
+            return (packed.reshape(shapes[0]),)
+        if all(s == shapes[0] for s in shapes):
+            return tuple(packed.unbind(dim=2))
+        b, h = shapes[0][:2]
+        flat = packed.reshape(b, h, -1)
+        sizes = [math.prod(shape[2:]) for shape in shapes]
+        return tuple(chunk.reshape(shape) for chunk, shape in zip(flat.split(sizes, dim=-1), shapes))
+
+    @staticmethod
+    def _state_norm(state):
+        if isinstance(state, Tensor):
+            return state.float().norm()
+        return sum((s.float().square().sum() for s in state), state[0].new_zeros((), dtype=torch.float32)).sqrt()
+
+    @staticmethod
+    def _solve_chebyshev(gram: Tensor, lamb: Tensor, rhs: Tensor, n_iters: int) -> Tensor:
+        """Solve (gram + lamb * I) x = rhs via Chebyshev semi-iterative steps in FP32."""
+        fro = gram.square().sum(dim=(-2, -1)).sqrt()
+        c = 0.5 * fro.unsqueeze(-1)
+        d = (lamb + 0.5 * fro).unsqueeze(-1).clamp_min(1e-6)
+        c_over_d_sq = (c / d).square()
+        x_prev = torch.zeros_like(rhs)
+        x_curr = rhs / d
+        nu = torch.ones_like(d)
+        for step in range(1, max(1, n_iters)):
+            ax = torch.einsum("bhij,bhj->bhi", gram, x_curr) + lamb.unsqueeze(-1) * x_curr
+            residual = rhs - ax
+            nu = (2.0 - c_over_d_sq / nu).clamp_min(1e-6)
+            gamma = 2.0 / nu
+            x_next = gamma * (x_curr + residual / d) + (1.0 - gamma) * x_prev
+            x_prev, x_curr = x_curr, x_next
+        return x_curr
+
+    def _slot_gsa(self, x, mode, q, k, v, initial_state=None):
+        """Two-pass bounded-slot recurrence for ABC and Raven."""
+        b, h, t, d = q.shape
+        v_dim = v.shape[-1]
+        kind = self.mixer_type
+        m = self.abc_slots if kind == "abc" else self.raven_slots
+        (h_k, h_v) = self._unpack_state(initial_state, ((b, h, d, m), (b, h, m, v_dim)), q.device)
+        if t == 0:
+            return v.new_empty(b, h, 0, v_dim), (h_k, h_v)
+        s_logits = self._project(self.slot_proj, x).float().reshape(b, t, h, m).transpose(1, 2)
+        if kind == "abc":
+            z = s_logits.logcumsumexp(dim=2)
+            z_prev = torch.cat((z[:, :, :1], z[:, :, :-1]), dim=2)
+            decay = (z_prev - z).exp()
+            s_write = (s_logits - z).exp()
+        else:
+            # Raven slot recurrence with top-k gated forgetting.
+            f = -F.softplus(s_logits)
+            router = self._project(self.raven_router, x).float().reshape(b, t, h, m).transpose(1, 2).sigmoid()
+            topk_idx = router.topk(self.raven_top_k, dim=-1).indices
+            mask = torch.zeros_like(router).scatter(-1, topk_idx, 1.0)
+            s_multihot = router * mask
+            f_gated = f * s_multihot
+            decay = f_gated.exp()
+            s_write = 1.0 - decay
+        outputs = []
+        block = self.config.chunk_size if mode == "chunkwise" else 1
+        inv_sqrt_d = d ** -0.5
+        for start in range(0, t, block):
+            for i in range(start, min(t, start + block)):
+                dec_i = decay[:, :, i]
+                sw_i = s_write[:, :, i]
+                qi, ki, vi = q[:, :, i], k[:, :, i], v[:, :, i]
+                h_k = dec_i.unsqueeze(-2) * h_k + ki.unsqueeze(-1) * sw_i.unsqueeze(-2)
+                if kind == "abc":
+                    o_k = torch.einsum("bhd,bhdm->bhm", qi, h_k)
+                    q_v = o_k.softmax(dim=-1)
+                    h_v = dec_i.unsqueeze(-1) * h_v + sw_i.unsqueeze(-1) * vi.unsqueeze(-2)
+                    o_v = torch.einsum("bhm,bhmv->bhv", q_v, h_v)
+                else:
+                    h_v = dec_i.unsqueeze(-1) * h_v + sw_i.unsqueeze(-1) * vi.unsqueeze(-2)
+                    o_k = torch.einsum("bhd,bhdm->bhm", qi, h_k) * inv_sqrt_d
+                    q_v = o_k.softmax(dim=-1)
+                    o_v = torch.einsum("bhm,bhmv->bhv", q_v, h_v)
+                outputs.append(o_v)
+        return torch.stack(outputs, dim=2), (h_k, h_v)
+
+    def _poly_linear_attn(self, q, k, v, mode, initial_state=None):
+        """Causal normalized linear attention for Based and ReBased."""
+        b, h, t, d = q.shape
+        v_dim = v.shape[-1]
+        if self.mixer_type == "based":
+            qf = self._rms(F.linear(q, self.based_q_proj.weight.float()))
+            kf = self._rms(F.linear(k, self.based_k_proj.weight.float()))
+            f_dim = self.based_dim
+            s1 = f_dim ** -0.5
+            s2 = (2.0 ** -0.5) / f_dim
+            def phi(z):
+                ones = z.new_ones(*z.shape[:-1], 1)
+                quad = (z.unsqueeze(-1) * z.unsqueeze(-2)).flatten(-2)
+                return torch.cat((ones, z * s1, quad * s2), dim=-1)
+            phi_q, phi_k = phi(qf), phi(kf)
+        else:
+            gamma = self.rebased_gamma.float()[None]
+            beta_p = self.rebased_beta.float()[None]
+            phi_q = (gamma * self._rms(q) + beta_p).square()
+            phi_k = (gamma * self._rms(k) + beta_p).square()
+        p = phi_q.shape[-1]
+        (state, z_vec) = self._unpack_state(initial_state, ((b, h, p, v_dim), (b, h, p)), q.device)
+        if t == 0:
+            return v.new_empty(b, h, 0, v_dim), (state, z_vec)
+        outputs = []
+        if mode == "chunkwise":
+            chunk = self.config.chunk_size
+            for start in range(0, t, chunk):
+                stop = min(start + chunk, t)
+                pqc = phi_q[:, :, start:stop]
+                pkc = phi_k[:, :, start:stop]
+                vc = v[:, :, start:stop]
+                n = stop - start
+                causal = torch.ones(n, n, device=q.device, dtype=torch.bool).tril()
+                attn = torch.einsum("bhip,bhjp->bhij", pqc, pkc).masked_fill(~causal, 0.0)
+                num = attn @ vc + torch.einsum("bhip,bhpv->bhiv", pqc, state)
+                den = (attn.sum(dim=-1, keepdim=True) + torch.einsum("bhip,bhp->bhi", pqc, z_vec).unsqueeze(-1)).clamp_min(1e-6)
+                outputs.append(num / den)
+                state = state + torch.einsum("bhjp,bhjv->bhpv", pkc, vc)
+                z_vec = z_vec + pkc.sum(dim=2)
+            return torch.cat(outputs, dim=2), (state, z_vec)
+        for i in range(t):
+            pqi, pki, vi = phi_q[:, :, i], phi_k[:, :, i], v[:, :, i]
+            state = state + pki.unsqueeze(-1) * vi.unsqueeze(-2)
+            z_vec = z_vec + pki
+            num = torch.einsum("bhp,bhpv->bhv", pqi, state)
+            den = (pqi * z_vec).sum(dim=-1, keepdim=True).clamp_min(1e-6)
+            outputs.append(num / den)
+        return torch.stack(outputs, dim=2), (state, z_vec)
+
+    def _lightnet(self, x, mode, q, k, v, initial_state=None):
+        """Multiplicative logcumsumexp decay recurrence."""
+        b, h, t, d = q.shape
+        v_dim = v.shape[-1]
+        (state,) = self._unpack_state(initial_state, ((b, h, d, v_dim),), q.device)
+        if t == 0:
+            return v.new_empty(b, h, 0, v_dim), state
+        s = self._project(self.decay_proj, x).float().reshape(b, t, h, 1).transpose(1, 2)
+        z = s.logcumsumexp(dim=2)
+        z_prev = torch.cat((z[:, :, :1], z[:, :, :-1]), dim=2)
+        decay = (z_prev - z).exp()
+        u_weight = (s - z).exp()
+        outer = k.unsqueeze(-1) * v.unsqueeze(-2)
+        outputs = []
+        block = self.config.chunk_size if mode == "chunkwise" else 1
+        for start in range(0, t, block):
+            for i in range(start, min(t, start + block)):
+                state = decay[:, :, i].unsqueeze(-1) * state + u_weight[:, :, i].unsqueeze(-1) * outer[:, :, i]
+                outputs.append(torch.einsum("bhd,bhdv->bhv", q[:, :, i], state))
+        return torch.stack(outputs, dim=2), state
+
+    def _hgrn(self, x, mode, v, log_a, initial_state=None):
+        """Hierarchical gated vector RNN (v1)."""
+        b, h, t, d = v.shape
+        (state,) = self._unpack_state(initial_state, ((b, h, d),), v.device)
+        if t == 0:
+            return v.new_empty(b, h, 0, d), state
+        f = log_a.exp()
+        v_act = F.silu(v)
+        g = self._project(self.gate_proj, x).float().reshape(b, t, h, d).transpose(1, 2).sigmoid()
+        outputs = []
+        block = self.config.chunk_size if mode == "chunkwise" else 1
+        for start in range(0, t, block):
+            for i in range(start, min(t, start + block)):
+                fi = f[:, :, i]
+                state = fi * state + (1.0 - fi) * v_act[:, :, i]
+                outputs.append(g[:, :, i] * state)
+        return torch.stack(outputs, dim=2), state
+
+    def _mamba1(self, x, mode, v, log_a, initial_state=None):
+        """Selective diagonal SSM (Mamba-1)."""
+        b, h, t, d = v.shape
+        n_state = self.mamba1_d_state
+        (state,) = self._unpack_state(initial_state, ((b, h, d, n_state),), v.device)
+        if t == 0:
+            return v.new_empty(b, h, 0, d), state
+        x_ssm = v
+        if t > 0 and self.mamba1_conv is not None:
+            flat = x_ssm.transpose(1, 2).reshape(b, t, h * d).to(self.mamba1_conv.conv.weight.dtype)
+            x_ssm = self.mamba1_conv(flat).reshape(b, t, h, d).transpose(1, 2).float()
+        dt = -log_a
+        a_diag = -self.mamba1_A_log.float().exp()[None, :, None, :]
+        b_proj = self._project(self.mamba1_B_proj, x).float().reshape(b, t, h, n_state).transpose(1, 2)
+        c_proj = self._project(self.mamba1_C_proj, x).float().reshape(b, t, h, n_state).transpose(1, 2)
+        d_skip = self.mamba_D.float()[None, :, None]
+        z_gate = F.silu(self._project(self.mamba_z_proj, x).float().reshape(b, t, h, d).transpose(1, 2))
+        outputs = []
+        block = self.config.chunk_size if mode == "chunkwise" else 1
+        for start in range(0, t, block):
+            for i in range(start, min(t, start + block)):
+                dt_i = dt[:, :, i].unsqueeze(-1)
+                xi = x_ssm[:, :, i]
+                decay = (dt_i * a_diag).exp()
+                inp = (dt_i * b_proj[:, :, i].unsqueeze(-2)) * xi.unsqueeze(-1)
+                state = decay * state + inp
+                y = (state * c_proj[:, :, i].unsqueeze(-2)).sum(dim=-1) + d_skip * xi
+                outputs.append(y * z_gate[:, :, i])
+        return torch.stack(outputs, dim=2), state
+
+    def _rwkv6(self, x, mode, v0=None, v_aug=None, initial_state=None):
+        """RWKV-6 Finch: token-shifted projections, dynamic LoRA decay, and u-bonus."""
+        b, t, _ = x.shape
+        h, d = self.n_heads, self.head_dim
+        (state,) = self._unpack_state(initial_state, ((b, h, d, d),), x.device)
+        if t == 0:
+            empty = x.new_empty(b, h, 0, d, dtype=torch.float32)
+            return empty, state, empty, empty, empty
+        xf = x.float()
+        x_prev = torch.cat((xf.new_zeros(b, 1, xf.shape[-1]), xf[:, :-1]), dim=1)
+        x_r, x_k, x_v, x_w, x_g = (torch.lerp(xf, x_prev, self.rwkv6_mu[idx].float()) for idx in range(5))
+        def proj_head(layer, src, conv_name):
+            z = self._project(layer, src)
+            if t > 0 and conv_name in self.convs:
+                z = self.convs[conv_name](z)
+            return z.reshape(b, t, h, d).transpose(1, 2).float()
+        r = proj_head(self.q_proj, x_r, "q")
+        k = proj_head(self.k_proj, x_k, "k")
+        v = proj_head(self.v_proj, x_v, "v")
+        if t > 0 and self.tied_kv_conv is not None:
+            def flat(z):
+                return z.transpose(1, 2).reshape(b, t, self.n_heads * self.head_dim).to(self._param_dtype(self.k_proj))
+            k_c, v_c = self.tied_kv_conv(flat(k), flat(v))
+            k = k_c.reshape(b, t, h, d).transpose(1, 2).float()
+            v = v_c.reshape(b, t, h, d).transpose(1, 2).float()
+        r, k = F.normalize(r, dim=-1), F.normalize(k, dim=-1)
+        if v0 is not None:
+            vv0 = v0.reshape(b, t, h, d).transpose(1, 2).float() if v0.ndim == 3 else v0.float()
+            v = (v + vv0) * 0.5
+        if v_aug is not None:
+            vva = v_aug.reshape(b, t, h, d).transpose(1, 2).float() if v_aug.ndim == 3 else v_aug.float()
+            v = v + vva
+        if self.qkvo_rope is not None:
+            cos, sin = self.qkvo_rope(t, device=x.device, dtype=torch.float32)
+            r, k, v = apply_qkvo_rotary(r, k, v, cos, sin)
+        w_lora = self._project(self.rwkv6_w2, torch.tanh(self._project(self.rwkv6_w1, x_w).float()))
+        w_lora = w_lora.float().reshape(b, t, h, d).transpose(1, 2)
+        w_exp = (self.rwkv6_w_base.float()[None, :, None, :] + w_lora).clamp(-10.0, 5.0)
+        w = (-w_exp.exp()).exp()
+        g = self._project(self.rwkv6_g_proj, x_g).float().reshape(b, t, h, d).transpose(1, 2)
+        u_bonus = self.rwkv6_u.float()[None]
+        outputs = []
+        block = self.config.chunk_size if mode == "chunkwise" else 1
+        for start in range(0, t, block):
+            for i in range(start, min(t, start + block)):
+                ri, ki, vi, wi = r[:, :, i], k[:, :, i], v[:, :, i], w[:, :, i]
+                u_kv = (u_bonus * ki).unsqueeze(-1) * vi.unsqueeze(-2)
+                outputs.append(torch.einsum("bhd,bhdv->bhv", ri, state + u_kv))
+                state = wi.unsqueeze(-1) * state + ki.unsqueeze(-1) * vi.unsqueeze(-2)
+        return torch.stack(outputs, dim=2), state, w, v, g
+
+    def _precond_delta(self, x, mode, q, k, v, log_a, beta, initial_state=None):
+        """Diagonal ATK preconditioner with GDN or KDA delta-rule update."""
+        b, h, t, d = q.shape
+        v_dim = v.shape[-1]
+        (state, atk) = self._unpack_state(initial_state, ((b, h, d, v_dim), (b, h, d)), q.device)
+        if t == 0:
+            return v.new_empty(b, h, 0, v_dim), (state, atk)
+        g_atk = -F.softplus(self._project(self.atk_decay_proj, x).float().reshape(b, t, h, 1).transpose(1, 2))
+        beta_atk = self._project(self.atk_beta_proj, x).float().reshape(b, t, h, 1).transpose(1, 2).sigmoid()
+        squash_x = max(1.0 + 1e-6, float(getattr(self.config, "precond_squash_x", 1.5)))
+        log_squash_x = math.log(squash_x)
+        log_scale = self.log_atk_scale.float()[None]
+        outputs = []
+        block = self.config.chunk_size if mode == "chunkwise" else 1
+        for start in range(0, t, block):
+            for i in range(start, min(t, start + block)):
+                qi, ki, vi = q[:, :, i], k[:, :, i], v[:, :, i]
+                atk = g_atk[:, :, i].exp() * atk + beta_atk[:, :, i] * ki.square()
+                ell = (atk + 1e-6).log()
+                r = ell - log_scale
+                s = r / (1.0 + r.abs())
+                m_pre = (-log_squash_x * s).exp()
+                k_pre = ki * m_pre
+                err = vi - torch.einsum("bhd,bhdv->bhv", ki, state)
+                state = log_a[:, :, i].exp().unsqueeze(-1) * state + k_pre.unsqueeze(-1) * (beta[:, :, i] * err).unsqueeze(-2)
+                outputs.append(torch.einsum("bhd,bhdv->bhv", qi, state))
+        return torch.stack(outputs, dim=2), (state, atk)
+
+    def _momentum_deltanet(self, x, mode, q, k, v, log_a, beta, initial_state=None):
+        """Momentum DeltaNet (arXiv:2605.05838) with dual matrix state (S, M)."""
+        b, h, t, d = q.shape
+        v_dim = v.shape[-1]
+        (state, mom) = self._unpack_state(initial_state, ((b, h, d, v_dim), (b, h, d, v_dim)), q.device)
+        if t == 0:
+            return v.new_empty(b, h, 0, v_dim), (state, mom)
+        p = F.normalize(self._project(self.momentum_p_proj, x).float().reshape(b, t, h, d).transpose(1, 2), dim=-1)
+        mu = (-F.softplus(self._project(self.momentum_mu_proj, x).float().reshape(b, t, h, 1).transpose(1, 2))).clamp_min(-2.0).exp()
+        eta = self._project(self.momentum_eta_proj, x).float().reshape(b, t, h, 1).transpose(1, 2).sigmoid() * 1.5
+        alpha = log_a.exp()
+        outputs = []
+        block = self.config.chunk_size if mode == "chunkwise" else 1
+        for start in range(0, t, block):
+            for i in range(start, min(t, start + block)):
+                qi, ki, vi, pi = q[:, :, i], k[:, :, i], v[:, :, i], p[:, :, i]
+                w = torch.einsum("bhd,bhdv->bhv", pi, state) - vi
+                mom = mu[:, :, i].unsqueeze(-1) * mom + (eta[:, :, i] * ki).unsqueeze(-1) * w.unsqueeze(-2)
+                state = alpha[:, :, i].unsqueeze(-1) * state - beta[:, :, i].unsqueeze(-1) * mom
+                outputs.append(torch.einsum("bhd,bhdv->bhv", qi, state))
+        return torch.stack(outputs, dim=2), (state, mom)
+
+    def _gka(self, x, mode, q, k, v, log_a, initial_state=None):
+        """Gated KalmaNet solving (H_kk + lamb * I) x = q via Chebyshev steps."""
+        b, h, t, d = q.shape
+        v_dim = v.shape[-1]
+        (h_kk, h_kv) = self._unpack_state(initial_state, ((b, h, d, d), (b, h, d, v_dim)), q.device)
+        if t == 0:
+            return v.new_empty(b, h, 0, v_dim), (h_kk, h_kv)
+        gk = -F.softplus(self._project(self.gka_gk_proj, x).float().reshape(b, t, h, 1).transpose(1, 2))
+        ridge_ratio = self.gka_ridge_logit.float().sigmoid()[None, :]
+        n_iters = int(getattr(self.config, "gka_cheb_iters", 8))
+        outputs = []
+        block = self.config.chunk_size if mode == "chunkwise" else 1
+        for start in range(0, t, block):
+            for i in range(start, min(t, start + block)):
+                qi, ki, vi = q[:, :, i], k[:, :, i], v[:, :, i]
+                h_kk = gk[:, :, i].exp().unsqueeze(-1) * h_kk + ki.unsqueeze(-1) * ki.unsqueeze(-2)
+                h_kv = log_a[:, :, i].exp().unsqueeze(-1) * h_kv + ki.unsqueeze(-1) * vi.unsqueeze(-2)
+                fro = h_kk.square().sum(dim=(-2, -1)).sqrt()
+                lamb = ridge_ratio * fro + 1e-3
+                x_sol = self._solve_chebyshev(h_kk, lamb, qi, n_iters)
+                outputs.append(torch.einsum("bhd,bhdm->bhm", x_sol, h_kv))
+        return torch.stack(outputs, dim=2), (h_kk, h_kv)
+
+    def _gated_oja(self, mode, q, k, v, log_a, beta, initial_state=None):
+        """Normalized Gated Oja Rule."""
+        b, h, t, d = q.shape
+        v_dim = v.shape[-1]
+        (state,) = self._unpack_state(initial_state, ((b, h, d, v_dim),), q.device)
+        if t == 0:
+            return v.new_empty(b, h, 0, v_dim), state
+        v_hat = F.normalize(v, p=2, dim=-1)
+        outputs = []
+        block = self.config.chunk_size if mode == "chunkwise" else 1
+        for start in range(0, t, block):
+            for i in range(start, min(t, start + block)):
+                qi, ki, vi = q[:, :, i], k[:, :, i], v_hat[:, :, i]
+                state = log_a[:, :, i].exp().unsqueeze(-1) * state
+                err_k = ki - torch.einsum("bhdv,bhv->bhd", state, vi)
+                state = state + beta[:, :, i].unsqueeze(-1) * (err_k.unsqueeze(-1) * vi.unsqueeze(-2))
+                outputs.append(torch.einsum("bhd,bhdv->bhv", qi, state))
+        return torch.stack(outputs, dim=2), state
+
+    def _special(self, x, mode, q, k, v, log_a, beta, j, initial_state=None):
         """Portable algorithmic references, all states and inner updates FP32.
 
         Mamba-3 uses the SISO exponential-trapezoidal/complex recurrence
@@ -225,12 +677,33 @@ class LinearAttentionMixer(nn.Module):
         (arXiv:2505.23884); local attention belongs in the hybrid schedule.
         These are reference parameterizations, not upstream checkpoint loaders.
         """
-        b, h, t, d = q.shape
+        b, h, t, d = v.shape
         kind = self.mixer_type
+        if kind in {"abc", "raven"}:
+            return self._slot_gsa(x, mode, q, k, v, initial_state)
+        if kind in {"based", "rebased"}:
+            return self._poly_linear_attn(q, k, v, mode, initial_state)
+        if kind == "lightnet":
+            return self._lightnet(x, mode, q, k, v, initial_state)
+        if kind == "hgrn":
+            return self._hgrn(x, mode, v, log_a, initial_state)
+        if kind == "mamba1":
+            return self._mamba1(x, mode, v, log_a, initial_state)
+        if kind == "rwkv6":
+            out, st, _, _, _ = self._rwkv6(x, mode, initial_state=initial_state)
+            return out, st
+        if kind in {"precond_gdn", "precond_kda"}:
+            return self._precond_delta(x, mode, q, k, v, log_a, beta, initial_state)
+        if kind == "momentum_deltanet":
+            return self._momentum_deltanet(x, mode, q, k, v, log_a, beta, initial_state)
+        if kind == "gka":
+            return self._gka(x, mode, q, k, v, log_a, initial_state)
+        if kind == "gated_oja":
+            return self._gated_oja(mode, q, k, v, log_a, beta, initial_state)
         def projected(layer, channels):
             return self._project(layer, x).float().reshape(b, t, h, channels).transpose(1, 2)
         outer = k.unsqueeze(-1) * v.unsqueeze(-2)
-        state = q.new_zeros(b, h, d, d)
+        state = q.new_zeros(b, h, d, d) if initial_state is None else initial_state.float()
         outputs = []
         if kind == "comba":
             # arXiv:2506.02475 Eq. 5: independent SPLR feedback and q-d*k read.
@@ -491,14 +964,17 @@ class LinearAttentionMixer(nn.Module):
     def _prepare(self, x: Tensor, v0=None, v_aug=None):
         b, t, _ = x.shape
         def project(name):
-            z = self._project(getattr(self, name + "_proj"), x)
-            if name in self.convs:
+            layer = getattr(self, name + "_proj")
+            if layer is None:
+                return None
+            z = self._project(layer, x)
+            if t > 0 and name in self.convs:
                 z = self.convs[name](z)
             return z.reshape(b, t, self.n_heads, self.head_dim).transpose(1, 2).float()
         q, k, v = (project(name) for name in ("q", "k", "v"))
-        if self.tied_kv_conv is not None:
+        if t > 0 and self.tied_kv_conv is not None and k is not None:
             def flat(z):
-                return z.transpose(1, 2).reshape(b, t, -1).to(self.k_proj.weight.dtype)
+                return z.transpose(1, 2).reshape(b, t, self.n_heads * self.head_dim).to(self._param_dtype(self.k_proj))
             k, v = self.tied_kv_conv(flat(k), flat(v))
             k, v = (z.reshape(b, t, self.n_heads, self.head_dim).transpose(1, 2).float() for z in (k, v))
         kind = self.mixer_type
@@ -511,7 +987,10 @@ class LinearAttentionMixer(nn.Module):
             if self.config.qk_norm:
                 q, k = self._rms(q), self._rms(k)
         else:
-            q, k = F.normalize(q, dim=-1), F.normalize(k, dim=-1)
+            if q is not None:
+                q = F.normalize(q, dim=-1)
+            if k is not None:
+                k = F.normalize(k, dim=-1)
         def value_shape(z):
             if z.ndim == 3:
                 z = z.reshape(b, t, self.n_heads, self.head_dim).transpose(1, 2)
@@ -520,22 +999,41 @@ class LinearAttentionMixer(nn.Module):
             v = (v + value_shape(v0)) * 0.5
         if v_aug is not None:
             v = v + value_shape(v_aug)
-        beta = (q.new_ones(b, self.n_heads, t, 1) if self.beta_proj is None else
-                torch.sigmoid(self._project(self.beta_proj, x).float()).transpose(1, 2).unsqueeze(-1) * self.config.beta_max)
+        if self.beta_proj is None:
+            beta = v.new_ones(b, self.n_heads, t, 1)
+        else:
+            beta_sig = torch.sigmoid(self._project(self.beta_proj, x).float()).transpose(1, 2).unsqueeze(-1)
+            if self.mixer_type == "gated_oja":
+                beta = beta_sig
+            elif self.mixer_type == "momentum_deltanet":
+                beta = beta_sig * 1.5
+            else:
+                beta = beta_sig * self.config.beta_max
         kind = self.mixer_type
         if kind in {"retnet", "lightning"}:
             h = torch.arange(self.n_heads, device=x.device, dtype=torch.float32)
             log_a = torch.log1p(-torch.pow(2.0, -5.0 - h)).view(1, -1, 1, 1).expand(b, -1, t, 1)
-        elif kind in {"deltanet", "ttt_linear"}:
-            log_a = q.new_zeros(b, self.n_heads, t, 1)
+        elif self.decay_proj is None or kind in {"deltanet", "ttt_linear"}:
+            log_a = v.new_zeros(b, self.n_heads, t, 1)
         else:
-            raw = self._project(self.decay_proj, x).float().reshape(b, t, self.n_heads, -1).transpose(1, 2)
-            dt = F.softplus(raw)
-            log_a = -self.A_log.float().exp()[None, :, None, :] * dt
-            if kind == "mamba2":
-                v = v * dt
-            if kind == "kda":
-                log_a = log_a.clamp_min(self.config.kda_log_decay_floor)
+            raw = self._project(self.decay_proj, x).float().reshape(b, t, self.n_heads, self.decay_channels).transpose(1, 2)
+            if kind in {"simple_gla", "lightnet", "gated_oja", "precond_gdn", "momentum_deltanet", "gka"}:
+                log_a = -F.softplus(raw)
+            elif kind == "precond_kda":
+                log_a = (-F.softplus(raw)).clamp_min(self.config.kda_log_decay_floor)
+            elif kind == "mamba1":
+                log_a = -F.softplus(raw).clamp_max(2.0)
+            elif kind == "hgrn":
+                lb = 1.0 - math.exp(-float(self.layer_idx) / max(1, self.config.n_layers))
+                f = lb + (1.0 - lb) * raw.sigmoid()
+                log_a = f.clamp_min(torch.finfo(torch.float32).tiny).log()
+            else:
+                dt = F.softplus(raw)
+                log_a = -self.A_log.float().exp()[None, :, None, :] * dt
+                if kind == "mamba2":
+                    v = v * dt
+                if kind == "kda":
+                    log_a = log_a.clamp_min(self.config.kda_log_decay_floor)
         j = k
         if kind == "hgrn2":
             # The first layer has no floor; higher layers retain longer memory.
@@ -591,7 +1089,15 @@ class LinearAttentionMixer(nn.Module):
             beta = torch.full_like(beta, self.config.ttt_lr)
         if self.qkvo_rope is not None:
             cos, sin = self.qkvo_rope(t, device=x.device, dtype=torch.float32)
-            q, k, v = apply_qkvo_rotary(q, k, v, cos, sin)
+            if q is not None and k is not None:
+                q, k, v = apply_qkvo_rotary(q, k, v, cos, sin)
+            else:
+                from ..pe import apply_rotary_emb
+                if q is not None:
+                    q = apply_rotary_emb(q, cos, sin)
+                if k is not None:
+                    k = apply_rotary_emb(k, cos, sin)
+                v = apply_rotary_emb(v, cos, sin)
             if kind not in {"gdn2", "stable_gdn2", "hgrn2"}:
                 j = k
             else:
@@ -697,20 +1203,31 @@ class LinearAttentionMixer(nn.Module):
                 state = state + torch.einsum("bhjd,bhjv->bhdv", weights[:, :, -1] * write_keys, external)
         return (torch.cat(outputs, dim=2) if outputs else v.new_empty(b, h, 0, v.shape[-1])), state
 
-    def _forward_mode(self, x, mode, *, shared_kv=None, v0=None, v_aug=None):
+    def _forward_mode(self, x, mode, *, shared_kv=None, v0=None, v_aug=None, initial_state=None):
         # Autocast must not silently downcast the matrix-state accumulations.
+        rwkv6_g = None
         with torch.autocast(device_type=x.device.type, enabled=False):
-            prepared = self._prepare(x, v0=v0, v_aug=v_aug)
-            if self.mixer_type in self._SPECIAL:
-                result, state = self._special(x, mode, *prepared)
+            if self.mixer_type == "rwkv6":
+                result, state, decay_gate, v, rwkv6_g = self._rwkv6(
+                    x, mode, v0=v0, v_aug=v_aug, initial_state=initial_state
+                )
+                beta_mean = x.new_zeros(())
+                mean_decay_gate = decay_gate.mean()
             else:
-                result, state = (self._chunkwise if mode == "chunkwise" else self._recurrent)(*prepared)
-        q, k, v, log_a, beta, _ = prepared
+                prepared = self._prepare(x, v0=v0, v_aug=v_aug)
+                if self.mixer_type in self._SPECIAL:
+                    result, state = self._special(x, mode, *prepared, initial_state=initial_state)
+                else:
+                    fn = self._chunkwise if mode == "chunkwise" else self._recurrent
+                    result, state = fn(*prepared, initial_state=initial_state)
+                _, _, v, log_a, beta, _ = prepared
+                beta_mean = beta.mean()
+                mean_decay_gate = log_a.exp().mean()
         with torch.no_grad():
             self.last_telemetry = {
-                "state_norm": _safe_float(state.norm()),
-                "mean_decay_gate": _safe_float(log_a.exp().mean()),
-                "beta_mean": _safe_float(beta.mean()),
+                "state_norm": _safe_float(self._state_norm(state)),
+                "mean_decay_gate": _safe_float(mean_decay_gate),
+                "beta_mean": _safe_float(beta_mean),
             }
         if self.qkvo_rope is not None:
             cos, sin = self.qkvo_rope(x.shape[1], device=x.device, dtype=torch.float32)
@@ -723,19 +1240,32 @@ class LinearAttentionMixer(nn.Module):
             result = (result + self.mamba_D.float()[None, :, None, None] * skip) * F.silu(z)
         if self.mixer_type != "elu_linear":
             result = self.out_norm(result)
+        if self.mixer_type in {"lightnet", "raven"}:
+            g = self._project(self.gate_proj, x).float()
+            g = g.reshape(x.shape[0], x.shape[1], self.n_heads, self.head_dim).transpose(1, 2)
+            result = result * F.silu(g)
+        elif rwkv6_g is not None:
+            result = result * F.silu(rwkv6_g)
         result = self.output_gate(x, result.to(x.dtype))
         result = result.transpose(1, 2).reshape(x.shape[0], x.shape[1], self.n_heads * self.head_dim)
-        result = result.to(self.out_proj.weight.dtype)
-        return self.out_proj(result), x.new_zeros(()), {"final_state": state, "v": v.to(x.dtype), "telemetry": self.last_telemetry}
+        result = result.to(self._param_dtype(self.out_proj))
+        packed_state = self._pack_state(state)
+        extras = {
+            "final_state": packed_state,
+            "final_states": state,
+            "v": v.to(x.dtype),
+            "telemetry": self.last_telemetry,
+        }
+        return self.out_proj(result), x.new_zeros(()), extras
 
-    def forward_recurrent(self, x: Tensor, *, shared_kv=None, v0=None, v_aug=None, exec_mode=None):
-        return self._forward_mode(x, "recurrent", shared_kv=shared_kv, v0=v0, v_aug=v_aug)
+    def forward_recurrent(self, x: Tensor, *, shared_kv=None, v0=None, v_aug=None, exec_mode=None, initial_state=None):
+        return self._forward_mode(x, "recurrent", shared_kv=shared_kv, v0=v0, v_aug=v_aug, initial_state=initial_state)
 
-    def forward_chunkwise(self, x: Tensor, *, shared_kv=None, v0=None, v_aug=None, exec_mode=None):
-        return self._forward_mode(x, "chunkwise", shared_kv=shared_kv, v0=v0, v_aug=v_aug)
+    def forward_chunkwise(self, x: Tensor, *, shared_kv=None, v0=None, v_aug=None, exec_mode=None, initial_state=None):
+        return self._forward_mode(x, "chunkwise", shared_kv=shared_kv, v0=v0, v_aug=v_aug, initial_state=initial_state)
 
-    def forward(self, x: Tensor, *, shared_kv=None, v0=None, v_aug=None, exec_mode: str | None = None) -> tuple[Tensor, Tensor, dict]:
+    def forward(self, x: Tensor, *, shared_kv=None, v0=None, v_aug=None, exec_mode: str | None = None, initial_state=None) -> tuple[Tensor, Tensor, dict]:
         mode = exec_mode or self.config.linear_exec_mode
         if mode not in {"recurrent", "chunkwise"}:
             raise ValueError(f"Unknown linear execution mode: {mode}")
-        return self._forward_mode(x, mode, shared_kv=shared_kv, v0=v0, v_aug=v_aug)
+        return self._forward_mode(x, mode, shared_kv=shared_kv, v0=v0, v_aug=v_aug, initial_state=initial_state)

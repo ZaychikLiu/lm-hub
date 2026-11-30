@@ -48,6 +48,9 @@ def test_49_concepts_have_valid_registered_config_equivalents():
         if path == ROOT / 'configs' / 'scaling' / 't3.json':
             assert json.loads(path.read_text())['schema'] == 'lmhub-t3-scaling-v1'
             continue
+        if path == ROOT / 'configs' / 'scaling' / 't2_50b.json':
+            assert json.loads(path.read_text())['schema'] == 'lmhub-t2-50b-v1'
+            continue
         config = LMConfig.from_dict(json.loads(path.read_text()))
         by_name.setdefault(config.name, []).append(config)
     for concept, name in CONCEPTS.items():

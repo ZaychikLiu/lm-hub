@@ -6,6 +6,7 @@ import type {
   Lang,
   PresetRecord,
   ResearchAtlas,
+  T2WeightsManifest,
   T3ScalingManifest,
   TabId,
   Theme,
@@ -14,10 +15,13 @@ import {
   parseArenaCards,
   parseBenchmarkData,
   parseResearchAtlas,
+  parseT2Scaling,
   parseT3Scaling,
 } from './lib/schemas';
 import { familyLabel, TAB_META, t } from './lib/i18n';
 import { FAMILY_ORDER, toneForFamily } from './lib/palette';
+import { HARDWARE } from './lib/roofline';
+import { COMPOSER_OPTIMIZERS } from './lib/composerConfig';
 import { Constellation } from './components/Constellation';
 import { ResultsWorkbench } from './components/ResultsWorkbench';
 import { LeaderboardView } from './components/LeaderboardView';
@@ -32,6 +36,7 @@ const ModelDrawer = lazy(() => import('./components/Modals').then(m => ({ defaul
 const ExperimentModal = lazy(() => import('./components/Modals').then(m => ({ default: m.ExperimentModal })));
 const ProtocolModal = lazy(() => import('./components/Modals').then(m => ({ default: m.ProtocolModal })));
 const DisclosureModal = lazy(() => import('./components/Modals').then(m => ({ default: m.DisclosureModal })));
+const AutopilotReceiptModal = lazy(() => import('./components/Modals').then(m => ({ default: m.AutopilotReceiptModal })));
 const CompareModal = lazy(() => import('./components/CompareModal').then(m => ({ default: m.CompareModal })));
 
 function subscribeHash(cb: () => void) {
@@ -63,6 +68,7 @@ export const App: React.FC = () => {
 
   const [benchmark, setBenchmark] = useState<BenchmarkData | null>(null);
   const [atlas, setAtlas] = useState<ResearchAtlas | null>(null);
+  const [t2File, setT2File] = useState<T2WeightsManifest | null>(null);
   const [t3, setT3] = useState<T3ScalingManifest | null>(null);
   const [arenaCards, setArenaCards] = useState<ArenaCard[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -71,11 +77,19 @@ export const App: React.FC = () => {
   const [selectedRun, setSelectedRun] = useState<IsoFlopRow | null>(null);
   const [selectedCard, setSelectedCard] = useState<ArenaCard | null>(null);
   const [protocolOpen, setProtocolOpen] = useState(false);
+  const [receiptOpen, setReceiptOpen] = useState(false);
   const [composerPreset, setComposerPreset] = useState<PresetRecord | null>(null);
 
   const [pinned, setPinned] = useState<string[]>([]);
   const [compareOpen, setCompareOpen] = useState(false);
   const pinPreset = (name: string) => setPinned(current => current.includes(name) || current.length >= 3 ? current : [...current, name]);
+  useEffect(() => {
+    const parsed = parseHash(hashStr).params;
+    if (parsed.get('run') || parsed.get('preset')) {
+      setFamily('all');
+    }
+  }, [hashStr]);
+
   useEffect(() => {
     if (!atlas) return;
     const name = hashParams.get('preset');
@@ -95,12 +109,15 @@ export const App: React.FC = () => {
   }, [theme]);
 
   useEffect(() => {
+    const presetCount = atlas?.preset_count ?? 244;
+    const optCount = atlas?.landscape?.optimizer_count ?? COMPOSER_OPTIMIZERS.length;
+    const labCount = benchmark?.conjectures?.lab_count ?? 42;
     document.documentElement.setAttribute('lang', lang === 'zh' ? 'zh-CN' : 'en');
     document.title = lang === 'zh'
-      ? 'LM Hub 观测台 V0.4 · 212 种架构、24 种优化器、36 项实验'
-      : 'LM Hub Observatory V0.4 · 212 Architectures, 24 Optimizers, 36 Labs';
+      ? `LM Hub 观测台 V0.5 · ${presetCount} 种架构、${optCount} 种优化器、${labCount} 项实验`
+      : `LM Hub Observatory V0.5 · ${presetCount} Architectures, ${optCount} Optimizers, ${labCount} Labs`;
     window.localStorage.setItem('lmhub_lang', lang);
-  }, [lang]);
+  }, [lang, atlas, benchmark]);
 
   useEffect(() => {
     const activeBtn = tabsRef.current?.querySelector('.tab-btn.active');
@@ -111,18 +128,30 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     let active = true;
+    const optionalT2Glob = (
+      import.meta as unknown as {
+        glob?: (pattern: string) => Record<string, () => Promise<{ default: unknown }>>;
+      }
+    ).glob?.('./data/t2_50b.json');
+    const optionalT2Loader = optionalT2Glob?.['./data/t2_50b.json'];
+
     Promise.all([
       import('./data/benchmark_data.json'),
       import('./data/research_atlas.json'),
       import('./data/t3_scaling.json'),
       import('./data/arena_cards.json'),
+      optionalT2Loader ? optionalT2Loader().catch(() => null) : Promise.resolve(null),
     ])
-      .then(([bMod, aMod, t3Mod, arMod]) => {
+      .then(([bMod, aMod, t3Mod, arMod, t2Mod]) => {
         if (!active) return;
         setBenchmark(parseBenchmarkData(bMod.default));
         setAtlas(parseResearchAtlas(aMod.default));
         setT3(parseT3Scaling(t3Mod.default));
         setArenaCards(parseArenaCards(arMod.default));
+        if (t2Mod && typeof t2Mod === 'object' && 'default' in t2Mod) {
+          setT2File(parseT2Scaling(t2Mod.default));
+        }
+        void import('./components/Modals');
       })
       .catch((err) => {
         if (!active) return;
@@ -178,6 +207,17 @@ export const App: React.FC = () => {
     }
   }, [family, presentFamilies]);
 
+  const suiteCount = benchmark
+    ? (benchmark.ablations?.suite_count ?? (Array.isArray(benchmark.ablations?.suites)
+      ? benchmark.ablations.suites.length
+      : Object.keys(benchmark.ablations?.suites ?? {}).length))
+    : 14;
+  const hwCount = benchmark
+    ? (benchmark.hardware_count ?? benchmark.systems.hardware?.length ?? benchmark.hardware?.length ?? atlas?.landscape?.hardware_count ?? atlas?.hardware_count ?? HARDWARE.length)
+    : HARDWARE.length;
+  const t2Manifest = t2File ?? benchmark?.t2_50b ?? atlas?.t2_50b;
+  const kernelCapabilities = benchmark?.kernel_capabilities ?? benchmark?.vertical_tracks?.kernel_capabilities ?? benchmark?.systems?.kernel_capabilities ?? atlas?.kernel_capabilities;
+
   const openDrawerByName = (name: string) => {
     const found = presetMap.get(name);
     if (found) setDrawerPreset(found);
@@ -229,6 +269,9 @@ export const App: React.FC = () => {
             </a>
             <button type="button" className="nav-link" onClick={() => setProtocolOpen(true)}>
               {t(lang, 'navProtocol')}
+            </button>
+            <button type="button" className="nav-pill-btn receipt-btn" onClick={() => setReceiptOpen(true)}>
+              {t(lang, 'navReceipt')}
             </button>
             <a
               className="nav-link"
@@ -294,19 +337,19 @@ export const App: React.FC = () => {
                       </div>
                       <div className="hero-stat">
                         <strong>{atlas.landscape.optimizer_count}</strong>
-                        <span>{lang === 'zh' ? '优化器' : 'Optimizers'}</span>
+                        <span>{t(lang, 'statOptimizers')}</span>
                       </div>
                       <div className="hero-stat">
-                        <strong>{atlas.plugin_count}</strong>
-                        <span>{t(lang, 'statPlugins')}</span>
-                      </div>
-                      <div className="hero-stat">
-                        <strong>{benchmark.ablations.suite_count ?? Object.keys(benchmark.ablations.suites).length}</strong>
-                        <span>{t(lang, 'statAblations')}</span>
+                        <strong>{hwCount}</strong>
+                        <span>{t(lang, 'statHardware')}</span>
                       </div>
                       <div className="hero-stat">
                         <strong>{benchmark.conjectures.lab_count}</strong>
                         <span>{t(lang, 'statLabs')}</span>
+                      </div>
+                      <div className="hero-stat">
+                        <strong>{atlas.plugin_count} · {suiteCount}</strong>
+                        <span>{t(lang, 'statPlugins')} · {t(lang, 'statAblations')}</span>
                       </div>
                     </div>
 
@@ -365,7 +408,7 @@ export const App: React.FC = () => {
                   <div className="workspace-count">{countText}</div>
                 </div>
 
-                {/* Persistent Honest Tier & Scope Bar */}
+                {/* Persistent Honest 3-Tier Scope Bar */}
                 <div className="tier-scope-bar">
                   <div className="tier-pills">
                     <button
@@ -377,7 +420,14 @@ export const App: React.FC = () => {
                     </button>
                     <button
                       type="button"
-                      className={`tier-pill open-cell ${tab === 'scaling' ? 'active' : ''}`}
+                      className={`tier-pill open-cell ${tab === 'scaling' && hashParams.get('sub') === 't2' ? 'active' : ''}`}
+                      onClick={() => navigateTab('scaling', 'sub=t2')}
+                    >
+                      {t(lang, 'tierT2')}
+                    </button>
+                    <button
+                      type="button"
+                      className={`tier-pill open-cell ${tab === 'scaling' && hashParams.get('sub') !== 't2' ? 'active' : ''}`}
                       onClick={() => navigateTab('scaling', 'sub=t3')}
                     >
                       {t(lang, 'tierT3')}
@@ -488,7 +538,9 @@ export const App: React.FC = () => {
                     scalingScope={benchmark.scaling?.scope}
                     mup={benchmark.mup}
                     systems={benchmark.systems}
+                    t2={t2Manifest}
                     t3={t3}
+                    kernelCapabilities={kernelCapabilities}
                     presets={atlas.presets}
                     composerPreset={composerPreset}
                     initialSubTab={
@@ -496,9 +548,11 @@ export const App: React.FC = () => {
                         ? 'systems'
                         : hashParams.get('sub') === 'composer'
                           ? 'composer'
-                          : hashParams.get('sub') === 't3'
-                            ? 't3'
-                            : undefined
+                          : hashParams.get('sub') === 't2'
+                            ? 't2'
+                            : hashParams.get('sub') === 't3'
+                              ? 't3'
+                              : undefined
                     }
                     lang={lang}
                     onNavigateContribute={(cellId) =>
@@ -587,6 +641,14 @@ export const App: React.FC = () => {
               lang={lang}
               onClose={() => setSelectedCard(null)}
               onOpenDrawer={openDrawerByName}
+            />
+            }
+            {receiptOpen && <AutopilotReceiptModal
+              open={receiptOpen}
+              atlas={atlas}
+              benchmark={benchmark}
+              lang={lang}
+              onClose={() => setReceiptOpen(false)}
             />
             }
             </Suspense>

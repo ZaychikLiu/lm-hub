@@ -15,7 +15,7 @@ python3 -m lmhub dlm-demo --fast
 
 ## RLVR Train–Infer Parity (`lmhub/rl/{algorithms,trainer}.py`)
 
-Supports **10 verifiable-reward policy optimization formulations**: `grpo`, `dapo`, `reinforce_pp`, `rloo`, `maxrl`, `gspo`, `cispo`, `sapo`, `reinforce_zero`, and `vimco`, plus token-level Importance Sampling (`TIS`), mismatch noise injection (`--mismatch-noise`), `opo_length_weighted_baseline`, and `length_penalty_reward`.
+Supports verifiable-reward & preference policy optimization: `grpo`, `dapo`, `reinforce_pp`, `rloo`, `maxrl`, `gspo`, `cispo`, `sapo`, `reinforce_zero`, `vimco`, `opo_loss`, `decoupled_gae`, `dpo_loss`, `simpo_loss`, `orpo_loss`, and `implicit_prm_loss`, plus token-level Importance Sampling (`TIS`), mismatch noise injection (`--mismatch-noise`), `opo_length_weighted_baseline`, and `length_penalty_reward`.
 
 ```bash
 python3 -m lmhub rl-demo --algorithm grpo --mismatch-noise 0.6
@@ -23,5 +23,5 @@ python3 -m lmhub rl-demo --algorithm grpo --mismatch-noise 0.6
 
 ## Post-Training & Inference Utilities
 
-- **Post-Training (`lmhub/posttrain/peft_distill_merge.py`)**: low-rank & orthogonal PEFT (`LoRA`, `NoRA`, `PISSA`, `OFT`), on-policy distillation (`OPD`), and WSM checkpoint merging.
-- **Inference (`lmhub/inference/decoding.py`)**: speculative verification, Jacobi parallel decoding, and tree-based verification helpers wired cleanly into `python3 -m lmhub generate`.
+- **Post-Training (`lmhub/posttrain/peft_distill_merge.py`)**: low-rank & orthogonal PEFT (`LoRA`, `rsLoRA`, `DoRA`, `LoRA+`, `NoRA`, `PISSA`, `OFT`), distillation (`OPD`, `sampled_opd_advantage_loss`, `generalized_jsd_loss`, `tail_sft_loss`), and WSM checkpoint merging (`lmhub merge-checkpoints`).
+- **Inference (`lmhub/inference/decoding.py`)**: `Eagle3DraftHead` TTT unroll + `tree_speculative_verify`, `BoundedPrefixCacheSimulator`, Jacobi parallel decoding, and verification helpers wired into `python3 -m lmhub generate`.

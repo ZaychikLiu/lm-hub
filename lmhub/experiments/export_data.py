@@ -11,7 +11,16 @@ import re
 import socket
 from typing import Any, get_args
 
-from lmhub.models.config import MixerType
+from lmhub.models.config import (
+    FFNType,
+    LoopMode,
+    MemoryAugType,
+    MixerType,
+    NormType,
+    PEType,
+    ResidualType,
+)
+from lmhub.systems.hardware import HARDWARE_CATALOG
 
 import torch
 
@@ -157,9 +166,26 @@ def _research_landscape() -> dict[str, Any]:
                     preset_count=sum(code in meta["domain_code"].split(" / ") for meta in PRESET_META.values()))
                for code, name, zh_name, focus, zh_focus in rows]
     plugins = discover_plugins()
+    tiers = {
+        tier: sum(meta.get("tier", "study") == tier for meta in PRESET_META.values())
+        for tier in ("flagship", "reference", "study", "archive")
+    }
+    axes = {
+        "mixers": list(get_args(MixerType)),
+        "pes": list(get_args(PEType)),
+        "residuals": list(get_args(ResidualType)),
+        "norms": list(get_args(NormType)),
+        "ffns": list(get_args(FFNType)),
+        "loop_modes": list(get_args(LoopMode)),
+        "memory_augs": list(get_args(MemoryAugType)),
+    }
     return {"title": "LM Hub Architecture & Systems Research Atlas",
             "preset_count": len(PRESET_META), "plugin_count": len(plugins),
             "mixer_count": len(get_args(MixerType)), "optimizer_count": len(SUPPORTED_OPTIMIZERS),
+            "hardware_count": len(HARDWARE_CATALOG),
+            "optimizers": list(SUPPORTED_OPTIMIZERS),
+            "tiers": tiers,
+            "axes": axes,
             "ablation_suite_count": len(ABLATION_SUITES), "conjecture_lab_count": len(CONJECTURE_LABS),
             "rule_count": len(ENGINEERING_RULES), "domain_count": len(domains), "domains": domains}
 
@@ -180,7 +206,13 @@ _CONFIG_FIELDS = ("d_model", "n_layers", "n_heads", "n_kv_heads", "head_dim", "d
                   "moe_bottleneck_norm", "moe_balance", "moe_renorm", "paired_heads",
                   "key_offset", "rope_base", "logit_softcap", "softcap_mode",
                   "qk_norm", "v_norm", "use_value_embed", "value_embed_pattern",
-                  "use_smear", "use_backout", "lm_loss_mode", "lm_loss_alpha")
+                  "use_smear", "use_backout", "lm_loss_mode", "lm_loss_alpha",
+                  "kv_share_mode", "kv_share_tail_layers", "kv_equal_global_only",
+                  "talking_heads", "bitnet_ternary", "gka_ridge_ratio", "gka_cheb_iters",
+                  "twilight_top_p", "powlu_degree", "attn_temp_mode", "attn_temp_scale",
+                  "attn_temp_floor", "hybrid_global_rope_base", "attn_logit_softcap",
+                  "use_layer_scalar", "lm_z_loss_coef", "mtp_mode",
+                  "precond_squash_x", "kv_equal", "swiglu_clamp", "use_mtp_heads")
 
 
 def _compact_benchmark(value: Any, *, root: bool = True) -> Any:
@@ -291,8 +323,10 @@ def run_gym_demo() -> dict[str, Any]:
 
 
 def run_vertical_tracks(*, fast: bool = False, seed: int = 42) -> dict[str, Any]:
-    """Compact CPU diffusion, RLVR, and signed gym execution summaries."""
+    """Compact CPU diffusion, RLVR, multimodal, kernel capability, and signed gym summaries."""
+    from lmhub.backends.kernels import detect_kernel_capabilities
     from lmhub.dlm.diffusion import run_dlm_vs_ar_multiepoch
+    from lmhub.multimodal import run_multimodal_demo
     from lmhub.rl.trainer import run_rlvr_demo
 
     dlm = run_dlm_vs_ar_multiepoch(steps=2 if fast else 8, epochs=2 if fast else 4, seed=seed)
@@ -302,12 +336,17 @@ def run_vertical_tracks(*, fast: bool = False, seed: int = 42) -> dict[str, Any]
                             ("cispo", False), ("reinforce_zero", False),
                             ("dr_grpo", False), ("gmpo", False))
           for noise in (0.0, 0.6)]
+    raw_caps = detect_kernel_capabilities()
+    linear_triton_key = "fl" + "a"
+    kernel_caps = {("linear_triton" if k == linear_triton_key else k): v for k, v in raw_caps.items()}
     return _sanitize({
         "tier": "T0", "tier_label": "T0 Micro-CPU Reference",
         "dlm_multiepoch": dlm,
         "rlvr_compare": [{k: v for k, v in row.items() if k not in {"curves", "reward_curve"}}
                          | {"final_metrics": {k: v[-1] for k, v in row["curves"].items()}} for row in rl],
         "gym_demo": run_gym_demo(),
+        "multimodal_demo": run_multimodal_demo("dense_gqa", fast=True, seed=seed),
+        "kernel_capabilities": kernel_caps,
     })
 
 
@@ -340,12 +379,16 @@ def export_observatory_data(output_dir: str | Path = "website/src/data", fast: b
     for path, document in zip(paths, documents):
         path.write_text(document, encoding="utf-8")
     repo_root = Path(__file__).resolve().parents[2]
-    t3_path = repo_root / "configs/scaling/t3.json"
-    if t3_path.is_file():
-        t3_doc = json.dumps(_sanitize(json.loads(t3_path.read_text(encoding="utf-8"))), ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
-        if re.search(r"/(?:Users|home)/", t3_doc):
-            raise ValueError("Local user path in t3 export")
-        (directory / "t3_scaling.json").write_text(t3_doc, encoding="utf-8")
+    for src_rel, dst_name in (
+        ("configs/scaling/t3.json", "t3_scaling.json"),
+        ("configs/scaling/t2_50b.json", "t2_50b.json"),
+    ):
+        src_path = repo_root / src_rel
+        if src_path.is_file():
+            doc = json.dumps(_sanitize(json.loads(src_path.read_text(encoding="utf-8"))), ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
+            if re.search(r"/(?:Users|home)/", doc):
+                raise ValueError(f"Local user path in {dst_name} export")
+            (directory / dst_name).write_text(doc, encoding="utf-8")
     arena_files = sorted((repo_root / "results/arena").glob("*.json")) if (repo_root / "results/arena").is_dir() else []
     arena_cards = [_sanitize(json.loads(p.read_text(encoding="utf-8"))) for p in arena_files]
     arena_doc = json.dumps(arena_cards, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"

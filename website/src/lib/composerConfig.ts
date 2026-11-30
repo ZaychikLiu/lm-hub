@@ -6,6 +6,11 @@ export const CONFIG_MODE_DEFAULTS = {
   value_embed_pattern: 'all', situ_beta1: 4, situ_beta2: 25,
   moe_bottleneck_norm: false, moe_renorm: true, logit_softcap: 0,
   use_value_embed: false, use_smear: false, use_backout: false,
+  kv_share_mode: 'none', kv_share_tail_layers: 0, kv_equal_global_only: false,
+  talking_heads: false, bitnet_ternary: false, powlu_degree: 3,
+  attn_temp_mode: 'none', attn_temp_scale: 0.1, attn_temp_floor: 8192,
+  hybrid_global_rope_base: 0, use_layer_scalar: false, lm_z_loss_coef: 0,
+  mtp_mode: 'parallel_linear',
 } as const;
 
 /** Keep mode-dependent controls valid when changing a composer axis. */
@@ -17,11 +22,17 @@ export function normalizeComposerConfig(cfg: ComposerConfig): ComposerConfig {
   if (next.lm_loss_mode === 'cross_entropy') next.lm_loss_alpha = 1.5;
   if (next.mixer !== 'stable_gdn2') next.stable_gdn2_mode = 'symmetric';
   if ((next.n_heads ?? 4) % 2) next.paired_heads = false;
+  if ((next.n_layers ?? 4) < 2) next.kv_share_mode = 'none';
   if (!next.use_value_embed) next.value_embed_pattern = 'all';
   if (next.ffn !== 'latent_moe') next.moe_bottleneck_norm = false;
   if (next.ffn !== 'latent_moe' && next.ffn !== 'moe') next.moe_renorm = true;
   if (!(next.situ_beta1 > 0 && Number.isFinite(next.situ_beta1))) next.situ_beta1 = 4;
   if (!(next.situ_beta2 > 0 && Number.isFinite(next.situ_beta2))) next.situ_beta2 = 25;
+  if (!(next.powlu_degree >= 2 && Number.isFinite(next.powlu_degree))) next.powlu_degree = 3;
+  next.powlu_degree = Math.max(2, Math.floor(next.powlu_degree));
+  if (!(next.attn_temp_scale >= 0 && Number.isFinite(next.attn_temp_scale))) next.attn_temp_scale = 0.1;
+  if (!(next.attn_temp_floor > 0 && Number.isFinite(next.attn_temp_floor))) next.attn_temp_floor = 8192;
+  if (!(next.lm_z_loss_coef >= 0 && Number.isFinite(next.lm_z_loss_coef))) next.lm_z_loss_coef = 0;
   return next;
 }
 
@@ -44,4 +55,5 @@ export const COMPOSER_OPTIMIZERS = [
   'sso_hybrid', 'galore_hybrid', 'lion', 'schedule_free', 'contra_soft_muon',
   'transport_muon', 'muonr_hybrid', 'polar_adamw', 'scion_hybrid', 'echelon_hybrid',
   'adam_atan2', 'muon_clip', 'cautious_muon', 'ademamix',
+  'psgd_kron', 'shampoo_hybrid', 'polar_express_hybrid', 'newton_muon',
 ] as const;

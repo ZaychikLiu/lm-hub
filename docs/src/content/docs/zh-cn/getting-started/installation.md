@@ -3,7 +3,7 @@ title: 安装与环境配置
 description: 在 CPU 开发机、GPU DDP/FSDP2、TPU XLA 及 Web 观测台环境中安装 LM Hub。
 ---
 
-LM Hub 0.2.0 支持 **Python 3.10–3.13**，前端观测台与文档站点构建需要 **Node.js 22.13+**。
+LM Hub 0.5.0 支持 **Python 3.10–3.13**，前端观测台与文档站点构建需要 **Node.js 22.13+**。
 
 ## 基础 CPU 安装
 

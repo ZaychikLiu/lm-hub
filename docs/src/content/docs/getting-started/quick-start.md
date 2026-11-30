@@ -3,27 +3,30 @@ title: Quick Start
 description: Audit costs, check chunk/recurrent parity, run resumable training, inspect verification labs, and export the Observatory.
 ---
 
-## 1. Cost Audits, Calibration & Parity
+## 1. Cost Audits, Diff, Doctor & Parity
 
 ```bash
 python3 -m lmhub list
-python3 -m lmhub audit --preset hybrid_kda_mla_3_1
+python3 -m lmhub audit --preset kda
+python3 -m lmhub diff dense_gqa mla
+python3 -m lmhub doctor --preset dense_gqa
 python3 -m lmhub calibrate --preset moe_aux_free --anchor dense_gqa --tol 0.01
 python3 -m lmhub parity --preset stable_gdn2
+python3 -m lmhub new-method my_method --family others --hook mixer --out-dir lmhub/methods --with-test
 python3 -m lmhub plugins --audit
 ```
 
 ## 2. Deterministic Micro Benchmarks, Ablations & Labs
 
 ```bash
-# 36 CPU-verifiable hypothesis labs
+# 42 CPU-verifiable hypothesis labs
 python3 -m lmhub conjectures --all --fast
-python3 -m lmhub conjectures --lab stable_gdn2_sqrt_t_bound
+python3 -m lmhub conjectures --lab polar_express_vs_ns_and_psgd_shampoo
 
 # 14 single-axis controlled ablation suites
 python3 -m lmhub ablate --suite residual_highways --fast
 
-# Complete T0 benchmark suite
+# Complete T0 benchmark suite (65 default IsoFLOP presets)
 python3 -m lmhub bench --fast --out results/bench.json
 ```
 

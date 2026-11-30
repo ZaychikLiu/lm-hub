@@ -3,7 +3,7 @@ title: Installation
 description: Install LM Hub for CPU development, GPU DDP/FSDP2 training, TPU XLA, and the web Observatory.
 ---
 
-LM Hub 0.2.0 supports **Python 3.10–3.13** and **Node.js 22.13+** (for building the Observatory and documentation site).
+LM Hub 0.5.0 supports **Python 3.10–3.13** and **Node.js 22.13+** (for building the Observatory and documentation site).
 
 ## Core CPU Installation
 

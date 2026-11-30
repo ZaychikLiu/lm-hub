@@ -26,9 +26,9 @@ def tiny_preset(name):
 
 
 def test_registry_has_all_canonical_presets():
-    assert len(PRESETS) == 212
+    assert len(PRESETS) == 244
     from lmhub.experiments.runner import DEFAULT_PRESETS
-    assert len(DEFAULT_PRESETS) == len(set(DEFAULT_PRESETS)) == 55
+    assert len(DEFAULT_PRESETS) == len(set(DEFAULT_PRESETS)) == 65
     assert set(DEFAULT_PRESETS) <= PRESETS.keys()
     original = {
         'dense_gqa', 'dense_mha', 'gdn', 'kda', 'deltanet', 'gla', 'mamba2',
@@ -130,6 +130,12 @@ def test_config_file_roundtrip(path):
         manifest = json.loads(path.read_text())
         assert manifest['schema'] == 'lmhub-t3-scaling-v1'
         assert len(manifest['cells']) == 16
+        assert json.loads(json.dumps(manifest, allow_nan=False)) == manifest
+        return
+    if (path.parent.name, path.name) == ('scaling', 't2_50b.json'):
+        manifest = json.loads(path.read_text())
+        assert manifest['schema'] == 'lmhub-t2-50b-v1'
+        assert len(manifest['cells']) == 10
         assert json.loads(json.dumps(manifest, allow_nan=False)) == manifest
         return
     config = LMConfig.from_dict(json.loads(path.read_text()))

@@ -11,9 +11,7 @@ All `roofline`, `kv_wall`, `prefill_crossover`, `pd_disaggregation`, `speculativ
 
 ## Hardware Catalog (`lmhub/systems/hardware.py`)
 
-The hardware catalog supplies accelerator specification profiles:
-
-`a100_80gb` · `h100_sxm` · `h200_sxm` · `b200_sxm` · `gb200_nvl72` · `gb300_nvl144` · `h20_96gb` · `rtx_5090` · `apple_m4_max` · `apple_m3_ultra`
+The hardware catalog supplies **16 accelerator specification profiles**, including `a100_80gb`, `h100_sxm`, `h200_sxm`, `b200_sxm`, `gb200_nvl72`, `gb300_nvl144`, `vera_rubin_nvl72` (`announced_spec`), `tpu_v7_ironwood` (`announced_spec`), `h20_96gb`, `rtx_5090`, `apple_m4_max`, and `apple_m3_ultra`.
 
 ## KV Cache Wall & Crossovers (`lmhub/systems/kv_cache.py`)
 
@@ -23,7 +21,12 @@ Compares KV and recurrent-state layout families (`mha`, `gqa`, `mqa`, `mla`, `gv
 - `7B` companion sweep runs on `h100_sxm` (`80 GB` HBM, `14 GB` weights).
 - Exact equality crossover lengths (`equal_seq_len`) compute the exact context where FP32 recurrent matrix state becomes smaller than BF16 KV cache.
 
-## Speculative Decoding, P/D & 3D+ Parallelism
+## Speculative Decoding, P/D, CP/EP & Chunked Goodput
+
+- `compare_cp_strategies(...)` models `ring`, `zigzag_ring`, `ulysses`, `usp_2d`, and `lasp2_linear` state exchange across context parallelism degrees.
+- `analyze_ep_alltoall_roofline(...)` models expert-parallel dispatch/combine bandwidth vs DeepEP overlap compute.
+- `simulate_chunked_goodput(...)` compares colocated Sarathi chunked prefill against P/D disaggregation (`pd_disagg=True`) under TTFT/TPOT SLOs.
+- `BoundedPrefixCacheSimulator` tracks HBM/DRAM eviction, TTL expiry, and SSM state checkpoint recompute tradeoffs alongside `Eagle3DraftHead` and `tree_speculative_verify`.
 
 ```bash
 python3 -m lmhub roofline --hw b200_sxm --arch mla --seq-len 32768 --params-total 70 --params-active 70

@@ -47,6 +47,11 @@ def newton_schulz_5(G: Tensor, steps: int = 5, mode: str = "polar_express", eps:
         return X.mT if transposed else X
 
 
+def polar_express_msign(G: Tensor, steps: int = 5, eps: float = 1e-7) -> Tensor:
+    """Compute approximate matrix sign via Polar Express minimax polynomials."""
+    return newton_schulz_5(G, steps=steps, mode="polar_express", eps=eps)
+
+
 class Muon(torch.optim.Optimizer):
     """Momentum polar updates; optional NorMuon row-wise second moments."""
     def __init__(self, params: Iterable, lr: float = 1e-3, momentum: float = 0.95,
@@ -361,6 +366,16 @@ class HyperballOptimizer(torch.optim.Optimizer):
         return loss
 
 
+def _unwrap_weight(module):
+    """Return the underlying Parameter for a possibly parametrized module."""
+    if module is None:
+        return None
+    param_list = getattr(getattr(module, "parametrizations", None), "weight", None)
+    if param_list is not None and hasattr(param_list, "original"):
+        return param_list.original
+    return getattr(module, "weight", module)
+
+
 @torch.no_grad()
 def apply_qk_clip(model: nn.Module, max_logits_by_layer: dict[int, float], tau: float = 100.0) -> int:
     """Scale separate Q/K projection weights once per layer exceeding tau."""
@@ -379,13 +394,13 @@ def apply_qk_clip(model: nn.Module, max_logits_by_layer: dict[int, float], tau: 
         for module in layers[index].modules():
             for qname, kname in (("q_proj", "k_proj"), ("W_q", "W_k"), ("wq", "wk")):
                 q, k = getattr(module, qname, None), getattr(module, kname, None)
-                qw, kw = getattr(q, "weight", q), getattr(k, "weight", k)
+                qw, kw = _unwrap_weight(q), _unwrap_weight(k)
                 if isinstance(qw, Tensor) and isinstance(kw, Tensor):
                     targets = [qw, kw]
                     for norm_name in ("q_norm", "k_norm"):
                         norm_mod = getattr(module, norm_name, None)
                         if norm_mod is not None and not isinstance(norm_mod, nn.Identity):
-                            nw = getattr(norm_mod, "weight", None)
+                            nw = _unwrap_weight(norm_mod)
                             if not isinstance(nw, Tensor):
                                 raise ValueError("Cannot apply QK-clip to parameter-free normalized Q/K projections")
                             targets.append(nw)
@@ -458,10 +473,13 @@ def apply_mclip(model: nn.Module, tau: float = 10.0) -> int:
         raise ValueError("tau must be finite and positive")
     seen, count = set(), 0
     for module in model.modules():
-        if not isinstance(module, nn.Linear) or id(module.weight) in seen:
+        if not isinstance(module, nn.Linear):
             continue
-        seen.add(id(module.weight))
-        w = module.weight.float()
+        param = _unwrap_weight(module)
+        if not isinstance(param, Tensor) or id(param) in seen:
+            continue
+        seen.add(id(param))
+        w = param.float()
         if not torch.isfinite(w).all():
             raise ValueError("Cannot clip nonfinite weights")
         generator = torch.Generator(device='cpu').manual_seed(1729)
@@ -471,7 +489,7 @@ def apply_mclip(model: nn.Module, tau: float = 10.0) -> int:
             v = v / v.norm().clamp_min(1e-30)
         sigma = (w @ v).norm()
         if sigma > tau:
-            module.weight.mul_(tau / sigma)
+            param.mul_(tau / sigma)
             count += 1
     return count
 
@@ -963,11 +981,215 @@ class MuonClip(HybridOptimizer):
         self._bounds.clear()
 
 
+def _apply_muon_scaled_update(
+    p: Tensor, direction: Tensor, lr: float, weight_decay: float,
+    scale_mode: str, eps: float, *, normalize: bool = True,
+) -> None:
+    """Apply decoupled weight decay and Moonlight/spectral-muP scaled matrix step."""
+    m, n = direction.shape
+    if normalize:
+        d_norm = direction.norm()
+        update = (direction / d_norm.clamp_min(eps)) * math.sqrt(min(m, n)) if d_norm > 0 else torch.zeros_like(direction)
+    else:
+        update = direction
+    scale = 0.2 * math.sqrt(max(m, n)) if scale_mode == "moonlight" else math.sqrt(max(1.0, m / n))
+    p.mul_(1.0 - lr * weight_decay)
+    p.add_(update.to(p.dtype), alpha=-lr * scale)
+
+
+class PSGDKron(torch.optim.Optimizer):
+    """Kronecker-factored Preconditioned SGD on 2D matrices with diagonal fallback."""
+    def __init__(self, params: Iterable, lr: float = 1e-3, momentum: float = 0.9,
+                 lr_q: float = 0.05, weight_decay: float = 0.01, eps: float = 1e-8,
+                 max_kron_dim: int = 1024, beta2: float = 0.999,
+                 scale_mode: str = "moonlight"):
+        if (not all(math.isfinite(x) for x in (lr, weight_decay, lr_q, eps, momentum, beta2))
+                or lr < 0 or weight_decay < 0 or lr_q <= 0 or eps <= 0
+                or not 0 <= momentum < 1 or not 0 <= beta2 < 1
+                or isinstance(max_kron_dim, bool) or not isinstance(max_kron_dim, int) or max_kron_dim < 1
+                or scale_mode not in ("moonlight", "spectral_mup")):
+            raise ValueError("Invalid PSGDKron hyperparameters")
+        super().__init__(params, dict(lr=lr, momentum=momentum, lr_q=lr_q,
+                                    weight_decay=weight_decay, eps=eps,
+                                    max_kron_dim=max_kron_dim, beta2=beta2,
+                                    scale_mode=scale_mode))
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+        for group in self.param_groups:
+            for p in group["params"]:
+                if p.grad is None or p.numel() == 0:
+                    continue
+                if p.ndim != 2 or p.grad.is_sparse:
+                    raise ValueError("PSGDKron requires dense 2D matrix gradients")
+                with torch.autocast(device_type=p.device.type, enabled=False):
+                    g, state = p.grad.float(), self.state[p]
+                    for key, value in list(state.items()):
+                        if isinstance(value, Tensor) and value.is_floating_point():
+                            state[key] = value.float()
+                    m, n = g.shape
+                    buf = state.setdefault("momentum_buffer", torch.zeros_like(g)).float()
+                    buf.lerp_(g, 1.0 - group["momentum"])
+                    if max(m, n) <= group["max_kron_dim"]:
+                        q_l = state.setdefault("Q_L", torch.eye(m, device=g.device, dtype=torch.float32)).float()
+                        q_r = state.setdefault("Q_R", torch.eye(n, device=g.device, dtype=torch.float32)).float()
+                        u = q_l @ buf @ q_r.T
+                        if u.norm() > 0:
+                            eye_m = torch.eye(m, device=g.device, dtype=torch.float32)
+                            eye_n = torch.eye(n, device=g.device, dtype=torch.float32)
+                            step_l = (u @ u.T - eye_m) @ q_l
+                            norm_l = step_l.norm().clamp_min(1.0)
+                            q_l.sub_(step_l, alpha=group["lr_q"] / norm_l)
+                            step_r = (u.T @ u - eye_n) @ q_r
+                            norm_r = step_r.norm().clamp_min(1.0)
+                            q_r.sub_(step_r, alpha=group["lr_q"] / norm_r)
+                            # Clip factor norms against long-horizon drift.
+                            for q_mat, dim in ((q_l, m), (q_r, n)):
+                                cap = 1e3 * math.sqrt(dim)
+                                q_norm = q_mat.norm()
+                                if q_norm > cap:
+                                    q_mat.mul_(cap / q_norm)
+                        direction = q_l.T @ u @ q_r
+                    else:
+                        v = state.setdefault("exp_avg_sq", torch.zeros_like(g)).float()
+                        v.lerp_(g.square(), 1.0 - group["beta2"])
+                        direction = buf / (v.sqrt() + group["eps"])
+                    _apply_muon_scaled_update(
+                        p, direction, group["lr"], group["weight_decay"],
+                        group["scale_mode"], group["eps"], normalize=True,
+                    )
+        return loss
+
+
+def _inv_fourth_root(mat: Tensor, eps: float) -> Tensor:
+    """Compute FP64 inverse fourth root of a symmetric PSD matrix, MPS-safe."""
+    source = mat.cpu() if mat.device.type == "mps" else mat
+    eye = torch.eye(source.shape[0], device=source.device, dtype=torch.float64)
+    sym = 0.5 * (source.double() + source.double().T) + eps * eye
+    evals, evecs = torch.linalg.eigh(sym)
+    inv_quarter = evals.clamp_min(eps).pow(-0.25)
+    return ((evecs * inv_quarter) @ evecs.T).to(device=mat.device, dtype=torch.float32)
+
+
+class Shampoo(torch.optim.Optimizer):
+    """Kronecker second-moment preconditioning via FP64 inverse fourth roots."""
+    def __init__(self, params: Iterable, lr: float = 1e-3, momentum: float = 0.9,
+                 beta2: float = 0.99, eps: float = 1e-6, weight_decay: float = 0.01,
+                 max_kron_dim: int = 1024, precondition_frequency: int = 1,
+                 scale_mode: str = "moonlight"):
+        if (not all(math.isfinite(x) for x in (lr, weight_decay, eps, momentum, beta2))
+                or lr < 0 or weight_decay < 0 or eps <= 0
+                or not 0 <= momentum < 1 or not 0 <= beta2 < 1
+                or isinstance(max_kron_dim, bool) or not isinstance(max_kron_dim, int) or max_kron_dim < 1
+                or isinstance(precondition_frequency, bool) or not isinstance(precondition_frequency, int) or precondition_frequency < 1
+                or scale_mode not in ("moonlight", "spectral_mup")):
+            raise ValueError("Invalid Shampoo hyperparameters")
+        super().__init__(params, dict(lr=lr, momentum=momentum, beta2=beta2, eps=eps,
+                                    weight_decay=weight_decay, max_kron_dim=max_kron_dim,
+                                    precondition_frequency=precondition_frequency,
+                                    scale_mode=scale_mode))
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+        for group in self.param_groups:
+            for p in group["params"]:
+                if p.grad is None or p.numel() == 0:
+                    continue
+                if p.ndim != 2 or p.grad.is_sparse:
+                    raise ValueError("Shampoo requires dense 2D matrix gradients")
+                with torch.autocast(device_type=p.device.type, enabled=False):
+                    g, state = p.grad.float(), self.state[p]
+                    for key, value in list(state.items()):
+                        if isinstance(value, Tensor) and value.is_floating_point():
+                            state[key] = value.float()
+                    state["step"] = state.get("step", 0) + 1
+                    m, n = g.shape
+                    buf = state.setdefault("momentum_buffer", torch.zeros_like(g)).float()
+                    buf.lerp_(g, 1.0 - group["momentum"])
+                    if max(m, n) <= group["max_kron_dim"]:
+                        left = state.setdefault("left_cov", torch.zeros((m, m), device=g.device, dtype=torch.float32)).float()
+                        right = state.setdefault("right_cov", torch.zeros((n, n), device=g.device, dtype=torch.float32)).float()
+                        left.lerp_(g @ g.T, 1.0 - group["beta2"])
+                        right.lerp_(g.T @ g, 1.0 - group["beta2"])
+                        if "left_inv4" not in state or (state["step"] - 1) % group["precondition_frequency"] == 0:
+                            state["left_inv4"] = _inv_fourth_root(left, group["eps"])
+                            state["right_inv4"] = _inv_fourth_root(right, group["eps"])
+                        direction = state["left_inv4"] @ buf @ state["right_inv4"]
+                    else:
+                        v = state.setdefault("exp_avg_sq", torch.zeros_like(g)).float()
+                        v.lerp_(g.square(), 1.0 - group["beta2"])
+                        direction = buf / (v.sqrt() + group["eps"])
+                    _apply_muon_scaled_update(
+                        p, direction, group["lr"], group["weight_decay"],
+                        group["scale_mode"], group["eps"], normalize=True,
+                    )
+        return loss
+
+
+class NewtonMuon(torch.optim.Optimizer):
+    """Elementwise Adam-preconditioned gradient orthogonalized via Polar Express."""
+    def __init__(self, params: Iterable, lr: float = 1e-3,
+                 betas: tuple[float, float] = (0.95, 0.999), eps: float = 1e-8,
+                 weight_decay: float = 0.01, ns_steps: int = 5,
+                 ns_mode: str = "polar_express", scale_mode: str = "moonlight"):
+        if (not all(math.isfinite(x) for x in (lr, weight_decay, eps))
+                or lr < 0 or weight_decay < 0 or eps <= 0
+                or len(betas) != 2 or not all(0 <= b < 1 for b in betas)
+                or ns_steps < 1 or ns_mode not in ("quintic", "polar_express")
+                or scale_mode not in ("moonlight", "spectral_mup")):
+            raise ValueError("Invalid NewtonMuon hyperparameters")
+        super().__init__(params, dict(lr=lr, betas=betas, eps=eps,
+                                    weight_decay=weight_decay, ns_steps=ns_steps,
+                                    ns_mode=ns_mode, scale_mode=scale_mode))
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+        for group in self.param_groups:
+            b1, b2 = group["betas"]
+            for p in group["params"]:
+                if p.grad is None or p.numel() == 0:
+                    continue
+                if p.ndim != 2 or p.grad.is_sparse:
+                    raise ValueError("NewtonMuon requires dense 2D matrix gradients")
+                with torch.autocast(device_type=p.device.type, enabled=False):
+                    g, state = p.grad.float(), self.state[p]
+                    for key, value in list(state.items()):
+                        if isinstance(value, Tensor) and value.is_floating_point():
+                            state[key] = value.float()
+                    state["step"] = state.get("step", 0) + 1
+                    m_buf = state.setdefault("exp_avg", torch.zeros_like(g)).float()
+                    v_buf = state.setdefault("exp_avg_sq", torch.zeros_like(g)).float()
+                    m_buf.lerp_(g, 1.0 - b1)
+                    v_buf.lerp_(g.square(), 1.0 - b2)
+                    m_hat = m_buf / (1.0 - b1 ** state["step"])
+                    v_hat = v_buf / (1.0 - b2 ** state["step"])
+                    precond = m_hat / (v_hat.sqrt() + group["eps"])
+                    update = newton_schulz_5(precond, steps=group["ns_steps"], mode=group["ns_mode"])
+                    _apply_muon_scaled_update(
+                        p, update, group["lr"], group["weight_decay"],
+                        group["scale_mode"], group["eps"], normalize=False,
+                    )
+        return loss
+
+
 SUPPORTED_OPTIMIZERS = ("adamw", "muon_hybrid", "normuon_hybrid", "anvil_hybrid", "streaming_muon", "cautious_adamw", "hyperball_hybrid",
                  "soap_hybrid", "dion_hybrid", "mars_hybrid", "sso_hybrid",
                  "galore_hybrid", "lion", "schedule_free", "contra_soft_muon",
                  "transport_muon", "muonr_hybrid", "polar_adamw", "scion_hybrid",
-                 "echelon_hybrid", "adam_atan2", "muon_clip", "cautious_muon", "ademamix")
+                 "echelon_hybrid", "adam_atan2", "muon_clip", "cautious_muon", "ademamix",
+                 "psgd_kron", "shampoo_hybrid", "polar_express_hybrid", "newton_muon")
 
 
 def build_optimizer(model, name="muon_hybrid", lr=1e-3, weight_decay=0.01, group_mode="matrix", **kwargs):
@@ -1012,13 +1234,15 @@ def build_optimizer(model, name="muon_hybrid", lr=1e-3, weight_decay=0.01, group
         matrix, layout = _matrix_group_layout(model, matrix, group_mode)
     if matrix:
         if name in {"contra_soft_muon", "transport_muon", "muonr_hybrid", "polar_adamw",
-                    "scion_hybrid", "echelon_hybrid", "adam_atan2", "anvil_hybrid", "streaming_muon"}:
+                    "scion_hybrid", "echelon_hybrid", "adam_atan2", "anvil_hybrid", "streaming_muon",
+                    "psgd_kron", "shampoo_hybrid", "newton_muon"}:
             import inspect
             cls = {"contra_soft_muon": ScheduledMuon, "transport_muon": TransportMuon,
                    "muonr_hybrid": MuonR, "polar_adamw": PolarAdamW,
                    "scion_hybrid": Scion, "echelon_hybrid": Echelon,
                    "adam_atan2": AdamAtan2, "anvil_hybrid": Anvil,
-                   "streaming_muon": StreamingMuon}[name]
+                   "streaming_muon": StreamingMuon, "psgd_kron": PSGDKron,
+                   "shampoo_hybrid": Shampoo, "newton_muon": NewtonMuon}[name]
             allowed = set(inspect.signature(cls.__init__).parameters) - {"self", "params", "lr", "weight_decay"}
             selected = {k: v for k, v in kwargs.items() if k in allowed}
             decay = 0. if name in {"muonr_hybrid", "scion_hybrid"} else weight_decay
@@ -1040,6 +1264,11 @@ def build_optimizer(model, name="muon_hybrid", lr=1e-3, weight_decay=0.01, group
             allowed = set(inspect.signature(cls.__init__).parameters) - {"self", "params", "lr", "weight_decay"}
             selected = {k: v for k, v in kwargs.items() if k in allowed}
             optimizers.append(cls(matrix, lr=lr, weight_decay=0. if name == "sso_hybrid" else weight_decay, **selected))
+        elif name == "polar_express_hybrid":
+            selected = {k: v for k, v in kwargs.items() if k in {"momentum", "nesterov", "ns_steps", "ns_mode", "scale_mode", "eps"}}
+            selected.setdefault("ns_mode", "polar_express")
+            selected.setdefault("ns_steps", 5)
+            optimizers.append(Muon(matrix, lr=lr, weight_decay=weight_decay, **selected))
         else:
             selected = {k: v for k, v in kwargs.items() if k in {"momentum", "nesterov", "ns_steps", "ns_mode", "scale_mode", "row_beta", "eps"}}
             cls = CautiousMuon if name == "cautious_muon" else Muon
@@ -1413,7 +1642,7 @@ def _matrix_group_layout(model, matrix, mode):
         proxies.append(proxy)
     for module in model.modules():
         for qname, kname, vname in (("q_proj", "k_proj", "v_proj"), ("W_q", "W_k", "W_v"), ("wq", "wk", "wv")):
-            weights = [getattr(getattr(module, name, None), 'weight', None) for name in (qname, kname, vname)]
+            weights = [_unwrap_weight(getattr(module, name, None)) for name in (qname, kname, vname)]
             if mode == 'joint_qk':
                 q, k = weights[:2]
                 if all(isinstance(p, Tensor) and id(p) in eligible and id(p) not in used for p in (q, k)):

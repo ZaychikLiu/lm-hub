@@ -242,7 +242,7 @@ def test_dual_cache_matches_same_kv_attention(mode):
 def test_hardware_and_eagle3_analytical_contract():
     from lmhub.systems.hardware import HARDWARE_CATALOG
     from lmhub.systems.serving import simulate_speculative_decoding
-    assert len(HARDWARE_CATALOG) == 14
+    assert len(HARDWARE_CATALOG) == 16
     for name in ('b200_sxm','gb200_nvl72','gb300_nvl144'):
         assert HARDWARE_CATALOG[name].l2_cache_mb == 126
     result = simulate_speculative_decoding(.5, 3, 2, mode='eagle3', draft_tree_width=4)
@@ -553,9 +553,9 @@ def test_source_fingerprint_unaffected_by_warm_cost_audit_cache():
     assert cold_fp == warm_fp
 
 
-def test_optimizer_catalog_v04_exact_membership():
-    assert len(SUPPORTED_OPTIMIZERS) == 24
-    assert len(set(SUPPORTED_OPTIMIZERS)) == 24
+def test_optimizer_catalog_v05_exact_membership():
+    assert len(SUPPORTED_OPTIMIZERS) == 28
+    assert len(set(SUPPORTED_OPTIMIZERS)) == 28
     assert set(SUPPORTED_OPTIMIZERS) == {
         'adamw', 'muon_hybrid', 'normuon_hybrid', 'anvil_hybrid', 'streaming_muon',
         'cautious_adamw', 'hyperball_hybrid', 'soap_hybrid', 'dion_hybrid',
@@ -563,4 +563,5 @@ def test_optimizer_catalog_v04_exact_membership():
         'contra_soft_muon', 'transport_muon', 'muonr_hybrid', 'polar_adamw',
         'scion_hybrid', 'echelon_hybrid', 'adam_atan2', 'muon_clip',
         'cautious_muon', 'ademamix',
+        'psgd_kron', 'shampoo_hybrid', 'polar_express_hybrid', 'newton_muon',
     }

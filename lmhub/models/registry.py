@@ -17,10 +17,16 @@ PRESETS: dict[str, LMConfig] = {}
 PRESET_META: dict[str, dict[str, str]] = {}
 
 
+ALLOWED_TIERS = ("flagship", "reference", "study", "archive")
+
+
 def _register(
     name: str, family: str, title: str, tagline: str, chapter: str,
-    mechanism: str, caveat: str, arxiv_id: str = "", public_url: str = "", **options: Any,
+    mechanism: str, caveat: str, arxiv_id: str = "", public_url: str = "",
+    tier: str = "study", **options: Any,
 ) -> None:
+    if tier not in ALLOWED_TIERS:
+        raise ValueError(f"Invalid preset tier {tier!r}; expected one of {ALLOWED_TIERS}")
     config = LMConfig(
         name=name, family=family, description=tagline, n_kv_heads=options.pop("n_kv_heads", 2), **options,
     )
@@ -30,6 +36,7 @@ def _register(
         "family": family, "title": title, "tagline": tagline,
         "domain_code": chapter, "arxiv_id": arxiv_id,
         "key_mechanism": mechanism, "design_caveat": caveat,
+        "tier": tier,
     }
     if public_url:
         PRESET_META[name]["public_url"] = public_url
@@ -362,8 +369,8 @@ _study('hybrid_gdn2_dsa_moe', 'hybrid', 'Periodic attention supplements recurren
        mixer='gdn2', pe='nope', hybrid_global_every=4, hybrid_global_mixer='dsa', hybrid_global_pe='rope', n_layers=4, ffn='moe', moe_balance='aux_free')
 _study('tpa', 'kv_friendly', 'Contextual low-rank head and feature factors reconstruct attention keys and values.',
        mixer='tpa')
-_study('mla_absorb', 'kv_friendly', 'Latent attention with normalized absorbed keys for decode.',
-       mixer='mla', mla_absorb_decode=True, mla_qk_norm=True)
+_study('mla_absorb', 'kv_friendly', 'Latent attention with absorbed content keys for single-token decode.',
+       mixer='mla', mla_absorb_decode=True, mla_qk_norm=False, qk_norm=False)
 _study('kv_equal_gqa', 'kv_friendly', 'Grouped-query attention with tied key/value projections.',
        kv_equal=True)
 _study('orthros', 'kv_friendly', 'Orthros attention reference.',
@@ -504,6 +511,201 @@ _study("moe_no_renorm", "moe", "Top-k softmax gates retain their selected probab
 _study("tsallis_fy_gqa", "others", "Tsallis Fenchel-Young language loss with alpha 1.5.",
        lm_loss_mode="tsallis_fy", lm_loss_alpha=1.5,
        public_url="https://spaces.ac.cn/archives/11854")
+
+# Standalone / reference architectures.
+_register("abc", "linear", "ABC", "Attention with bounded-memory control slots.",
+          "1.1", "Two-pass log-normalized slot writes compress causal key-value history.",
+          "Fixed slot count bounds associative capacity; not a tuned checkpoint recipe.",
+          tier="reference", mixer="abc", pe="nope")
+_register("based", "linear", "Based", "Second-order Taylor polynomial linear attention.",
+          "1.1", "Causal degree-2 feature map with normalized denominator over finite state.",
+          "Feature-map expansion scales quadratically with projected feature dimension.",
+          tier="reference", mixer="based", pe="nope")
+_register("rebased", "linear", "ReBased", "Normalized squared polynomial linear attention.",
+          "1.1", "Learned RMS-scaled quadratic feature maps without exponential softmax.",
+          "Denominator normalization assumes nonnegative feature products.",
+          tier="reference", mixer="rebased", pe="nope")
+_register("simple_gla", "linear", "Simple GLA", "Scalar-gate linear attention recurrence.",
+          "1.1", "Softplus scalar forget gate per head simplifies gated linear attention.",
+          "Scalar per-head decay is coarser than channelwise GLA gates.",
+          tier="reference", mixer="simple_gla", pe="nope")
+_register("lightnet", "linear", "LightNet", "Multiplicative log-cumsum-exp gated linear recurrence.",
+          "1.1", "Log-cumsum-exp decay weights combine multiplicative forgetting with output gating.",
+          "Reference recurrence only; verify numerical range under long sequences.",
+          tier="reference", mixer="lightnet", pe="nope")
+_register("hgrn", "linear", "HGRN", "Hierarchical gated vector recurrent network.",
+          "1.1", "Layer-dependent forget-gate lower bounds retain longer context in upper layers.",
+          "Vector recurrent state trades matrix associative capacity for linear state width.",
+          tier="reference", mixer="hgrn", pe="nope")
+_register("mamba1", "linear", "Mamba-1", "Selective diagonal state-space recurrence.",
+          "1.1", "Input-dependent step size and B/C projections drive a diagonal state scan.",
+          "Reference loop execution does not reflect fused hardware scan throughput.",
+          tier="reference", mixer="mamba1", pe="nope")
+_register("rwkv6", "linear", "RWKV-6 Finch", "Token-shifted LoRA decay with bonus retention.",
+          "1.1", "Data-dependent LoRA time-decay and token shift mix adjacent token features.",
+          "Compact mechanism reference, not an upstream checkpoint reproduction.",
+          tier="reference", mixer="rwkv6", pe="nope")
+_register("samba", "hybrid", "Samba", "Alternating Mamba-2 and sliding-window attention.",
+          "1.1 / 1.4", "Interleaves state-space recurrence with local sliding-window attention.",
+          "Sliding windows still bound local attention span without a full global layer.",
+          tier="reference", mixer="mamba2", pe="nope", hybrid_global_every=2,
+          hybrid_global_mixer="swa", hybrid_global_pe="rope", n_layers=4)
+_register("precond_gdn", "linear", "Precond-GDN", "Diagonal ATK-preconditioned gated delta recurrence.",
+          "1.1", "Squashed adaptive second-moment key preconditioning stabilizes delta writes.",
+          "Preconditioner squashing parameter bounds step amplification on ill-conditioned keys.",
+          tier="flagship", mixer="precond_gdn", pe="nope")
+_register("precond_kda", "linear", "Precond-KDA", "ATK-preconditioned Kimi Delta Attention.",
+          "1.1", "Combines channelwise log-decay delta updates with diagonal ATK key preconditioning.",
+          "Keep chunk_size <= 16 to maintain FP32 decay accumulation headroom.",
+          tier="reference", mixer="precond_kda", pe="nope")
+_register("momentum_deltanet", "linear", "Momentum DeltaNet", "Dual-state momentum delta-rule recurrence.",
+          "1.1", "Accumulates prediction errors in a momentum matrix before updating state.",
+          "Dual matrix state (S, M) doubles persistent recurrent state bytes.",
+          arxiv_id="2605.05838", tier="flagship", mixer="momentum_deltanet", pe="nope")
+_register("gka", "linear", "GKA", "Gated KalmaNet with Chebyshev ridge solver.",
+          "1.1", "Maintains Gram and key-value states and solves regularized retrieval via Chebyshev steps.",
+          "Chebyshev accuracy depends on iteration count and ridge ratio.",
+          tier="flagship", mixer="gka", pe="nope")
+_register("stickbreaking_attn", "others", "Stick-Breaking Attention", "Cumulative stick-breaking causal weights without softmax.",
+          "1.4", "Sequential retention probabilities replace softmax normalization and position bias.",
+          "Reference implementation materializes dense score products for exact verification.",
+          tier="flagship", mixer="stickbreaking_attn", pe="nope")
+_register("bitnet_158", "others", "BitNet b1.58", "Ternary straight-through linear weights with GQA.",
+          "3.2", "Absmean ternary weight quantization applied to hidden 2D linear projections.",
+          "Reference STE simulation uses FP32 storage and does not emulate packed ternary kernels.",
+          tier="reference", bitnet_ternary=True)
+_register("parallax", "others", "Parallax", "Residual-query second-order softmax correction.",
+          "1.4", "Combines primary softmax output with a normalized residual-query covariance correction.",
+          "Adds a parallel residual query projection over standard GQA.",
+          arxiv_id="2605.29157", tier="flagship", mixer="parallax")
+_register("raven", "linear", "Raven", "Top-k slot-routed gated linear recurrence.",
+          "1.1", "Sparse top-k slot routing gates per-slot forgetting and retrieval.",
+          "Dual slot state (K, V) scales with slot count and head dimension.",
+          tier="reference", mixer="raven", pe="nope")
+_register("cat_attn", "sparse", "CAT Attention", "Compressed past chunks concatenated with local attention.",
+          "1.2", "Attends jointly to projected past chunk summaries and exact in-chunk causal tokens.",
+          "Dense masked reference does not demonstrate block-sparse kernel speedups.",
+          arxiv_id="2511.05313", tier="flagship", mixer="cat_attn")
+
+# Mechanism-study architectures.
+_register("gated_mla", "kv_friendly", "Gated MLA", "Latent attention with elementwise output gating.",
+          "1.3 / 1.4", "Pairs absorbed MLA latent KV compression with an elementwise sigmoid output gate.",
+          "Retains mla_qk_norm=False so single-token decode absorption stays active.",
+          tier="flagship", mixer="mla", qk_norm=False, mla_qk_norm=False, output_gate="elementwise")
+_register("cla_gqa", "kv_friendly", "CLA + GQA", "Cross-layer attention KV sharing across odd layers.",
+          "1.3", "Odd decoder layers reuse the preceding even layer's projected KV cache.",
+          "Halves KV cache per token at the cost of cross-layer key-value tying.",
+          tier="flagship", kv_share_mode="cla")
+_register("ced_gqa", "kv_friendly", "CED + GQA", "Cross-layer KV sharing across the upper decoder half.",
+          "1.3", "Upper half layers share the midpoint layer's cached keys and values.",
+          "Requires at least two layers; reduces upper-half KV capacity.",
+          tier="study", kv_share_mode="ced")
+_register("dosa", "sparse", "DOSA", "Dedicated low-dimensional block-selection indexer.",
+          "1.2", "Projects compact indexer queries and keys to select causal context blocks.",
+          "Reference mask materializes full scores; calibrate indexer width before quality runs.",
+          tier="study", mixer="dosa")
+_register("infllm_v2", "sparse", "InfLLM-v2", "Attention sinks, sliding window, and top-k blocks.",
+          "1.2", "Combines initial sink tokens, local window, and coarse block selection.",
+          "Dense reference mask verifies causal routing without sparse kernel acceleration.",
+          tier="study", mixer="infllm_v2")
+_register("twilight_sparse", "sparse", "Twilight Sparse", "Adaptive top-p nucleus pruning over attention.",
+          "1.2", "Prunes low-probability tail keys per query with a guaranteed local token floor.",
+          "Post-softmax nucleus pruning is a behavioral reference, not a pre-softmax speedup.",
+          tier="study", mixer="twilight")
+_register("pope_gqa", "others", "PoPE + GQA", "Polar coordinate positional attention with GQA.",
+          "1.4", "Decouples softplus magnitudes from rotary phase shifts with learned bias.",
+          "Requires even head_dim >= 2; adds phase-bias parameters per rotary pair.",
+          arxiv_id="2509.10534", tier="study", pe="pope")
+_register("talking_heads_gqa", "others", "Talking-Heads + GQA", "Pre- and post-softmax linear head mixing.",
+          "1.4", "Learns cross-head mixing matrices on attention logits and softmax weights.",
+          "Disables the fused SDPA fast path when talking-heads projections are active.",
+          tier="study", talking_heads=True)
+_register("gated_oja", "linear", "Gated Oja", "Normalized gated Oja Hebbian linear recurrence.",
+          "1.1", "Updates key-value associative state along normalized value residuals.",
+          "Hebbian error aligns along value vectors rather than key-orthogonal projections.",
+          tier="study", mixer="gated_oja", pe="nope")
+_register("gatednorm_gqa", "others", "GatedNorm + GQA", "Sigmoid-gated RMS normalization with GQA.",
+          "1.4", "Applies a learned input-dependent sigmoid gate on top of RMSNorm outputs.",
+          "Adds a d_model x d_model gate projection at every normalization site.",
+          tier="study", norm="gated_norm")
+_register("powlu_gqa", "others", "PowLU + GQA", "Polynomial ReLU-gated feed-forward network with GQA.",
+          "1.4", "Replaces SiLU gating with a learned bounded-input polynomial activation.",
+          "Polynomial coefficients are initialized near linear-to-cubic decay and clipped at 8.0.",
+          tier="flagship", ffn="powlu")
+
+# Frontier architectural compositions.
+_register("llama4_irope", "hybrid", "Llama-4 iRoPE", "Interleaved chunked RoPE attention and NoPE global temperature scaling.",
+          "1.2 / 1.4", "Three chunked RoPE layers per NoPE global GQA layer with log-floor temperature scaling.",
+          "Compact mechanism composition, not a Llama-4 checkpoint reproduction.",
+          tier="flagship", mixer="chunk_attn", pe="rope", hybrid_global_every=4,
+          hybrid_global_mixer="gqa", hybrid_global_pe="nope", n_layers=4,
+          attn_temp_mode="irope", qk_norm=True)
+_register("gemma4_hybrid", "hybrid", "Gemma-4 Hybrid", "Sliding-window attention with global tied-KV RoPE and layer scalars.",
+          "1.3 / 1.4", "SWA local layers paired with 1M-base global GQA, global KV tying, softcap 30, and layer scalars.",
+          "Compact mechanism composition, not a Gemma-4 checkpoint reproduction.",
+          tier="flagship", mixer="swa", pe="rope", hybrid_global_every=4,
+          hybrid_global_mixer="gqa", hybrid_global_pe="rope", n_layers=4,
+          hybrid_global_rope_base=1000000.0, kv_equal_global_only=True,
+          attn_logit_softcap=30.0, use_layer_scalar=True)
+_register("gpt_oss_swa", "hybrid", "GPT-OSS SWA MoE", "Alternating SWA and GQA with learnable sinks and clamped MoE.",
+          "1.4 / 2.1", "Alternating SWA/GQA layers with Softmax-1 sinks, SwiGLU clamp 7.0, and aux-free MoE.",
+          "Compact mechanism composition, not a pretrained checkpoint reproduction.",
+          tier="flagship", mixer="swa", pe="rope", hybrid_global_every=2,
+          hybrid_global_mixer="gqa", hybrid_global_pe="rope", n_layers=4,
+          learnable_sink=True, swiglu_clamp=7.0, ffn="moe", moe_balance="aux_free")
+
+
+_FLAGSHIP_PRESETS = frozenset({
+    "dense_gqa", "dense_mha",
+    "gdn", "kda", "mamba2", "rwkv7", "stable_gdn2", "precond_gdn", "momentum_deltanet", "gka",
+    "dsa", "nsa", "moba", "cat_attn",
+    "mla", "yoco", "tpa", "gated_mla", "cla_gqa",
+    "hybrid_kda_mla_3_1", "hybrid_gdn_full_3_1", "qwen3_next_hybrid", "k3",
+    "llama4_irope", "gemma4_hybrid", "gpt_oss_swa",
+    "mhc", "block_attnres", "mudd_gqa", "nanogpt_speedrun",
+    "moe_aux_free", "latent_moe", "remoe",
+    "loop_prc", "loop_prc_moe", "loop_urm",
+    "engram_gqa", "hnet_chunk_gqa",
+    "stickbreaking_attn", "parallax", "powlu_gqa", "gated_attention",
+})
+_REFERENCE_PRESETS = frozenset({
+    "dense_full",
+    "deltanet", "gla", "retnet", "hgrn2", "mamba3", "deltaproduct", "path",
+    "mesanet", "log_linear", "gdn2", "mom_sse", "comba", "rodimus", "ham_lola",
+    "ttt_linear", "ttt_mlp", "titans", "lact", "gsa", "lightning", "mlstm",
+    "cyfa", "gsa2", "kla", "eda", "deltaformer",
+    "abc", "based", "rebased", "simple_gla", "lightnet", "hgrn", "mamba1",
+    "rwkv6", "precond_kda", "raven",
+    "qsa", "seer", "cobs_sparse", "csa2", "ksa", "maglev", "nha",
+    "yoco_pp", "gva", "mova", "kv_mirror", "orthros",
+    "hymba", "samba", "jamba_mamba2_hybrid", "zamba_hybrid", "minimax_lightning_hybrid",
+    "hc", "attnres", "residual_standard", "ngpt", "laurel_gqa", "denseformer_gqa",
+    "moe_hash", "deepseek_v3_group_moe", "qwen3_moe_gated_shared",
+    "loop_ouro", "loop_mor", "loop_deeploop", "loop_huginn", "loop_circle",
+    "loop_plt", "loop_discoloop", "loop_foil", "loop_loopformer",
+    "memory_attn_gqa", "pkm_gqa", "xgram_gqa", "ple_stem_gqa",
+    "cartridge_gqa", "cplm_gqa", "oe_gqa",
+    "swa", "fox", "fix", "wall_attn", "multimax", "lfm2_conv",
+    "hysparse2", "inkling_rel", "xsa", "bitnet_158",
+})
+_ARCHIVE_PRESETS = frozenset({
+    "mha_no_ve",
+    "elu_linear", "elu_norm", "elu_qknorm",
+    "dense_mqa",
+    "deepnorm_gqa", "sandwich_gqa", "unet_skip", "value_residual_gqa",
+    "loop_fixed_recursive", "loop_ut_act", "loop_shift1_fbt",
+    "alibi_gqa", "partial_rope_gqa", "entmax_attn", "gau_relu2", "row_l2_attn",
+})
+
+for _preset_name, _meta in PRESET_META.items():
+    if _preset_name in _FLAGSHIP_PRESETS:
+        _meta["tier"] = "flagship"
+    elif _preset_name in _REFERENCE_PRESETS:
+        _meta["tier"] = "reference"
+    elif _preset_name in _ARCHIVE_PRESETS:
+        _meta["tier"] = "archive"
+    else:
+        _meta["tier"] = "study"
 
 
 def get_preset(name: str, **overrides: Any) -> LMConfig:

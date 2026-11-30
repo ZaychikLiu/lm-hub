@@ -5,6 +5,7 @@ research evidence, never benchmark admission or large-scale quality claims.
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import asdict
 import tempfile
 import copy
@@ -15,6 +16,7 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 
 from .ledger import BudgetLedger
 from .packaging import package_candidate, sign_evidence, verify_evidence
@@ -34,8 +36,93 @@ _TOOLS = [
     {"name": "submit_candidate_run", "description": "Calibrate, train 1–8 synthetic steps, evaluate held-out BPB and validation gates; sign and settle evidence.",
      "inputSchema": _schema({**_CANDIDATE, "files": {"type": "object"}, "timeout_s": {"type": "number", "minimum": 0.01, "maximum": 300}, "steps": {"type": "integer", "minimum": 1, "maximum": 8}, "validate_gates": {"type": "array"}})},
     {"name": "get_budget", "description": "Read shared campaign accounting.", "inputSchema": _schema()},
+    {"name": "list_runs", "description": "List recorded runs in the campaign ledger.",
+     "inputSchema": _schema({"status": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 1000}})},
+    {"name": "compare_against_noise_floor", "description": "Compare candidate scores or run IDs against baseline noise floor.",
+     "inputSchema": _schema({
+         "candidate_scores": {"type": "array"},
+         "baseline_scores": {"type": "array"},
+         "candidate_run_ids": {"type": "array"},
+         "baseline_run_ids": {"type": "array"},
+         "lower_is_better": {"type": "boolean"},
+         "z_threshold": {"type": "number", "minimum": 0.0},
+     })},
     {"name": "verify_evidence", "description": "Authenticate an evidence bundle.", "inputSchema": _schema({"signed_bundle": {"type": "object"}}, ("signed_bundle",))},
 ]
+
+
+def _coerce_scores(values: Sequence[float] | float, name: str) -> list[float]:
+    seq = [values] if isinstance(values, (int, float)) and not isinstance(values, bool) else list(values)
+    if not seq:
+        raise ValueError(f"{name} must be nonempty")
+    out: list[float] = []
+    for item in seq:
+        if isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(item):
+            raise ValueError(f"{name} entries must be finite numbers")
+        out.append(float(item))
+    return out
+
+
+def compare_against_noise_floor(
+    candidate_scores: Sequence[float] | float,
+    baseline_scores: Sequence[float] | float,
+    *,
+    lower_is_better: bool = True,
+    z_threshold: float = 2.0,
+) -> dict[str, Any]:
+    """Evaluate whether candidate scores clear the multi-seed baseline noise floor."""
+    if isinstance(z_threshold, bool) or not math.isfinite(z_threshold) or z_threshold < 0:
+        raise ValueError("z_threshold must be finite and nonnegative")
+    if not isinstance(lower_is_better, bool):
+        raise ValueError("lower_is_better must be a boolean")
+    cand = _coerce_scores(candidate_scores, "candidate_scores")
+    base = _coerce_scores(baseline_scores, "baseline_scores")
+
+    base_mean = sum(base) / len(base)
+    cand_mean = sum(cand) / len(cand)
+    base_var = sum((x - base_mean) ** 2 for x in base) / (len(base) - 1) if len(base) >= 2 else 0.0
+    cand_var = sum((x - cand_mean) ** 2 for x in cand) / (len(cand) - 1) if len(cand) >= 2 else 0.0
+    base_std = math.sqrt(base_var)
+    cand_std = math.sqrt(cand_var)
+    if len(base) >= 2 and len(cand) >= 2:
+        standard_error = math.sqrt(base_var / len(base) + cand_var / len(cand))
+    else:
+        standard_error = base_std
+
+    improvement = (base_mean - cand_mean) if lower_is_better else (cand_mean - base_mean)
+    if standard_error > 0:
+        z_score = improvement / standard_error
+    elif improvement == 0.0:
+        z_score = 0.0
+    else:
+        z_score = 1e9 if improvement > 0 else -1e9
+
+    clears = bool(improvement > 0 and (z_score > z_threshold if standard_error > 0 else len(base) >= 2))
+    if clears:
+        verdict = "significant_improvement"
+    elif improvement < 0 and abs(z_score) > z_threshold and (standard_error > 0 or len(base) >= 2):
+        verdict = "regression"
+    else:
+        verdict = "within_noise"
+
+    rel_pct = (100.0 * improvement / abs(base_mean)) if base_mean != 0.0 else 0.0
+    return {
+        "candidate_mean": cand_mean,
+        "candidate_std": cand_std,
+        "candidate_count": len(cand),
+        "baseline_mean": base_mean,
+        "baseline_std": base_std,
+        "baseline_count": len(base),
+        "noise_floor": base_std,
+        "standard_error": standard_error,
+        "improvement": improvement,
+        "relative_improvement_pct": rel_pct,
+        "z_score": z_score,
+        "z_threshold": float(z_threshold),
+        "lower_is_better": lower_is_better,
+        "clears_noise_floor": clears,
+        "verdict": verdict,
+    }
 
 
 class GymController:
@@ -110,6 +197,10 @@ class GymController:
                 if k in {"family", "description", "title", "options"}})} for n in list_presets()]}
         if name == "get_budget":
             return self.ledger.get_budget()
+        if name == "list_runs":
+            return self.list_runs(status=arguments.get("status"), limit=arguments.get("limit"))
+        if name == "compare_against_noise_floor":
+            return self.compare_against_noise_floor(**arguments)
         if name == "verify_evidence":
             return {"valid": verify_evidence(arguments["signed_bundle"], self.secret_key)}
         if name == "submit_candidate_run":
@@ -124,11 +215,88 @@ class GymController:
             return {"config": config.to_dict(), "config_fingerprint": config.fingerprint, "calibration": report}
         return self._submit(config, arguments)
 
+    def list_runs(self, *, status: str | None = None, limit: int | None = None) -> dict[str, Any]:
+        if status is not None and status not in {"reserved", "completed", "failed", "rejected"}:
+            raise ValueError("status must be reserved, completed, failed, or rejected")
+        if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 1):
+            raise ValueError("limit must be a positive integer")
+        records = []
+        if hasattr(self.ledger, "_db") and hasattr(self.ledger, "_lock"):
+            with self.ledger._lock:
+                rows = self.ledger._db.execute("SELECT run_id FROM runs ORDER BY run_id").fetchall()
+            run_ids = [row["run_id"] for row in rows]
+        else:
+            run_ids = list(range(1, self.ledger.get_budget()["used_runs"] + 1))
+        for rid in run_ids:
+            try:
+                rec = self.ledger.get_run(rid)
+            except KeyError:
+                continue
+            if status is not None and rec["status"] != status:
+                continue
+            evidence = rec.get("evidence") or {}
+            payload = evidence.get("payload") or {}
+            metrics = payload.get("metrics") or {}
+            audit = payload.get("audit") or {}
+            records.append({
+                "run_id": rec["run_id"],
+                "status": rec["status"],
+                "allocated_flops": rec["allocated_flops"],
+                "spent_flops": rec["spent_flops"],
+                "released_flops": rec["released_flops"],
+                "candidate_sha256": payload.get("candidate_sha256"),
+                "dev_bpb": metrics.get("dev_bpb"),
+                "steps": metrics.get("steps"),
+                "config_fingerprint": audit.get("config_fingerprint"),
+            })
+        if limit is not None:
+            records = records[-limit:]
+        return {"runs": records, "count": len(records), "budget": self.ledger.get_budget()}
+
+    def compare_against_noise_floor(
+        self,
+        *,
+        candidate_scores: Sequence[float] | float | None = None,
+        baseline_scores: Sequence[float] | float | None = None,
+        candidate_run_ids: Sequence[int] | None = None,
+        baseline_run_ids: Sequence[int] | None = None,
+        lower_is_better: bool = True,
+        z_threshold: float = 2.0,
+    ) -> dict[str, Any]:
+        def resolve_run_bpbs(run_ids: Sequence[int], label: str) -> list[float]:
+            if not run_ids:
+                raise ValueError(f"{label} must be nonempty")
+            vals = []
+            for rid in run_ids:
+                if isinstance(rid, bool) or not isinstance(rid, int):
+                    raise ValueError(f"{label} entries must be integer run IDs")
+                rec = self.ledger.get_run(rid)
+                bpb = (((rec.get("evidence") or {}).get("payload") or {}).get("metrics") or {}).get("dev_bpb")
+                if bpb is None:
+                    raise ValueError(f"Run {rid} has no recorded dev_bpb metric")
+                vals.append(float(bpb))
+            return vals
+
+        if candidate_scores is None:
+            if candidate_run_ids is None:
+                raise ValueError("Provide candidate_scores or candidate_run_ids")
+            candidate_scores = resolve_run_bpbs(candidate_run_ids, "candidate_run_ids")
+        if baseline_scores is None:
+            if baseline_run_ids is None:
+                raise ValueError("Provide baseline_scores or baseline_run_ids")
+            baseline_scores = resolve_run_bpbs(baseline_run_ids, "baseline_run_ids")
+        return compare_against_noise_floor(
+            candidate_scores,
+            baseline_scores,
+            lower_is_better=lower_is_better,
+            z_threshold=z_threshold,
+        )
+
     @staticmethod
     def _validate(args, schema):
         if not isinstance(args, dict) or set(args) - set(schema["properties"]) or set(schema["required"]) - set(args):
             raise ValueError("invalid tool arguments")
-        types = {"object": dict, "string": str, "number": (int, float), "integer": int, "array": list}
+        types = {"object": dict, "string": str, "number": (int, float), "integer": int, "array": list, "boolean": bool}
         for key, value in args.items():
             rule = schema["properties"][key]
             if not isinstance(value, types[rule["type"]]) or (rule["type"] in {"number", "integer"} and isinstance(value, bool)):
@@ -137,9 +305,9 @@ class GymController:
                 raise ValueError("argument outside bounds")
 
     def _submit(self, config, arguments):
-        from .worker import GATES
+        from .worker import ALL_GATES, GATES
         gates = arguments.get("validate_gates", list(GATES))
-        if any(not isinstance(g, str) or g not in GATES for g in gates):
+        if any(not isinstance(g, str) or g not in ALL_GATES for g in gates):
             raise ValueError("unknown validation gate")
         files = arguments.get("files")
         package = package_candidate(files) if files is not None else None

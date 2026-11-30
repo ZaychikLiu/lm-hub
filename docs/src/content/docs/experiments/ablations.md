@@ -15,13 +15,13 @@ Vary convolution placement or operator on the same GDN shell.
 
 | Arm | Val BPB ↓ | MQAR ↑ | Preflight error | Cumulative error | Admitted |
 |---|---:|---:|---:|---:|---|
-| `None` | 4.6446 | 3.12% | 0.00% | 0.00% | True |
-| `Q-only` | 4.7124 | 0.00% | 0.28% | 0.28% | True |
-| `K-only` | 4.8021 | 3.12% | 0.28% | 0.28% | True |
-| `K+V` | 4.8633 | 3.12% | 0.01% | 0.01% | True |
-| `Tied-KV` | 4.8181 | 3.12% | 0.00% | 0.00% | True |
-| `Q+K+V` | 4.6828 | 0.00% | 0.27% | 0.27% | True |
-| `Dynamic-Conv` | 5.0070 | 9.38% | 0.17% | 0.17% | True |
+| `None` | 4.6320 | 3.12% | 0.00% | 0.00% | True |
+| `Q-only` | 4.7222 | 3.12% | 0.28% | 0.28% | True |
+| `K-only` | 4.8067 | 0.00% | 0.28% | 0.28% | True |
+| `K+V` | 4.8831 | 6.25% | 0.01% | 0.01% | True |
+| `Tied-KV` | 4.8429 | 3.12% | 0.00% | 0.00% | True |
+| `Q+K+V` | 4.6612 | 0.00% | 0.27% | 0.27% | True |
+| `Dynamic-Conv` | 5.0113 | 6.25% | 0.17% | 0.17% | True |
 
 ## [hybrid_ratio](https://zaychikliu.github.io/lm-hub/#ablations?suite=hybrid_ratio)
 
@@ -32,10 +32,10 @@ Eight fixed layers make 7:1 exact; all layers use NoPE.
 
 | Arm | Val BPB ↓ | MQAR ↑ | Preflight error | Cumulative error | Admitted |
 |---|---:|---:|---:|---:|---|
-| `Pure GDN` | 4.9383 | 0.00% | 0.00% | 0.00% | True |
-| `7:1` | 4.9545 | 6.25% | 0.13% | 0.13% | True |
-| `3:1` | 4.8889 | 0.00% | 0.26% | 0.26% | True |
-| `1:1` | 4.7539 | 0.00% | 0.03% | 0.03% | True |
+| `Pure GDN` | 4.9421 | 6.25% | 0.00% | 0.00% | True |
+| `7:1` | 4.9615 | 0.00% | 0.13% | 0.13% | True |
+| `3:1` | 4.8547 | 3.12% | 0.26% | 0.26% | True |
+| `1:1` | 4.7918 | 0.00% | 0.03% | 0.03% | True |
 | `Pure GQA` | 4.1092 | 0.00% | 0.06% | 0.06% | True |
 
 ## [attention_modifiers](https://zaychikliu.github.io/lm-hub/#ablations?suite=attention_modifiers)
@@ -169,6 +169,10 @@ Optimizer-inclusive IsoFLOP comparison with matched seed, batches and token budg
 | `MuonClip` | 4.1256 | 3.12% | 0.12% | 0.12% | True |
 | `Cautious Muon` | 4.0335 | 3.12% | 0.15% | 0.15% | True |
 | `AdEMAMix` | 3.9336 | 28.12% | 0.21% | 0.21% | True |
+| `PSGD-Kron` | 4.0699 | 9.38% | 0.29% | 0.29% | True |
+| `Shampoo` | 3.9753 | 6.25% | 0.20% | 0.20% | True |
+| `Polar-Express` | 4.1256 | 3.12% | 0.26% | 0.26% | True |
+| `Newton-Muon` | 4.1508 | 3.12% | 0.04% | 0.04% | True |
 
 ## [linear_families_isoflop](https://zaychikliu.github.io/lm-hub/#ablations?suite=linear_families_isoflop)
 
@@ -179,21 +183,21 @@ Common NoPE shell; QKVO-RoPE is an explicit DeltaNet variant.
 
 | Arm | Val BPB ↓ | MQAR ↑ | Preflight error | Cumulative error | Admitted |
 |---|---:|---:|---:|---:|---|
-| `GDN` | 4.8158 | 0.00% | 0.00% | 0.00% | True |
-| `Stable GDN-2` | 4.8818 | 0.00% | 0.28% | 0.28% | True |
-| `KDA` | 4.8461 | 0.00% | 0.20% | 0.20% | True |
-| `DeltaNet` | 4.7119 | 6.25% | 0.07% | 0.07% | True |
-| `Stable GDN-2 (D-Clamp)` | 4.8013 | 0.00% | 0.10% | 0.10% | True |
-| `Stable GDN-2 (j-Proj)` | 4.8533 | 9.38% | 0.00% | 0.00% | True |
-| `DeltaNet+QKVO-RoPE` | 4.9280 | 0.00% | 0.15% | 0.15% | True |
-| `GLA` | 4.6987 | 0.00% | 0.25% | 0.25% | True |
-| `Mamba-2` | 4.1955 | 21.88% | 0.06% | 0.06% | True |
-| `Mamba-3` | 4.8599 | 0.00% | 0.02% | 0.02% | True |
-| `RWKV-7` | 4.8838 | 3.12% | 0.15% | 0.15% | True |
-| `HGRN2` | 4.5727 | 3.12% | 0.07% | 0.07% | True |
+| `GDN` | 4.8385 | 0.00% | 0.00% | 0.00% | True |
+| `Stable GDN-2` | 4.8804 | 6.25% | 0.28% | 0.28% | True |
+| `KDA` | 4.8471 | 3.12% | 0.19% | 0.19% | True |
+| `DeltaNet` | 4.8223 | 9.38% | 0.08% | 0.08% | True |
+| `Stable GDN-2 (D-Clamp)` | 4.8715 | 3.12% | 0.10% | 0.10% | True |
+| `Stable GDN-2 (j-Proj)` | 4.8523 | 0.00% | 0.00% | 0.00% | True |
+| `DeltaNet+QKVO-RoPE` | 4.8876 | 9.38% | 0.15% | 0.15% | True |
+| `GLA` | 4.7092 | 0.00% | 0.24% | 0.24% | True |
+| `Mamba-2` | 4.1954 | 21.88% | 0.06% | 0.06% | True |
+| `Mamba-3` | 4.8685 | 3.12% | 0.02% | 0.02% | True |
+| `RWKV-7` | 4.8456 | 6.25% | 0.14% | 0.14% | True |
+| `HGRN2` | 4.5562 | 3.12% | 0.06% | 0.06% | True |
 | `DeltaProduct` | 4.9261 | 0.00% | 0.02% | 0.02% | True |
-| `MoM/SSE` | 4.8818 | 6.25% | 0.06% | 0.06% | True |
-| `Comba` | 4.7787 | 6.25% | 0.08% | 0.08% | True |
+| `MoM/SSE` | 4.9140 | 6.25% | 0.06% | 0.06% | True |
+| `Comba` | 4.7989 | 0.00% | 0.08% | 0.08% | True |
 | `GSA2` | 4.2211 | 0.00% | 0.21% | 0.21% | True |
 | `ELU-QKNorm` | 4.1157 | 0.00% | 0.16% | 0.16% | True |
 | `TTT-MLP` | 3.8955 | 3.12% | 0.21% | 0.21% | True |
@@ -289,8 +293,8 @@ Declared mixer/memory packages over a PRC expert core; Engram one-pass control i
 |---|---:|---:|---:|---:|---|
 | `GQA PRC-MoE` | 4.0680 | 6.25% | 0.00% | 0.00% | True |
 | `+SharedKV` | 4.0965 | 9.38% | 0.43% | 0.43% | True |
-| `KDA+MLA PRC-MoE (+SharedKV)` | 4.4289 | 0.00% | 0.44% | 0.44% | True |
-| `GDN+DSA PRC-MoE` | 4.6399 | 0.00% | 0.17% | 0.17% | True |
+| `KDA+MLA PRC-MoE (+SharedKV)` | 4.4714 | 3.12% | 0.45% | 0.45% | True |
+| `GDN+DSA PRC-MoE` | 4.6113 | 0.00% | 0.17% | 0.17% | True |
 | `Engram + MoE (1x)` | 3.9714 | 0.00% | 0.45% | 0.45% | True |
 | `Engram + PRC-MoE` | 3.9897 | 0.00% | 0.39% | 0.39% | True |
 | `Over-Embedding + PRC-MoE` | 3.8652 | 12.50% | 0.54% | 0.54% | True |

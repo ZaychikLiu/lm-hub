@@ -332,3 +332,301 @@ def check_v_quant_causality_leak(q: Tensor, k: Tensor, v: Tensor,
         causal_error = max(causal_error, float((causal[..., :index, :] - base_causal[..., :index, :]).abs().max()))
     return {'naive_max_abs_diff': naive_error, 'causal_max_abs_diff': causal_error,
             'leak_detected': naive_error > 0.}
+
+
+KV_QUANT_MODES = (
+    "fp8_e4m3",
+    "k_smooth_fp8",
+    "kivi_int4",
+    "kivi_int2",
+    "qjl_1bit",
+    "turboquant_3bit",
+)
+PTQ_LINEAR_MODES = ("rtn_w4a16", "awq_w4a16", "smoothquant_w8a8", "quarot_w4a4")
+_TURBOQUANT_3BIT_CENTROIDS = (
+    -2.1519, -1.3439, -0.7560, -0.2451,
+    0.2451, 0.7560, 1.3439, 2.1519,
+)
+
+
+def _seeded_signs(n: int, device, seed: int) -> Tensor:
+    rng = torch.Generator(device="cpu").manual_seed(int(seed))
+    return (torch.randint(2, (n,), generator=rng) * 2 - 1).to(device=device, dtype=torch.float32)
+
+
+def _asym_int_quant_axis(x: Tensor, bits: int, group_size: int, axis: int) -> Tensor:
+    qmax = (1 << bits) - 1
+    tiny = torch.finfo(torch.float32).tiny
+    moved = x.float().movedim(axis, -1)
+    orig_len = moved.shape[-1]
+    eff_group = max(1, min(group_size, orig_len))
+    groups, _ = _blocks(moved, eff_group)
+    z_min = groups.amin(dim=-1, keepdim=True)
+    z_max = groups.amax(dim=-1, keepdim=True)
+    scale = ((z_max - z_min) / qmax).clamp_min(tiny)
+    q = torch.round((groups - z_min) / scale).clamp(0, qmax)
+    deq = (q * scale + z_min).flatten(-2)[..., :orig_len]
+    return deq.movedim(-1, axis).to(x.dtype)
+
+
+def _quantize_kv_single(
+    x: Tensor, mode: str, is_key: bool, group_size: int, seed: int,
+) -> Tensor:
+    xf = x.float()
+    tiny = torch.finfo(torch.float32).tiny
+    if mode == "fp8_e4m3":
+        scale = (xf.abs().amax(dim=-1, keepdim=True) / 448.0).clamp_min(tiny)
+        return (_e4m3(xf / scale) * scale).to(x.dtype)
+    if mode == "k_smooth_fp8":
+        if is_key:
+            mu = xf.mean(dim=-2, keepdim=True)
+            res = xf - mu
+            scale = (res.abs().amax(dim=-1, keepdim=True) / 448.0).clamp_min(tiny)
+            return (mu + _e4m3(res / scale) * scale).to(x.dtype)
+        scale = (xf.abs().amax(dim=-1, keepdim=True) / 448.0).clamp_min(tiny)
+        return (_e4m3(xf / scale) * scale).to(x.dtype)
+    if mode in ("kivi_int4", "kivi_int2"):
+        bits = 4 if mode == "kivi_int4" else 2
+        # KIVI quantizes K per-channel (along sequence axis -2) and V per-token (axis -1).
+        axis = -2 if is_key else -1
+        return _asym_int_quant_axis(xf, bits=bits, group_size=group_size, axis=axis).to(x.dtype)
+    d = xf.shape[-1]
+    n = 1 << (d - 1).bit_length()
+    signs = _seeded_signs(n, xf.device, seed + (0 if is_key else 17))
+    if mode == "qjl_1bit":
+        mu = xf.mean(dim=-2, keepdim=True) if is_key else 0.0
+        centered = xf - mu
+        norm = centered.norm(dim=-1, keepdim=True)
+        padded = F.pad(centered, (0, n - d))
+        rot = _hadamard(padded * signs)
+        sketch = torch.where(rot >= 0, 1.0, -1.0)
+        scale = norm * math.sqrt(math.pi / (2.0 * n))
+        recon = (_hadamard(sketch * scale) * signs)[..., :d]
+        recon = torch.where(norm > 0, recon, torch.zeros_like(recon))
+        return (mu + recon).to(x.dtype)
+    if mode == "turboquant_3bit":
+        norm = xf.norm(dim=-1, keepdim=True)
+        padded = F.pad(xf, (0, n - d))
+        rot = _hadamard(padded * signs)
+        std = (rot.norm(dim=-1, keepdim=True) / math.sqrt(n)).clamp_min(tiny)
+        z = rot / std
+        centroids = xf.new_tensor(_TURBOQUANT_3BIT_CENTROIDS)
+        idx = (z.unsqueeze(-1) - centroids).abs().argmin(dim=-1)
+        q_rot = centroids[idx] * std
+        recon = (_hadamard(q_rot) * signs)[..., :d]
+        return torch.where(norm > 0, recon, torch.zeros_like(recon)).to(x.dtype)
+    raise ValueError(f"Unknown KV quantization mode: {mode!r}")
+
+
+def quantize_kv_cache(
+    k: Tensor,
+    v: Tensor | str | None = None,
+    mode: str = "fp8_e4m3",
+    *,
+    group_size: int = 32,
+    seed: int = 0,
+) -> tuple[Tensor, Tensor] | Tensor:
+    """Quantize/dequantize KV cache tensors under KV compression algorithms.
+
+    Supports ``fp8_e4m3``, ``k_smooth_fp8``, ``kivi_int4``, ``kivi_int2``,
+    ``qjl_1bit``, and ``turboquant_3bit``.
+    """
+    if isinstance(v, str):
+        mode = v
+        v_tensor = None
+    else:
+        v_tensor = v
+    if mode not in KV_QUANT_MODES:
+        raise ValueError(f"Unknown KV quantization mode: {mode!r}; expected one of {KV_QUANT_MODES}")
+    if isinstance(group_size, bool) or not isinstance(group_size, int) or group_size < 1:
+        raise ValueError("group_size must be a positive integer")
+    if not k.is_floating_point() or k.ndim < 2 or k.numel() == 0:
+        raise ValueError("k must be a nonempty floating-point tensor with ndim >= 2")
+    kq = _quantize_kv_single(k, mode, is_key=True, group_size=group_size, seed=seed)
+    if v_tensor is None:
+        return kq
+    if not v_tensor.is_floating_point() or v_tensor.ndim < 2 or v_tensor.numel() == 0:
+        raise ValueError("v must be a nonempty floating-point tensor with ndim >= 2")
+    if k.shape[:-1] != v_tensor.shape[:-1]:
+        raise ValueError("k and v must share batch/head/sequence leading dimensions")
+    vq = _quantize_kv_single(v_tensor, mode, is_key=False, group_size=group_size, seed=seed)
+    return kq, vq
+
+
+@torch.no_grad()
+def measure_kv_quant_distortion(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    modes: tuple[str, ...] = KV_QUANT_MODES,
+    *,
+    causal: bool = True,
+    group_size: int = 32,
+    seed: int = 0,
+) -> dict[str, dict[str, float]]:
+    """Measure KV-cache quantization distortion against FP32 causal/noncausal attention."""
+    if any(not isinstance(t, Tensor) or not t.is_floating_point() or t.ndim < 2 or t.numel() == 0 for t in (q, k, v)):
+        raise ValueError("q, k, v must be nonempty floating-point tensors with ndim >= 2")
+    if q.shape[-1] != k.shape[-1] or k.shape[-2] != v.shape[-2] or q.shape[:-2] != k.shape[:-2]:
+        raise ValueError("Incompatible attention Q/K/V dimensions")
+    tq, tk = q.shape[-2], k.shape[-2]
+    scale = 1.0 / math.sqrt(q.shape[-1])
+    with torch.autocast(device_type=q.device.type, enabled=False):
+        qf, kf, vf = q.float(), k.float(), v.float()
+        if causal:
+            row = torch.arange(tq, device=q.device) + tk - tq
+            col = torch.arange(tk, device=q.device)
+            mask = col[None, :] <= row[:, None]
+        else:
+            mask = torch.ones((tq, tk), device=q.device, dtype=torch.bool)
+        scores_ref = (qf @ kf.mT) * scale
+        scores_ref_masked = scores_ref.masked_fill(~mask, -torch.inf)
+        probs_ref = scores_ref_masked.softmax(-1)
+        out_ref = probs_ref @ vf
+        k_norm = kf.norm().clamp_min(1e-12)
+        v_norm = vf.norm().clamp_min(1e-12)
+        results: dict[str, dict[str, float]] = {}
+        for mode in modes:
+            kq, vq = quantize_kv_cache(kf, vf, mode=mode, group_size=group_size, seed=seed)
+            kqf, vqf = kq.float(), vq.float()
+            scores_q = (qf @ kqf.mT) * scale
+            probs_q = scores_q.masked_fill(~mask, -torch.inf).softmax(-1)
+            out_q = probs_q @ vqf
+            active_scores_diff = (scores_q - scores_ref).masked_select(mask)
+            kl = (probs_ref * (probs_ref.clamp_min(1e-20).log() - probs_q.clamp_min(1e-20).log())).sum(-1).mean().clamp_min(0.0)
+            cos = F.cosine_similarity(out_ref.reshape(-1, out_ref.shape[-1]), out_q.reshape(-1, out_q.shape[-1]), dim=-1).mean()
+            results[mode] = {
+                "k_mse": float((kf - kqf).square().mean()),
+                "v_mse": float((vf - vqf).square().mean()),
+                "k_rel_error": float((kf - kqf).norm() / k_norm),
+                "v_rel_error": float((vf - vqf).norm() / v_norm),
+                "score_mse": float(active_scores_diff.square().mean()),
+                "score_max_abs_diff": float(active_scores_diff.abs().max()),
+                "attn_out_mse": float((out_ref - out_q).square().mean()),
+                "attn_out_max_abs_diff": float((out_ref - out_q).abs().max()),
+                "attn_out_cosine_sim": float(cos),
+                "attn_kl": float(kl),
+            }
+        return results
+
+
+def quantize_int_group(
+    x: Tensor,
+    bits: int = 4,
+    group_size: int = 128,
+    symmetric: bool = True,
+    axis: int = -1,
+) -> Tensor:
+    """Group-wise symmetric or asymmetric integer quant-dequant along ``axis``."""
+    if not isinstance(x, Tensor) or not x.is_floating_point():
+        raise TypeError("quantize_int_group requires a floating-point tensor")
+    if isinstance(bits, bool) or not isinstance(bits, int) or not 2 <= bits <= 8:
+        raise ValueError("bits must be an integer in [2, 8]")
+    if isinstance(group_size, bool) or not isinstance(group_size, int) or group_size < 1:
+        raise ValueError("group_size must be a positive integer")
+    if x.ndim == 0:
+        raise ValueError("quantize_int_group requires at least 1 dimension")
+    if axis < -x.ndim or axis >= x.ndim:
+        raise ValueError("axis out of bounds")
+    if x.numel() == 0:
+        return x.clone()
+    if not symmetric:
+        return _asym_int_quant_axis(x, bits=bits, group_size=group_size, axis=axis)
+    qmax = (1 << (bits - 1)) - 1
+    tiny = torch.finfo(torch.float32).tiny
+    moved = x.float().movedim(axis, -1)
+    orig_len = moved.shape[-1]
+    eff_group = max(1, min(group_size, orig_len))
+    groups, _ = _blocks(moved, eff_group)
+    scale = (groups.abs().amax(dim=-1, keepdim=True) / max(1, qmax)).clamp_min(tiny)
+    q = torch.round(groups / scale).clamp(-qmax, qmax)
+    deq = (q * scale).flatten(-2)[..., :orig_len]
+    return deq.movedim(-1, axis).to(x.dtype)
+
+
+@torch.no_grad()
+def simulate_ptq_linear(
+    x_or_linear: Tensor | nn.Linear,
+    weight_or_x: Tensor,
+    bias: Tensor | None = None,
+    mode: str = "rtn_w4a16",
+    *,
+    group_size: int = 128,
+    alpha: float | None = None,
+) -> dict[str, Any]:
+    """Simulate linear-layer PTQ under RTN W4A16, AWQ W4A16, SmoothQuant W8A8, or QuaRot W4A4."""
+    if isinstance(x_or_linear, nn.Linear):
+        x = weight_or_x
+        weight = x_or_linear.weight
+        bias = x_or_linear.bias if bias is None else bias
+    else:
+        x = x_or_linear
+        weight = weight_or_x
+    if mode not in PTQ_LINEAR_MODES:
+        raise ValueError(f"Unknown PTQ mode: {mode!r}; expected one of {PTQ_LINEAR_MODES}")
+    if isinstance(group_size, bool) or not isinstance(group_size, int) or group_size < 1:
+        raise ValueError("group_size must be a positive integer")
+    if not isinstance(x, Tensor) or not isinstance(weight, Tensor):
+        raise TypeError("Expected Tensor inputs")
+    if not x.is_floating_point() or not weight.is_floating_point():
+        raise TypeError("PTQ simulation requires floating-point tensors")
+    if x.ndim < 1 or weight.ndim != 2 or x.shape[-1] != weight.shape[1] or x.numel() == 0 or weight.numel() == 0:
+        raise ValueError("Incompatible x and weight shapes for linear projection")
+    if alpha is not None and (not math.isfinite(alpha) or not 0.0 <= alpha <= 1.0):
+        raise ValueError("alpha must be finite and in [0, 1]")
+
+    with torch.autocast(device_type=x.device.type, enabled=False):
+        xf = x.float()
+        wf = weight.float()
+        bf = bias.float() if bias is not None else None
+        ref = F.linear(xf, wf, bf)
+        in_features = wf.shape[1]
+
+        if mode == "rtn_w4a16":
+            wq = quantize_int_group(wf, bits=4, group_size=group_size, symmetric=False)
+            out = F.linear(xf, wq, bf)
+        elif mode == "awq_w4a16":
+            s_x = xf.reshape(-1, in_features).abs().mean(dim=0).clamp_min(1e-5)
+            alphas = (float(alpha),) if alpha is not None else (0.0, 0.25, 0.5, 0.75, 1.0)
+            best_out = None
+            best_mse = float("inf")
+            for cand_alpha in alphas:
+                s = s_x.pow(cand_alpha).clamp(1e-4, 1e4)
+                wq_scaled = quantize_int_group(wf * s, bits=4, group_size=group_size, symmetric=False) / s
+                cand_out = F.linear(xf, wq_scaled, bf)
+                cand_mse = float((ref - cand_out).square().mean())
+                if cand_mse < best_mse:
+                    best_mse = cand_mse
+                    best_out = cand_out
+            assert best_out is not None
+            out = best_out
+        elif mode == "smoothquant_w8a8":
+            eff_alpha = 0.5 if alpha is None else float(alpha)
+            s_x = xf.reshape(-1, in_features).abs().amax(dim=0).clamp_min(1e-5)
+            s_w = wf.abs().amax(dim=0).clamp_min(1e-5)
+            s = (s_x.pow(eff_alpha) / s_w.pow(1.0 - eff_alpha)).clamp(1e-4, 1e4)
+            xq = quantize_int_group(xf / s, bits=8, group_size=in_features, symmetric=True)
+            wq = quantize_int_group(wf * s, bits=8, group_size=in_features, symmetric=True)
+            out = F.linear(xq, wq, bf)
+        else:  # quarot_w4a4
+            x_rot = fast_hadamard_transform(xf)
+            w_rot = fast_hadamard_transform(wf)
+            g_sz = min(group_size, x_rot.shape[-1])
+            xq = quantize_int_group(x_rot, bits=4, group_size=g_sz, symmetric=True)
+            wq = quantize_int_group(w_rot, bits=4, group_size=g_sz, symmetric=True)
+            out = F.linear(xq, wq, bf)
+
+        diff = ref - out
+        mse = float(diff.square().mean())
+        max_abs = float(diff.abs().max())
+        rel_err = float(diff.norm() / ref.norm().clamp_min(1e-12))
+        cos = float(F.cosine_similarity(ref.reshape(-1, ref.shape[-1]), out.reshape(-1, out.shape[-1]), dim=-1).mean())
+        return {
+            "output": out.to(x.dtype),
+            "reference": ref.to(x.dtype),
+            "mse": mse,
+            "max_abs_diff": max_abs,
+            "rel_error": rel_err,
+            "cosine_sim": cos,
+            "mode": mode,
+        }

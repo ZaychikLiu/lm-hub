@@ -104,7 +104,9 @@ ABLATION_SUITES: dict[str, dict[str, Any]] = {
             ("GaLore", "galore_hybrid"), ("Lion", "lion"), ("Schedule-Free", "schedule_free"),
             ("Transport-Muon", "transport_muon"), ("MuonR", "muonr_hybrid"),
             ("Echelon", "echelon_hybrid"), ("MuonClip", "muon_clip"),
-            ("Cautious Muon", "cautious_muon"), ("AdEMAMix", "ademamix"))}, 'Optimizer geometry comparison with cost-calibrated Dense GQA capacity'),
+            ("Cautious Muon", "cautious_muon"), ("AdEMAMix", "ademamix"),
+            ("PSGD-Kron", "psgd_kron"), ("Shampoo", "shampoo_hybrid"),
+            ("Polar-Express", "polar_express_hybrid"), ("Newton-Muon", "newton_muon"))}, 'Optimizer geometry comparison with cost-calibrated Dense GQA capacity'),
     "linear_families_isoflop": _suite(
         "Linear mixer families", "mixer_mechanism", "Common NoPE shell; QKVO-RoPE is an explicit DeltaNet variant.", dict(pe="nope"),
         {title: dict(mixer=mixer, **options) for title, mixer, options in (

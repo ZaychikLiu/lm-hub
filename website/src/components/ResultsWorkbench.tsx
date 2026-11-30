@@ -22,6 +22,8 @@ import {
   type CurveMetric,
 } from '../lib/math';
 import { LearningChart } from './LearningChart';
+import { FamilyTradeoffChart } from './FamilyTradeoffChart';
+import { paretoFrontier } from '../lib/pareto';
 
 interface ResultsWorkbenchProps {
   runs: IsoFlopRow[];
@@ -77,6 +79,7 @@ export const ResultsWorkbench: React.FC<ResultsWorkbenchProps> = ({
   const [hovered, setHovered] = useState<string | null>(null);
   const [pinned, setPinned] = useState<string | null>(initialRunId ?? null);
   const [allRange, setAllRange] = useState(true);
+  const [showAllCurves, setShowAllCurves] = useState(false);
   const [hiddenRuns, setHiddenRuns] = useState<Set<string>>(() => new Set());
   const [speed, setSpeed] = useState<1 | 2 | 4>(1);
 
@@ -150,14 +153,41 @@ export const ResultsWorkbench: React.FC<ResultsWorkbenchProps> = ({
     });
   };
 
+  const topParetoRuns = useMemo(() => {
+    const frontier = paretoFrontier(filtered, (r) => r.val_bpb, (r) => r.mqar_acc);
+    const byBpb = [...filtered].sort((a, b) => a.val_bpb - b.val_bpb);
+    const picked: IsoFlopRow[] = [];
+    const seen = new Set<string>();
+    const add = (row: IsoFlopRow | undefined) => {
+      if (row && !seen.has(row.preset)) {
+        seen.add(row.preset);
+        picked.push(row);
+      }
+    };
+    add(baseline);
+    for (const row of frontier) {
+      if (picked.length >= 9) break;
+      add(row);
+    }
+    for (const row of byBpb) {
+      if (picked.length >= 9) break;
+      add(row);
+    }
+    if (focusedPreset) {
+      add(filtered.find((r) => r.preset === focusedPreset));
+    }
+    return picked;
+  }, [filtered, baseline, focusedPreset]);
+
   const visibleOverlayRuns = useMemo(() => {
     if (view === 'vs_dense') {
       return Array.from(new Set([baseline, focusedRun].filter((x): x is IsoFlopRow => Boolean(x))));
     }
-    const baseSet = Array.from(new Set([...filtered, ...(baseline ? [baseline] : [])]));
+    const basePool = showAllCurves || filtered.length <= 9 ? filtered : topParetoRuns;
+    const baseSet = Array.from(new Set([...basePool, ...(baseline ? [baseline] : [])]));
     const shown = baseSet.filter((r) => !hiddenRuns.has(r.preset));
     return shown.length ? shown : baseSet.slice(0, 1);
-  }, [view, baseline, focusedRun, filtered, hiddenRuns]);
+  }, [view, baseline, focusedRun, filtered, topParetoRuns, showAllCurves, hiddenRuns]);
 
   const replayBar = (
     <div className="scrub-bar">
@@ -298,6 +328,18 @@ export const ResultsWorkbench: React.FC<ResultsWorkbenchProps> = ({
                     </div>
                   </div>
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                    {view === 'all' && filtered.length > 9 && (
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        aria-pressed={showAllCurves}
+                        onClick={() => setShowAllCurves((v) => !v)}
+                      >
+                        {showAllCurves
+                          ? (lang === 'zh' ? 'Top-8 帕累托 + Dense' : 'Top-8 Pareto + Dense')
+                          : (lang === 'zh' ? `全部曲线 (${filtered.length})` : `All Curves (${filtered.length})`)}
+                      </button>
+                    )}
                     {pinned && (
                       <button type="button" className="btn-secondary" onClick={() => setPinned(null)}>
                         {t(lang, 'clearFocus')}
@@ -624,6 +666,15 @@ export const ResultsWorkbench: React.FC<ResultsWorkbenchProps> = ({
           {runs[0]?.throughput_scope && <div><strong>{lang === 'zh' ? '吞吐范围：' : 'Throughput scope:'}</strong> {runs[0].throughput_scope}</div>}
         </div>
       )}
+
+      <FamilyTradeoffChart
+        runs={filtered.length ? filtered : runs}
+        presets={presets}
+        optimizers={optimizers}
+        lang={lang}
+        theme={theme}
+        onSelectRun={onSelectRun}
+      />
 
       <details className="disclosure">
         <summary>{lang === 'zh' ? '精度方案 · 数值模拟' : 'Precision regimes · numerical simulation'}</summary>

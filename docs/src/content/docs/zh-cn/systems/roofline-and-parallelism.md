@@ -9,7 +9,7 @@ description: 解析硬件规格、注意力 KV 与递归状态账本、投机解
 
 ## 硬件目录（lmhub/systems/hardware.py）
 
-目录提供加速器规格，包括 `a100_80gb`、`h100_sxm`、`h200_sxm`、`b200_sxm`、`gb200_nvl72`、`gb300_nvl144`、`h20_96gb`、`rtx_5090`、`apple_m4_max` 与 `apple_m3_ultra`。规格用于公式估计，实际吞吐取决于运行负载与实现。
+目录提供 **16 套加速器规格配置**，包含 `a100_80gb`、`h100_sxm`、`h200_sxm`、`b200_sxm`、`gb200_nvl72`、`gb300_nvl144`、`vera_rubin_nvl72`（`announced_spec`）、`tpu_v7_ironwood`（`announced_spec`）、`h20_96gb`、`rtx_5090`、`apple_m4_max` 与 `apple_m3_ultra`。规格用于公式估计，实际吞吐取决于运行负载与实现。
 
 ## KV 缓存与交叉点（lmhub/systems/kv_cache.py）
 
@@ -17,7 +17,12 @@ description: 解析硬件规格、注意力 KV 与递归状态账本、投机解
 
 默认 `70B` 扫描使用 `b200_sxm`，按 `192 GB` HBM 与 `140 GB` 权重估算并发容量；`7B` 对照使用 `h100_sxm`，按 `80 GB` HBM 与 `14 GB` 权重计算。`equal_seq_len` 给出 FP32 递归矩阵状态与 BF16 KV 缓存占用相等时的上下文长度。
 
-## 投机解码、P/D 分离与并行规划
+## 投机解码、P/D 分离、CP/EP 与分块吞吐
+
+- `compare_cp_strategies(...)` 比较 `ring`、`zigzag_ring`、`ulysses`、`usp_2d` 与 `lasp2_linear` 在上下文并行下的通信与负载均衡；
+- `analyze_ep_alltoall_roofline(...)` 分析专家并行分发/聚合通信量与 DeepEP 两批重叠计算时间；
+- `simulate_chunked_goodput(...)` 对比共部署 Sarathi 分块预填充与 P/D 分离（`pd_disagg=True`）在 TTFT/TPOT SLO 约束下的有效好吞吐；
+- `BoundedPrefixCacheSimulator` 联合建模 HBM/DRAM 逐出、TTL 过期、SSM 检查点步长重算，配合 `Eagle3DraftHead` 与 `tree_speculative_verify`。
 
 ```bash
 python3 -m lmhub roofline --hw b200_sxm --arch mla --seq-len 32768 --params-total 70 --params-active 70

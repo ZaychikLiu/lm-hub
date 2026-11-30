@@ -49,7 +49,9 @@ __all__ += ['spectral_map_update', 'apply_radial_brake', 'muon_momentum_schedule
             'Echelon', 'AdamAtan2', 'stiefel_tangent_projection']
 
 from .optimizers import (Anvil, StreamingMuon, msign, ANVIL_MAPS,
-                         stiefel_tangent_projection_analytic, stiefel_retract)
+                         stiefel_tangent_projection_analytic, stiefel_retract,
+                         PSGDKron, Shampoo, NewtonMuon, polar_express_msign)
 
 __all__ += ["Anvil", "StreamingMuon", "msign", "ANVIL_MAPS",
-            "stiefel_tangent_projection_analytic", "stiefel_retract"]
+            "stiefel_tangent_projection_analytic", "stiefel_retract",
+            "PSGDKron", "Shampoo", "NewtonMuon", "polar_express_msign"]

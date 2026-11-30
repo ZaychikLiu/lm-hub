@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import torch
 from torch import Tensor, nn
+import torch.nn.functional as F
 
 
 class RotaryEmbedding(nn.Module):
@@ -224,3 +225,47 @@ class InklingRelPosBias(nn.Module):
         with torch.autocast(device_type=x.device.type, enabled=False):
             logits = torch.einsum('bhtd,tsd->bhts', q.float(), self.relative(distance).float())
             return logits / math.sqrt(self.d_rel) if self.scale_by_sqrt_d else logits
+
+
+class PoPEEmbedding(nn.Module):
+    """Polar Coordinate Positional Embedding (arXiv:2509.10534).
+
+    Decouples positive magnitudes via softplus from rotary phase offsets so the
+    inner product depends strictly on relative position (t_q - t_k).
+    """
+
+    def __init__(self, dim: int, base: float = 10000.0):
+        super().__init__()
+        if dim < 2 or dim % 2 != 0 or base <= 1:
+            raise ValueError("PoPEEmbedding requires even dim >= 2 and base > 1")
+        self.dim = dim
+        self.base = base
+        self.n_pairs = dim // 2
+        self.phase_bias = nn.Parameter(torch.zeros(self.n_pairs))
+
+    def forward(self, q: Tensor, k: Tensor, offset: int = 0, q_only: bool = False) -> tuple[Tensor, Tensor]:
+        if q.shape[-1] != self.dim or k.shape[-1] != self.dim:
+            raise ValueError(f"Expected last dimension {self.dim}, got {q.shape[-1]} and {k.shape[-1]}")
+        t_q, t_k = q.shape[-2], k.shape[-2]
+        with torch.autocast(device_type=q.device.type, enabled=False):
+            idx = torch.arange(self.n_pairs, device=q.device, dtype=torch.float32)
+            theta = torch.exp(-math.log(self.base) * idx / self.n_pairs)
+            q_pairs = q.float().reshape(*q.shape[:-1], self.n_pairs, 2)
+            mu_q = F.softplus(q_pairs.mean(-1))
+            pos_k = torch.arange(offset, offset + t_k, device=q.device, dtype=torch.float32)
+            if t_q == t_k:
+                pos_q = pos_k
+            elif t_q < t_k:
+                pos_q = pos_k[t_k - t_q:]
+            else:
+                pos_q = torch.arange(offset, offset + t_q, device=q.device, dtype=torch.float32)
+            clamp_bias = self.phase_bias.float().clamp(-math.pi, math.pi)
+            phi_q = pos_q[:, None] * theta[None, :] - clamp_bias[None, :]
+            q_rot = torch.stack((mu_q * phi_q.cos(), mu_q * phi_q.sin()), dim=-1).flatten(-2)
+            if q_only:
+                return q_rot.to(q.dtype), k
+            k_pairs = k.float().reshape(*k.shape[:-1], self.n_pairs, 2)
+            mu_k = F.softplus(k_pairs.mean(-1))
+            phi_k = pos_k[:, None] * theta[None, :]
+            k_rot = torch.stack((mu_k * phi_k.cos(), mu_k * phi_k.sin()), dim=-1).flatten(-2)
+        return q_rot.to(q.dtype), k_rot.to(k.dtype)

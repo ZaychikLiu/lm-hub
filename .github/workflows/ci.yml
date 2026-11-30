@@ -23,6 +23,7 @@ env:
 jobs:
   checks_and_tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -45,11 +46,16 @@ jobs:
 
   website_and_docs:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+          cache: "npm"
+          cache-dependency-path: |
+            website/package-lock.json
+            docs/package-lock.json
       - run: npm ci --prefix website
       - run: npm test --prefix website
       - run: npm run typecheck --prefix website

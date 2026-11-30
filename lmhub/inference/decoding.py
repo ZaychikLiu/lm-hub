@@ -7,15 +7,19 @@ and append hidden states as continuous embeddings; full prefixes are recomputed.
 """
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Callable, Hashable, Sequence
 from dataclasses import dataclass, field
+import inspect
+import math
 from typing import Any
 
 import torch
-from torch import Tensor
+from torch import Tensor, nn
+import torch.nn.functional as F
 
 from ..models.lm import ModularLM
+from ..models.norms import build_norm
 
 
 @dataclass
@@ -379,3 +383,972 @@ def streamed_gumbel_argmax(hidden, weight, tile_v=64, generator=None):
             best = torch.where(better, score, best)
             ids = torch.where(better, start + j, ids)
     return ids
+
+
+def _default_answer_key(candidate: Any) -> Hashable:
+    if isinstance(candidate, Tensor):
+        return tuple(candidate.detach().cpu().reshape(-1).tolist())
+    if isinstance(candidate, Hashable):
+        return candidate
+    return repr(candidate)
+
+
+def weighted_majority_vote(
+    candidates: Sequence[Any],
+    scores: Sequence[float] | Tensor,
+    answer_fn: Callable[[Any], Hashable] | None = None,
+) -> tuple[Any, dict[str, Any]]:
+    """Aggregate candidate scores by canonical answer and return ``(winner, info)``."""
+    if not candidates:
+        raise ValueError('candidates must be nonempty')
+    if isinstance(scores, Tensor):
+        score_list = [float(x) for x in scores.detach().cpu().reshape(-1).tolist()]
+    else:
+        score_list = [float(x) for x in scores]
+    if len(score_list) != len(candidates):
+        raise ValueError('candidates and scores must have the same length')
+    if any(not math.isfinite(s) for s in score_list):
+        raise ValueError('scores must be finite')
+
+    if min(score_list) < 0.0:
+        max_s = max(score_list)
+        exps = [math.exp(s - max_s) for s in score_list]
+        total_e = sum(exps)
+        weights = [e / total_e for e in exps]
+    else:
+        weights = score_list
+
+    key_fn = answer_fn or _default_answer_key
+    answer_weights: dict[Hashable, float] = defaultdict(float)
+    answer_counts: dict[Hashable, int] = defaultdict(int)
+    first_idx: dict[Hashable, int] = {}
+    best_idx: dict[Hashable, int] = {}
+
+    for idx, (cand, raw_s, w) in enumerate(zip(candidates, score_list, weights)):
+        ans = key_fn(cand)
+        answer_weights[ans] += w
+        answer_counts[ans] += 1
+        if ans not in first_idx:
+            first_idx[ans] = idx
+            best_idx[ans] = idx
+        elif raw_s > score_list[best_idx[ans]]:
+            best_idx[ans] = idx
+
+    winner_ans = max(
+        answer_weights,
+        key=lambda a: (answer_weights[a], answer_counts[a], -first_idx[a]),
+    )
+    info = {
+        'winner_answer': winner_ans,
+        'answer_weights': dict(answer_weights),
+        'answer_counts': dict(answer_counts),
+        'winner_weight': float(answer_weights[winner_ans]),
+        'total_weight': float(sum(answer_weights.values())),
+        'num_candidates': len(candidates),
+    }
+    return candidates[best_idx[winner_ans]], info
+
+
+def _positional_arity(fn: Callable[..., Any]) -> int:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return 2
+    count = 0
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_POSITIONAL:
+            return 2
+        if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
+            count += 1
+    return count
+
+
+def _aggregate_step_scores(step_scores: Sequence[float], agg: str) -> float:
+    if not step_scores:
+        return 0.0
+    if agg == 'min':
+        return min(step_scores)
+    if agg == 'prod':
+        if any(s < 0 for s in step_scores):
+            raise ValueError("agg='prod' requires nonnegative step scores")
+        return math.prod(step_scores)
+    if agg == 'last':
+        return step_scores[-1]
+    if agg == 'mean':
+        return sum(step_scores) / len(step_scores)
+    return sum(step_scores)
+
+
+def prm_step_beam_search(
+    expand_fn: Callable[..., Sequence[Any]],
+    prm_score_fn: Callable[..., Any],
+    prompt: Any,
+    *,
+    beam_width: int = 4,
+    branch_factor: int = 2,
+    max_steps: int = 8,
+    agg: str = 'min',
+) -> dict[str, Any]:
+    """Process-reward-guided step-level beam search."""
+    if beam_width < 1 or branch_factor < 1 or max_steps < 1:
+        raise ValueError('beam_width, branch_factor, and max_steps must be positive')
+    if agg not in {'min', 'prod', 'last', 'mean', 'sum'}:
+        raise ValueError("agg must be one of 'min', 'prod', 'last', 'mean', 'sum'")
+
+    expand_arity = _positional_arity(expand_fn)
+    score_arity = _positional_arity(prm_score_fn)
+
+    beams: list[dict[str, Any]] = [
+        {'state': prompt, 'step_scores': [], 'score': 0.0, 'done': False}
+    ]
+    steps_run = 0
+    for _ in range(max_steps):
+        if all(beam['done'] for beam in beams):
+            break
+        steps_run += 1
+        candidates: list[dict[str, Any]] = []
+        for beam in beams:
+            if beam['done']:
+                candidates.append(beam)
+                continue
+            expansions = (
+                expand_fn(beam['state'], branch_factor)
+                if expand_arity >= 2
+                else expand_fn(beam['state'])
+            )
+            expansion_list = list(expansions)[:branch_factor]
+            if not expansion_list:
+                candidates.append({**beam, 'done': True})
+                continue
+            for item in expansion_list:
+                if isinstance(item, dict) and 'state' in item:
+                    next_state = item['state']
+                    is_done = bool(item.get('done', False))
+                elif isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], bool):
+                    next_state, is_done = item
+                else:
+                    next_state, is_done = item, False
+
+                raw = (
+                    prm_score_fn(prompt, next_state)
+                    if score_arity >= 2
+                    else prm_score_fn(next_state)
+                )
+                if isinstance(raw, Tensor):
+                    flat = [float(x) for x in raw.detach().cpu().reshape(-1).tolist()]
+                    if len(flat) > 1:
+                        step_scores = flat
+                    elif len(flat) == 1:
+                        step_scores = [*beam['step_scores'], flat[0]]
+                    else:
+                        raise ValueError('prm_score_fn returned an empty tensor')
+                elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+                    step_scores = [float(x) for x in raw]
+                else:
+                    step_scores = [*beam['step_scores'], float(raw)]
+                if any(not math.isfinite(s) for s in step_scores):
+                    raise ValueError('prm_score_fn must return finite scores')
+                agg_score = _aggregate_step_scores(step_scores, agg)
+                candidates.append({
+                    'state': next_state,
+                    'step_scores': step_scores,
+                    'score': agg_score,
+                    'done': is_done,
+                })
+        candidates.sort(key=lambda b: b['score'], reverse=True)
+        beams = candidates[:beam_width]
+
+    best = beams[0]
+    return {
+        'best': best['state'],
+        'best_score': best['score'],
+        'best_step_scores': list(best['step_scores']),
+        'beams': [
+            {
+                'state': b['state'],
+                'score': b['score'],
+                'step_scores': list(b['step_scores']),
+                'done': b['done'],
+            }
+            for b in beams
+        ],
+        'steps': steps_run,
+        'agg': agg,
+    }
+
+
+class BudgetForcingController:
+    """Enforce min/max thinking token bounds (s1 budget forcing)."""
+
+    def __init__(
+        self,
+        min_think_tokens: int,
+        max_think_tokens: int,
+        end_think_id: int,
+        wait_token_id: int | None = None,
+    ) -> None:
+        if min_think_tokens < 0 or max_think_tokens < min_think_tokens:
+            raise ValueError('Require 0 <= min_think_tokens <= max_think_tokens')
+        if end_think_id < 0 or (wait_token_id is not None and wait_token_id < 0):
+            raise ValueError('Token IDs must be nonnegative')
+        self.min_think_tokens = int(min_think_tokens)
+        self.max_think_tokens = int(max_think_tokens)
+        self.end_think_id = int(end_think_id)
+        self.wait_token_id = None if wait_token_id is None else int(wait_token_id)
+        self.think_tokens = 0
+        self.finished = False
+
+    def reset(self) -> None:
+        self.think_tokens = 0
+        self.finished = False
+
+    def should_suppress_end(self, think_tokens: int | None = None) -> bool:
+        count = self.think_tokens if think_tokens is None else think_tokens
+        return count < self.min_think_tokens
+
+    def should_force_end(self, think_tokens: int | None = None) -> bool:
+        count = self.think_tokens if think_tokens is None else think_tokens
+        return count >= self.max_think_tokens
+
+    def mask_logits(self, logits: Tensor, think_tokens: int | None = None) -> Tensor:
+        if logits.ndim < 1 or self.end_think_id >= logits.shape[-1]:
+            raise ValueError('logits must include end_think_id in the vocabulary axis')
+        count = self.think_tokens if think_tokens is None else think_tokens
+        if count >= self.max_think_tokens:
+            forced = torch.full_like(logits, -torch.inf)
+            end_val = logits[..., self.end_think_id]
+            forced[..., self.end_think_id] = torch.where(
+                torch.isfinite(end_val), end_val, torch.zeros_like(end_val)
+            )
+            return forced
+        if count < self.min_think_tokens:
+            masked = logits.clone()
+            masked[..., self.end_think_id] = -torch.inf
+            return masked
+        return logits
+
+    def step(self, token_id: int | Tensor, think_tokens: int | None = None) -> int | Tensor:
+        stateless = think_tokens is not None
+        count = think_tokens if stateless else self.think_tokens
+        if isinstance(token_id, Tensor):
+            out = token_id.clone()
+            if count >= self.max_think_tokens:
+                out.fill_(self.end_think_id)
+                if not stateless:
+                    self.finished = True
+            elif count < self.min_think_tokens and self.wait_token_id is not None:
+                is_end = out.eq(self.end_think_id)
+                out = torch.where(is_end, torch.full_like(out, self.wait_token_id), out)
+                if not stateless:
+                    self.think_tokens += 1
+            else:
+                if not stateless:
+                    if bool(out.eq(self.end_think_id).all().item()):
+                        self.finished = True
+                    else:
+                        self.think_tokens += 1
+            return out
+
+        tok = int(token_id)
+        if count >= self.max_think_tokens:
+            if not stateless:
+                self.finished = True
+            return self.end_think_id
+        if tok == self.end_think_id:
+            if count < self.min_think_tokens and self.wait_token_id is not None:
+                if not stateless:
+                    self.think_tokens += 1
+                return self.wait_token_id
+            if not stateless:
+                self.finished = True
+            return self.end_think_id
+        if not stateless:
+            self.think_tokens += 1
+        return tok
+
+    __call__ = mask_logits
+
+
+class Eagle3DraftHead(nn.Module):
+    """EAGLE-3 multi-layer feature fusion draft head with Training-Time Test unrolling."""
+
+    def __init__(
+        self,
+        d_model: int,
+        vocab_size: int,
+        *,
+        n_heads: int | None = None,
+        d_ff: int | None = None,
+        token_embedding: nn.Embedding | None = None,
+        lm_head: nn.Linear | None = None,
+        norm_eps: float = 1e-6,
+    ) -> None:
+        super().__init__()
+        if d_model < 1 or vocab_size < 1:
+            raise ValueError('d_model and vocab_size must be positive')
+        heads = math.gcd(d_model, 4) if n_heads is None else int(n_heads)
+        if heads < 1 or d_model % heads != 0:
+            raise ValueError('n_heads must be positive and divide d_model')
+        self.d_model = int(d_model)
+        self.vocab_size = int(vocab_size)
+        self.n_heads = heads
+        self.head_dim = self.d_model // self.n_heads
+        hidden_ff = max(self.d_model, round(2.75 * self.d_model)) if d_ff is None else int(d_ff)
+
+        self.token_embedding = (
+            token_embedding if token_embedding is not None else nn.Embedding(self.vocab_size, self.d_model)
+        )
+        self.lm_head = (
+            lm_head if lm_head is not None else nn.Linear(self.d_model, self.vocab_size, bias=False)
+        )
+
+        self.fc = nn.Linear(3 * self.d_model, self.d_model, bias=False)
+        self.feature_norm = build_norm('rmsnorm', self.d_model, norm_eps)
+        self.embed_proj = nn.Linear(2 * self.d_model, self.d_model, bias=False)
+
+        self.attn_norm = build_norm('rmsnorm', self.d_model, norm_eps)
+        self.q_proj = nn.Linear(self.d_model, self.d_model, bias=False)
+        self.k_proj = nn.Linear(self.d_model, self.d_model, bias=False)
+        self.v_proj = nn.Linear(self.d_model, self.d_model, bias=False)
+        self.o_proj = nn.Linear(self.d_model, self.d_model, bias=False)
+
+        self.mlp_norm = build_norm('rmsnorm', self.d_model, norm_eps)
+        self.w_gate = nn.Linear(self.d_model, hidden_ff, bias=False)
+        self.w_up = nn.Linear(self.d_model, hidden_ff, bias=False)
+        self.w_down = nn.Linear(hidden_ff, self.d_model, bias=False)
+
+        self.out_norm = build_norm('rmsnorm', self.d_model, norm_eps)
+
+    def fuse_features(self, hidden_states: Sequence[Tensor] | Tensor) -> Tensor:
+        if isinstance(hidden_states, (tuple, list)):
+            if len(hidden_states) != 3:
+                raise ValueError('Eagle3DraftHead requires exactly 3 target hidden layers [h_low, h_mid, h_high]')
+            base_shape = hidden_states[0].shape
+            if len(base_shape) != 3 or base_shape[-1] != self.d_model:
+                raise ValueError('Target hidden states must have shape [batch, seq_len, d_model]')
+            if any(h.shape != base_shape for h in hidden_states[1:]):
+                raise ValueError('Target hidden layers must have identical shapes')
+            cat = torch.cat(hidden_states, dim=-1)
+            return self.fc(cat)
+        if hidden_states.ndim != 3:
+            raise ValueError('hidden_states must be [batch, seq_len, d_model or 3*d_model]')
+        if hidden_states.shape[-1] == 3 * self.d_model:
+            return self.fc(hidden_states)
+        if hidden_states.shape[-1] == self.d_model:
+            return hidden_states
+        raise ValueError('hidden_states last dim must equal d_model or 3*d_model')
+
+    def forward(self, hidden_states: Sequence[Tensor] | Tensor, next_tokens: Tensor) -> dict[str, Tensor]:
+        fused = self.fuse_features(hidden_states)
+        if next_tokens.ndim != 2 or next_tokens.shape != fused.shape[:2]:
+            raise ValueError('next_tokens must have shape [batch, seq_len] matching hidden_states')
+        tok_emb = self.token_embedding(next_tokens).to(fused.dtype)
+        x = self.embed_proj(torch.cat((tok_emb, self.feature_norm(fused)), dim=-1))
+
+        b, t, _ = x.shape
+        h = self.attn_norm(x)
+        q = self.q_proj(h).view(b, t, self.n_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(h).view(b, t, self.n_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(h).view(b, t, self.n_heads, self.head_dim).transpose(1, 2)
+        scores = (q.float() @ k.float().transpose(-2, -1)) / math.sqrt(self.head_dim)
+        causal = torch.tril(torch.ones((t, t), dtype=torch.bool, device=x.device))
+        scores = scores.masked_fill(~causal, -torch.finfo(torch.float32).max)
+        probs = scores.softmax(dim=-1)
+        attn_out = (probs @ v.float()).to(x.dtype).transpose(1, 2).contiguous().view(b, t, self.d_model)
+        x = x + self.o_proj(attn_out)
+
+        m = self.mlp_norm(x)
+        x = x + self.w_down(F.silu(self.w_gate(m)) * self.w_up(m))
+        logits = self.lm_head(self.out_norm(x))
+        return {'logits': logits, 'hidden': x}
+
+    def ttt_unroll_loss(
+        self,
+        hidden_states: Sequence[Tensor] | Tensor,
+        input_ids: Tensor,
+        target_logits: Tensor | None = None,
+        *,
+        targets: Tensor | None = None,
+        unroll_steps: int = 3,
+        decay: float = 0.8,
+        mask: Tensor | None = None,
+    ) -> Tensor:
+        """Training-Time Test unrolled draft loss over multi-step self-generated features."""
+        if unroll_steps < 1 or decay <= 0 or not math.isfinite(decay):
+            raise ValueError('unroll_steps must be >= 1 and decay must be positive')
+        if input_ids.ndim != 2 or input_ids.shape[1] < 2:
+            raise ValueError('input_ids must have shape [batch, seq_len >= 2]')
+        g = self.fuse_features(hidden_states)
+        if g.shape[:2] != input_ids.shape:
+            raise ValueError('hidden_states batch/seq_len must match input_ids')
+        t_len = input_ids.shape[1]
+        if target_logits is not None:
+            if target_logits.shape != (input_ids.shape[0], t_len, self.vocab_size):
+                raise ValueError('target_logits must have shape [batch, seq_len, vocab_size]')
+            t_logits_all = target_logits.detach().float()
+            hard_targets = None
+        else:
+            t_logits_all = None
+            if targets is None:
+                hard_targets = F.pad(input_ids[:, 1:], (0, 1), value=-100)
+            else:
+                if targets.shape != input_ids.shape:
+                    raise ValueError('targets must match input_ids shape')
+                hard_targets = targets
+        if mask is not None and mask.shape != input_ids.shape:
+            raise ValueError('mask must match input_ids shape')
+
+        steps = min(unroll_steps, t_len - 1)
+        total_loss = g.new_zeros((), dtype=torch.float32)
+        total_weight = 0.0
+        cur_state = g
+        for k in range(steps):
+            length = t_len - 1 - k
+            step_in_h = cur_state[:, :length]
+            step_toks = input_ids[:, 1 + k : t_len]
+            out = self.forward(step_in_h, step_toks)
+            draft_logits = out['logits'].float()
+            cur_state = out['hidden']
+            if t_logits_all is not None:
+                tgt_logp = t_logits_all[:, 1 + k : t_len].log_softmax(-1)
+                draft_logp = draft_logits.log_softmax(-1)
+                per_tok = (tgt_logp.exp() * (tgt_logp - draft_logp)).sum(-1)
+                if mask is not None:
+                    w_mask = mask[:, 1 + k : t_len].to(per_tok.dtype)
+                    step_loss = (torch.where(w_mask.bool(), per_tok, 0.0) * w_mask).sum() / w_mask.sum().clamp_min(1)
+                else:
+                    step_loss = per_tok.mean()
+            else:
+                step_tgt = hard_targets[:, 1 + k : t_len]
+                valid = step_tgt.ne(-100)
+                if mask is not None:
+                    valid = valid & mask[:, 1 + k : t_len].bool()
+                per_tok = F.cross_entropy(
+                    draft_logits.reshape(-1, self.vocab_size),
+                    step_tgt.reshape(-1),
+                    ignore_index=-100,
+                    reduction='none',
+                ).reshape_as(step_tgt)
+                w_mask = valid.to(per_tok.dtype)
+                step_loss = (torch.where(valid, per_tok, 0.0) * w_mask).sum() / w_mask.sum().clamp_min(1)
+            weight = decay ** k
+            total_loss = total_loss + weight * step_loss
+            total_weight += weight
+        return total_loss / total_weight
+
+
+def build_tree_attention_mask(parents: Sequence[int] | Tensor) -> Tensor:
+    """Build an [N, N] boolean ancestor-inclusive attention mask from parent indices."""
+    parent_list = parents.detach().cpu().tolist() if isinstance(parents, Tensor) else list(parents)
+    n = len(parent_list)
+    if n == 0:
+        raise ValueError('parents must be nonempty')
+    for i, p in enumerate(parent_list):
+        if isinstance(p, bool) or not isinstance(p, int) or p < -1 or p >= n or p == i:
+            raise ValueError(f'Invalid parent index {p!r} at node {i}')
+    device = parents.device if isinstance(parents, Tensor) else torch.device('cpu')
+    mask = torch.zeros((n, n), dtype=torch.bool, device=device)
+    for i in range(n):
+        cur = i
+        steps = 0
+        while cur != -1:
+            mask[i, cur] = True
+            cur = parent_list[cur]
+            steps += 1
+            if steps > n:
+                raise ValueError('Cycle detected in tree parent indices')
+    return mask
+
+
+@torch.no_grad()
+def tree_speculative_verify(
+    tree_tokens: Tensor,
+    parent_indices: Sequence[int] | Tensor,
+    draft_probs: Tensor,
+    target_probs: Tensor,
+    stochastic: bool = True,
+    generator: torch.Generator | None = None,
+) -> dict[str, Any]:
+    """Verify a speculative token tree (greedy or SpecInfer exact residual sampling)."""
+    if tree_tokens.ndim != 1 or tree_tokens.dtype not in (torch.int32, torch.int64):
+        raise ValueError('tree_tokens must be a 1-D integer tensor')
+    n = tree_tokens.numel()
+    if n == 0:
+        raise ValueError('tree_tokens must be nonempty')
+    parent_list = (
+        parent_indices.detach().cpu().tolist()
+        if isinstance(parent_indices, Tensor)
+        else list(parent_indices)
+    )
+    if len(parent_list) != n:
+        raise ValueError('parent_indices must match tree_tokens length')
+    build_tree_attention_mask(parent_list)
+
+    if (
+        draft_probs.ndim != 2
+        or target_probs.ndim != 2
+        or draft_probs.shape[0] != n
+        or target_probs.shape[0] not in (n, n + 1)
+        or draft_probs.shape[1] != target_probs.shape[1]
+        or draft_probs.shape[1] == 0
+    ):
+        raise ValueError('Expected draft_probs [N, V] and target_probs [N or N+1, V]')
+    if draft_probs.device != target_probs.device or tree_tokens.device != target_probs.device:
+        raise ValueError('All inputs must share a device')
+    for probs in (draft_probs, target_probs):
+        if (
+            not torch.isfinite(probs).all()
+            or (probs < 0).any()
+            or not torch.allclose(
+                probs.sum(-1), torch.ones_like(probs.sum(-1)), atol=1e-5, rtol=1e-5
+            )
+        ):
+            raise ValueError('Probability rows must be finite, nonnegative and normalized')
+    if (tree_tokens < 0).any() or (tree_tokens >= draft_probs.shape[-1]).any():
+        raise ValueError('Tree token outside vocabulary')
+
+    children: dict[int, list[int]] = defaultdict(list)
+    for idx, p in enumerate(parent_list):
+        children[p].append(idx)
+
+    has_root_row = target_probs.shape[0] == n + 1
+    accepted_indices: list[int] = []
+    accepted_tokens: list[Tensor] = []
+    cur_parent = -1
+    rejected = False
+    bonus_token: Tensor | None = None
+
+    while True:
+        kids = children.get(cur_parent, [])
+        if not kids:
+            if has_root_row and cur_parent >= 0:
+                p_bonus = target_probs[cur_parent + 1]
+                if stochastic:
+                    bonus_token = torch.multinomial(p_bonus.double(), 1, generator=generator).to(tree_tokens.dtype)
+                else:
+                    bonus_token = p_bonus.argmax(-1, keepdim=True).to(tree_tokens.dtype)
+            break
+
+        p_base = target_probs[cur_parent + 1] if has_root_row else target_probs[kids[0]]
+        if not stochastic:
+            target_tok = p_base.argmax(-1)
+            matched_child = next((c for c in kids if tree_tokens[c].eq(target_tok)), None)
+            if matched_child is not None:
+                accepted_indices.append(matched_child)
+                accepted_tokens.append(tree_tokens[matched_child : matched_child + 1])
+                cur_parent = matched_child
+            else:
+                rejected = True
+                bonus_token = target_tok.unsqueeze(0).to(tree_tokens.dtype)
+                break
+        else:
+            p_cur = p_base.double()
+            accepted_child = None
+            for idx_k, child in enumerate(kids):
+                tok = tree_tokens[child]
+                q = draft_probs[child].double()
+                q_tok = q[tok]
+                if q_tok <= 0:
+                    raise ValueError('A sampled draft token must have positive draft probability')
+                p_tok = p_cur[tok]
+                u = torch.rand((), device=p_cur.device, generator=generator)
+                if u < (p_tok / q_tok).clamp(max=1.0):
+                    accepted_child = child
+                    break
+                residual = (p_cur - q).clamp_min(0.0)
+                res_sum = residual.sum()
+                if res_sum > 0:
+                    p_cur = residual / res_sum
+                elif not has_root_row and idx_k + 1 < len(kids):
+                    p_cur = target_probs[kids[idx_k + 1]].double()
+
+            if accepted_child is not None:
+                accepted_indices.append(accepted_child)
+                accepted_tokens.append(tree_tokens[accepted_child : accepted_child + 1])
+                cur_parent = accepted_child
+            else:
+                rejected = True
+                bonus_token = torch.multinomial(p_cur, 1, generator=generator).to(tree_tokens.dtype)
+                break
+
+    if bonus_token is not None:
+        accepted_tokens.append(bonus_token)
+    out_tokens = (
+        torch.cat(accepted_tokens, dim=0)
+        if accepted_tokens
+        else tree_tokens.new_empty((0,))
+    )
+    return {
+        'tokens': out_tokens,
+        'accepted_indices': accepted_indices,
+        'accepted_length': len(accepted_indices),
+        'accepted_prefix_length': len(accepted_indices),
+        'rejected': rejected,
+    }
+
+
+@dataclass
+class _BoundedPrefixNode:
+    key: Hashable | None = None
+    parent: '_BoundedPrefixNode | None' = None
+    children: dict[Hashable, '_BoundedPrefixNode'] = field(default_factory=dict)
+    tier: str | None = None  # 'hbm' | 'dram' | None (root)
+    value: Any = None
+    last_access: float = 0.0
+    access_seq: int = 0
+    depth: int = 0
+
+
+class BoundedPrefixCacheSimulator:
+    """Bounded HBM/DRAM radix prefix cache with LRU leaf eviction, TTL expiry, and SSM replay metrics."""
+
+    def __init__(
+        self,
+        hbm_blocks: int,
+        dram_blocks: int = 0,
+        ttl_s: float = 300.0,
+        block_tokens: int = 16,
+        ssm_checkpoint_stride: int | None = None,
+        pcie_gb_s: float = 64.0,
+        block_bytes: int = 1024 * 1024,
+    ) -> None:
+        if hbm_blocks < 0 or dram_blocks < 0 or (hbm_blocks + dram_blocks) < 1:
+            raise ValueError('Require hbm_blocks >= 0, dram_blocks >= 0, and total capacity >= 1')
+        if ttl_s <= 0 or not math.isfinite(ttl_s):
+            raise ValueError('ttl_s must be positive and finite')
+        if block_tokens < 1:
+            raise ValueError('block_tokens must be positive')
+        if ssm_checkpoint_stride is not None and ssm_checkpoint_stride < 1:
+            raise ValueError('ssm_checkpoint_stride must be positive when set')
+        if pcie_gb_s <= 0 or not math.isfinite(pcie_gb_s) or block_bytes < 1:
+            raise ValueError('pcie_gb_s and block_bytes must be positive')
+
+        self.hbm_blocks = int(hbm_blocks)
+        self.dram_blocks = int(dram_blocks)
+        self.ttl_s = float(ttl_s)
+        self.block_tokens = int(block_tokens)
+        self.ssm_checkpoint_stride = None if ssm_checkpoint_stride is None else int(ssm_checkpoint_stride)
+        self.pcie_gb_s = float(pcie_gb_s)
+        self.block_bytes = int(block_bytes)
+
+        self.root = _BoundedPrefixNode(tier=None, depth=0)
+        self._hbm_count = 0
+        self._dram_count = 0
+        self._seq = 0
+        self._last_time = 0.0
+
+        self.requests = 0
+        self.hits = 0
+        self.hbm_hits = 0
+        self.dram_hits = 0
+        self.misses = 0
+        self.evictions = 0
+        self.demotions = 0
+        self.promotions = 0
+        self.ttl_evictions = 0
+        self.total_matched_tokens = 0
+        self.ssm_recompute_tokens = 0
+        self.pcie_transfer_bytes = 0
+        self.pcie_transfer_ms = 0.0
+
+    def _next_seq(self) -> int:
+        self._seq += 1
+        return self._seq
+
+    def _resolve_time(self, now: float | None) -> float:
+        if now is None:
+            return self._last_time
+        t = float(now)
+        if not math.isfinite(t):
+            raise ValueError('now must be finite')
+        if t > self._last_time:
+            self._last_time = t
+        return t
+
+    def _all_nodes(self) -> list[_BoundedPrefixNode]:
+        nodes: list[_BoundedPrefixNode] = []
+        stack = list(self.root.children.values())
+        while stack:
+            node = stack.pop()
+            nodes.append(node)
+            stack.extend(node.children.values())
+        return nodes
+
+    def _remove_subtree(self, node: _BoundedPrefixNode) -> int:
+        removed = 0
+        stack = [node]
+        while stack:
+            cur = stack.pop()
+            stack.extend(cur.children.values())
+            if cur.tier == 'hbm':
+                self._hbm_count -= 1
+            elif cur.tier == 'dram':
+                self._dram_count -= 1
+            removed += 1
+        if node.parent is not None and node.key in node.parent.children:
+            del node.parent.children[node.key]
+        return removed
+
+    def purge_expired(self, now: float | None = None) -> int:
+        """Remove all blocks whose idle time reaches or exceeds ``ttl_s``."""
+        now_t = self._resolve_time(now)
+        expired_roots: list[_BoundedPrefixNode] = []
+        stack = list(self.root.children.values())
+        while stack:
+            node = stack.pop()
+            if now_t - node.last_access >= self.ttl_s:
+                expired_roots.append(node)
+            else:
+                stack.extend(node.children.values())
+        removed = 0
+        for node in expired_roots:
+            removed += self._remove_subtree(node)
+        self.ttl_evictions += removed
+        return removed
+
+    def _evict_dram_leaf(self, protected: set[int] | None = None) -> bool:
+        protected = protected or set()
+        leaves = [
+            node for node in self._all_nodes()
+            if node.tier == 'dram' and not node.children and id(node) not in protected
+        ]
+        if not leaves:
+            return False
+        victim = min(leaves, key=lambda n: (n.last_access, n.access_seq))
+        del victim.parent.children[victim.key]
+        self._dram_count -= 1
+        self.evictions += 1
+        return True
+
+    def _evict_hbm_leaf(self, protected: set[int] | None = None) -> tuple[bool, int]:
+        """Evict one HBM leaf (demoting to DRAM if available). Returns (evicted, pcie_bytes)."""
+        protected = protected or set()
+        leaves = [
+            node for node in self._all_nodes()
+            if node.tier == 'hbm'
+            and id(node) not in protected
+            and all(child.tier != 'hbm' for child in node.children.values())
+        ]
+        if not leaves:
+            return False, 0
+        victim = min(leaves, key=lambda n: (n.last_access, n.access_seq))
+        if self.dram_blocks > 0:
+            pcie_bytes = 0
+            while self._dram_count >= self.dram_blocks:
+                if not self._evict_dram_leaf(protected):
+                    break
+            if self._dram_count < self.dram_blocks:
+                victim.tier = 'dram'
+                self._hbm_count -= 1
+                self._dram_count += 1
+                self.demotions += 1
+                pcie_bytes += self.block_bytes
+                return True, pcie_bytes
+        if not victim.children:
+            del victim.parent.children[victim.key]
+            self._hbm_count -= 1
+            self.evictions += 1
+            return True, 0
+        return False, 0
+
+    def _protected_ancestors(self, node: _BoundedPrefixNode) -> set[int]:
+        ids: set[int] = set()
+        cur: _BoundedPrefixNode | None = node
+        while cur is not None and cur is not self.root:
+            ids.add(id(cur))
+            cur = cur.parent
+        return ids
+
+    def access(
+        self,
+        block_keys: Sequence[Hashable],
+        *,
+        now: float | None = None,
+        insert_missing: bool = True,
+        values: Sequence[Any] | None = None,
+    ) -> dict[str, Any]:
+        """Lookup ``block_keys``, promote DRAM hits, insert missing suffix blocks, and report metrics."""
+        if values is not None and len(values) != len(block_keys):
+            raise ValueError('Provide one payload per block key')
+        now_t = self._resolve_time(now)
+        expired_now = self.purge_expired(now_t)
+
+        node = self.root
+        matched = 0
+        req_hbm_hits = 0
+        req_dram_hits = 0
+        req_promotions = 0
+        req_pcie_bytes = 0
+        matched_values: list[Any] = []
+
+        for key in block_keys:
+            child = node.children.get(key)
+            if child is None:
+                break
+            child.last_access = now_t
+            child.access_seq = self._next_seq()
+            if child.tier == 'hbm':
+                req_hbm_hits += 1
+            else:
+                req_dram_hits += 1
+                if self.hbm_blocks > 0:
+                    protected = self._protected_ancestors(node)
+                    while self._hbm_count >= self.hbm_blocks:
+                        evicted, demote_bytes = self._evict_hbm_leaf(protected)
+                        req_pcie_bytes += demote_bytes
+                        if not evicted:
+                            break
+                    if self._hbm_count < self.hbm_blocks:
+                        child.tier = 'hbm'
+                        self._dram_count -= 1
+                        self._hbm_count += 1
+                        req_promotions += 1
+                        self.promotions += 1
+                        req_pcie_bytes += self.block_bytes
+            matched_values.append(child.value)
+            matched += 1
+            node = child
+
+        req_misses = len(block_keys) - matched
+        inserted = 0
+        if insert_missing and req_misses > 0:
+            for offset, key in enumerate(block_keys[matched:]):
+                val = None if values is None else values[matched + offset]
+                protected = self._protected_ancestors(node)
+                placed_tier: str | None = None
+                if self.hbm_blocks > 0 and (node is self.root or node.tier == 'hbm'):
+                    while self._hbm_count >= self.hbm_blocks:
+                        evicted, demote_bytes = self._evict_hbm_leaf(protected)
+                        req_pcie_bytes += demote_bytes
+                        if not evicted:
+                            break
+                    if self._hbm_count < self.hbm_blocks:
+                        placed_tier = 'hbm'
+                if placed_tier is None and self.dram_blocks > 0:
+                    while self._dram_count >= self.dram_blocks:
+                        if not self._evict_dram_leaf(protected):
+                            break
+                    if self._dram_count < self.dram_blocks:
+                        placed_tier = 'dram'
+                if placed_tier is None:
+                    break
+                new_node = _BoundedPrefixNode(
+                    key=key,
+                    parent=node,
+                    tier=placed_tier,
+                    value=val,
+                    last_access=now_t,
+                    access_seq=self._next_seq(),
+                    depth=node.depth + 1,
+                )
+                node.children[key] = new_node
+                if placed_tier == 'hbm':
+                    self._hbm_count += 1
+                else:
+                    self._dram_count += 1
+                node = new_node
+                inserted += 1
+
+        matched_tokens = matched * self.block_tokens
+        total_tokens = len(block_keys) * self.block_tokens
+        suffix_tokens = req_misses * self.block_tokens
+        if self.ssm_checkpoint_stride is not None:
+            ssm_checkpoint_tokens = (matched_tokens // self.ssm_checkpoint_stride) * self.ssm_checkpoint_stride
+            ssm_recompute_tokens = matched_tokens - ssm_checkpoint_tokens
+        else:
+            ssm_checkpoint_tokens = matched_tokens
+            ssm_recompute_tokens = 0
+        total_recompute_tokens = suffix_tokens + ssm_recompute_tokens
+        pcie_ms = req_pcie_bytes / (self.pcie_gb_s * 1e9) * 1e3
+
+        self.requests += 1
+        self.hits += matched
+        self.hbm_hits += req_hbm_hits
+        self.dram_hits += req_dram_hits
+        self.misses += req_misses
+        self.total_matched_tokens += matched_tokens
+        self.ssm_recompute_tokens += ssm_recompute_tokens
+        self.pcie_transfer_bytes += req_pcie_bytes
+        self.pcie_transfer_ms += pcie_ms
+
+        return {
+            'matched_blocks': matched,
+            'hbm_hits': req_hbm_hits,
+            'dram_hits': req_dram_hits,
+            'misses': req_misses,
+            'inserted_blocks': inserted,
+            'expired_blocks': expired_now,
+            'promotions': req_promotions,
+            'matched_tokens': matched_tokens,
+            'total_tokens': total_tokens,
+            'ssm_checkpoint_tokens': ssm_checkpoint_tokens,
+            'ssm_recompute_tokens': ssm_recompute_tokens,
+            'total_recompute_tokens': total_recompute_tokens,
+            'pcie_transfer_bytes': req_pcie_bytes,
+            'pcie_transfer_ms': pcie_ms,
+            'values': matched_values,
+        }
+
+    def insert(
+        self,
+        block_keys: Sequence[Hashable],
+        values: Sequence[Any] | None = None,
+        *,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        return self.access(block_keys, now=now, insert_missing=True, values=values)
+
+    def lookup(
+        self,
+        block_keys: Sequence[Hashable],
+        *,
+        now: float | None = None,
+    ) -> tuple[int, list[Any]]:
+        res = self.access(block_keys, now=now, insert_missing=False)
+        return res['matched_blocks'], res['values']
+
+    @property
+    def hit_rate(self) -> float:
+        return self.hits / max(1, self.hits + self.misses)
+
+    def stats(self) -> dict[str, int | float]:
+        return {
+            'hbm_used': self._hbm_count,
+            'dram_used': self._dram_count,
+            'hbm_capacity': self.hbm_blocks,
+            'dram_capacity': self.dram_blocks,
+            'hits': self.hits,
+            'hbm_hits': self.hbm_hits,
+            'dram_hits': self.dram_hits,
+            'misses': self.misses,
+            'requests': self.requests,
+            'hit_rate': self.hit_rate,
+            'evictions': self.evictions,
+            'demotions': self.demotions,
+            'promotions': self.promotions,
+            'ttl_evictions': self.ttl_evictions,
+            'total_matched_tokens': self.total_matched_tokens,
+            'ssm_recompute_tokens': self.ssm_recompute_tokens,
+            'pcie_transfer_bytes': self.pcie_transfer_bytes,
+            'pcie_transfer_ms': self.pcie_transfer_ms,
+        }
+
+    def clear(self) -> None:
+        self.root = _BoundedPrefixNode(tier=None, depth=0)
+        self._hbm_count = 0
+        self._dram_count = 0
+        self._seq = 0
+        self._last_time = 0.0
+        self.requests = 0
+        self.hits = 0
+        self.hbm_hits = 0
+        self.dram_hits = 0
+        self.misses = 0
+        self.evictions = 0
+        self.demotions = 0
+        self.promotions = 0
+        self.ttl_evictions = 0
+        self.total_matched_tokens = 0
+        self.ssm_recompute_tokens = 0
+        self.pcie_transfer_bytes = 0
+        self.pcie_transfer_ms = 0.0

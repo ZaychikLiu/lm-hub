@@ -26,9 +26,33 @@ interface ModelAtlasViewProps {
   onResetFamily: () => void;
 }
 
-const FACETS = ['mixer', 'ffn', 'loop_mode', 'residual', 'memory_aug'] as const;
+const FACETS = ['mixer', 'pe', 'norm', 'ffn', 'loop_mode', 'residual', 'memory_aug'] as const;
 const PAGE_SIZE = 9;
 const REPO = 'https://github.com/ZaychikLiu/lm-hub';
+
+type PresetLens = 'all' | 'flagship' | 'reference' | 'study' | 'archive';
+const FLAGSHIP_FALLBACK = new Set([
+  'dense_gqa',
+  'gdn',
+  'kda',
+  'mla',
+  'k3',
+  'nanogpt_speedrun',
+  'hybrid_kda_mla_3_1',
+  'dsa_moe',
+  'attnres_canon_abcd',
+  'loop_prc_moe',
+]);
+
+function resolvePresetLens(p: PresetRecord, measured: boolean): Exclude<PresetLens, 'all'> {
+  const tier = p.tier?.trim().toLowerCase();
+  if (tier === 'flagship' || tier === 'reference' || tier === 'study' || tier === 'archive') {
+    return tier;
+  }
+  if (FLAGSHIP_FALLBACK.has(p.name)) return 'flagship';
+  if (measured) return 'reference';
+  return 'study';
+}
 
 export const ModelAtlasView: React.FC<ModelAtlasViewProps> = ({
   presets,
@@ -54,6 +78,7 @@ export const ModelAtlasView: React.FC<ModelAtlasViewProps> = ({
   );
   const measuredMap = useMemo(() => new Map(runs.map((r) => [r.preset, r])), [runs]);
   const [query, setQuery] = useState('');
+  const [lens, setLens] = useState<PresetLens>('all');
   const [facets, setFacets] = useState<Partial<Record<typeof FACETS[number], string>>>({});
   const [measuredOnly, setMeasuredOnly] = useState(false);
   const [arxivOnly, setArxivOnly] = useState(false);
@@ -92,10 +117,25 @@ export const ModelAtlasView: React.FC<ModelAtlasViewProps> = ({
     rule?.scrollIntoView?.({ block: 'start' });
   }, [initialRuleId]);
 
+  const lensCounts = useMemo(() => {
+    const counts: Record<PresetLens, number> = {
+      all: presets.length,
+      flagship: 0,
+      reference: 0,
+      study: 0,
+      archive: 0,
+    };
+    for (const p of presets) {
+      counts[resolvePresetLens(p, measuredMap.has(p.name))]++;
+    }
+    return counts;
+  }, [presets, measuredMap]);
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return presets.filter((p) => {
       if (activeFamily !== 'all' && p.family !== activeFamily) return false;
+      if (lens !== 'all' && resolvePresetLens(p, measuredMap.has(p.name)) !== lens) return false;
       if (FACETS.some((key) => facets[key] && p.config_summary[key] !== facets[key])) return false;
       if (measuredOnly && !measuredMap.has(p.name)) return false;
       if (arxivOnly && !p.arxiv_id) return false;
@@ -113,7 +153,7 @@ export const ModelAtlasView: React.FC<ModelAtlasViewProps> = ({
         : sort === 'kv' ? p.cost_audit.kv_or_state_bytes_per_token : p.cost_audit.params_active;
       return sort === 'name' ? a.name.localeCompare(b.name) : value(a) - value(b) || a.name.localeCompare(b.name);
     });
-  }, [presets, activeFamily, query, facets, measuredOnly, arxivOnly, sort, measuredMap]);
+  }, [presets, activeFamily, lens, query, facets, measuredOnly, arxivOnly, sort, measuredMap]);
 
   const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const safePage = Math.min(page, pageCount - 1);
@@ -161,6 +201,31 @@ export const ModelAtlasView: React.FC<ModelAtlasViewProps> = ({
         />
       </div>
 
+      {/* Preset Lenses Chips */}
+      <div className="chip-list" role="tablist" aria-label={lang === 'zh' ? '预设分层透镜' : 'Preset lenses'} style={{ marginBottom: 12 }}>
+        {([
+          ['all', t(lang, 'lensAll')],
+          ['flagship', t(lang, 'lensFlagship')],
+          ['reference', t(lang, 'lensReference')],
+          ['study', t(lang, 'lensStudy')],
+          ['archive', t(lang, 'lensArchive')],
+        ] as Array<[PresetLens, string]>).map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            role="tab"
+            aria-selected={lens === id}
+            className={`suite-chip ${lens === id ? 'active' : ''}`}
+            onClick={() => {
+              setLens(id);
+              setPage(0);
+            }}
+          >
+            {label} <span className="mono" style={{ opacity: 0.78 }}>({lensCounts[id]})</span>
+          </button>
+        ))}
+      </div>
+
       <div className="card" style={{ display: 'flex', flexWrap: 'wrap', gap: 12, marginBottom: 16 }}>
         {FACETS.map((key) => <label key={key}>{configLabel(key, lang)} <select value={facets[key] ?? ''} onChange={(event) => { setFacets({ ...facets, [key]: event.target.value }); setPage(0); }}>
           <option value="">{lang === 'zh' ? '全部' : 'All'}</option>
@@ -171,7 +236,7 @@ export const ModelAtlasView: React.FC<ModelAtlasViewProps> = ({
         <label>{lang === 'zh' ? '排序' : 'Sort'} <select value={sort} onChange={(e) => { setSort(e.target.value); setPage(0); }}>
           {[['name', lang === 'zh' ? '名称' : 'Name'], ['bpb', 'BPB'], ['flops', 'FLOPs'], ['kv', 'KV'], ['active', lang === 'zh' ? '激活参数' : 'Active']].map(([value, label]) => <option key={value} value={value}>{label}</option>)}
         </select></label>
-        <button type="button" className="btn-secondary" onClick={() => { setFacets({}); setMeasuredOnly(false); setArxivOnly(false); setQuery(''); setPage(0); onResetFamily(); }}>{t(lang, 'resetFilter')}</button>
+        <button type="button" className="btn-secondary" onClick={() => { setFacets({}); setLens('all'); setMeasuredOnly(false); setArxivOnly(false); setQuery(''); setPage(0); onResetFamily(); }}>{t(lang, 'resetFilter')}</button>
       </div>
       <div role="status" aria-live="polite">{copyStatus}</div>
       {pageItems.length === 0 ? (
@@ -181,7 +246,7 @@ export const ModelAtlasView: React.FC<ModelAtlasViewProps> = ({
             type="button"
             className="btn-secondary"
             onClick={() => {
-              setQuery(''); setFacets({}); setMeasuredOnly(false); setArxivOnly(false);
+              setQuery(''); setFacets({}); setLens('all'); setMeasuredOnly(false); setArxivOnly(false);
               setPage(0);
               onResetFamily();
             }}
@@ -205,7 +270,12 @@ export const ModelAtlasView: React.FC<ModelAtlasViewProps> = ({
                     <span className="family-tag" style={{ background: tone.soft, color: tone.ink }}>
                       {familyLabel(p.family, lang)}
                     </span>
-                    <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                    <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                      {p.tier && (
+                        <span className="status-badge open" style={{ textTransform: 'capitalize' }}>
+                          {p.tier}
+                        </span>
+                      )}
                       <span className={`status-badge ${measured ? 'ok' : 'info'}`}>
                         {measured ? t(lang, 'measuredT0') : t(lang, 'catalogOnly')}
                       </span>
@@ -347,12 +417,12 @@ export const ModelAtlasView: React.FC<ModelAtlasViewProps> = ({
         </div>
       </details>
 
-      {/* Real 4-Mode Interactive Mechanism Studio */}
+      {/* 8-Mode Interactive Mechanism Studio */}
       <details className="disclosure" open>
         <summary>
           <span>{t(lang, 'studioHeading')}</span>
           <span style={{ fontSize: 12.5, fontWeight: 400, color: 'var(--muted)' }}>
-            {lang === 'zh' ? '4 组步进式机理可视化' : '4 interactive mechanism visualizers'}
+            {lang === 'zh' ? '8 组交互式机理可视化' : '8 interactive mechanism visualizers'}
           </span>
         </summary>
         <div className="disclosure-body">

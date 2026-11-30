@@ -5,7 +5,7 @@ Bilingual English and Simplified Chinese documentation built with [Astro Starlig
 ## Commands
 
 ```bash
-# Regenerate auto-synced tables, 129-preset zoo, 24 labs, 31 rules & SVG charts
+# Regenerate auto-synced tables, 244-preset zoo, 42 labs, 31 rules & SVG charts
 python3 docs/scripts/generate.py
 python3 docs/scripts/generate.py --check
 

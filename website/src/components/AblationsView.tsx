@@ -266,7 +266,7 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
       <div style={{ marginBottom: 24 }}>
         <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginBottom: 10 }}>
           <h2 style={{ margin: 0, fontSize: 17, fontWeight: 650, color: 'var(--ink-strong)' }}>
-            {t(lang, 'suitesHeading')}
+            {t(lang, 'suitesHeading')} ({suites.length})
           </h2>
           <div className="seg-group" role="group" aria-label={lang === 'zh' ? '消融组排序' : 'Sort ablation arms'}>
             <button type="button" className={`seg-btn ${armSort === 'default' ? 'active' : ''}`} onClick={() => setArmSort('default')}>
@@ -465,7 +465,7 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
         <div className="section-head" style={{ marginBottom: 12 }}>
           <div>
             <h2 style={{ margin: 0, fontSize: 17, fontWeight: 650, color: 'var(--ink-strong)' }}>
-              {t(lang, 'labsHeading')}
+              {t(lang, 'labsHeading')} ({labs.length})
             </h2>
           </div>
           <input
@@ -613,10 +613,46 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
         <summary>
           <span>{t(lang, 'tracksHeading')}</span>
           <span style={{ fontSize: 12.5, fontWeight: 400, color: 'var(--muted)' }}>
-            RLVR ({verticalTracks.rlvr_compare.length}) · DLM · Gym
+            RLVR ({verticalTracks.rlvr_compare.length}) · DLM · {verticalTracks.multimodal_demo ? 'Multimodal · ' : ''}Gym
           </span>
         </summary>
         <div className="disclosure-body">
+          {verticalTracks.multimodal_demo && (
+            <div className="card" style={{ padding: 14, marginTop: 12, background: 'var(--surface-tint)' }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+                <strong style={{ fontSize: 14.5, color: 'var(--ink-strong)' }}>
+                  {lang === 'zh' ? '多模态前缀嵌入验证赛道' : 'Multimodal Prefix-Embedding Vertical Track'}
+                </strong>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  <span className="status-badge info mono">{verticalTracks.multimodal_demo.tier ?? 'T0'}</span>
+                  <span className={`status-badge ${verticalTracks.multimodal_demo.grads_finite ? 'ok' : 'warn'}`}>
+                    {verticalTracks.multimodal_demo.status}
+                  </span>
+                </div>
+              </div>
+              <p style={{ fontSize: 13, color: 'var(--ink-soft)', margin: '0 0 10px' }}>
+                {verticalTracks.multimodal_demo.note}
+              </p>
+              <div className="four-col">
+                <div className="kv-item">
+                  <span>{lang === 'zh' ? '主干预设 / PE' : 'Backbone / PE'}</span>
+                  <strong className="mono">{verticalTracks.multimodal_demo.preset} · {verticalTracks.multimodal_demo.pe ?? 'rope'}</strong>
+                </div>
+                <div className="kv-item">
+                  <span>{lang === 'zh' ? '视觉 / 文本词元' : 'Vision / Text Tokens'}</span>
+                  <strong className="mono">{verticalTracks.multimodal_demo.vision_tokens} + {verticalTracks.multimodal_demo.text_tokens}</strong>
+                </div>
+                <div className="kv-item">
+                  <span>{lang === 'zh' ? '前向损失' : 'Training Loss'}</span>
+                  <strong className="mono">{fmtNum(verticalTracks.multimodal_demo.loss, 4)}</strong>
+                </div>
+                <div className="kv-item">
+                  <span>{lang === 'zh' ? '梯度有限性' : 'Finite Gradients'}</span>
+                  <strong className="mono">{String(verticalTracks.multimodal_demo.grads_finite)}</strong>
+                </div>
+              </div>
+            </div>
+          )}
           <div className="two-col" style={{ marginTop: 12, marginBottom: 14 }}>
             <div className="card" style={{ padding: 14 }}>
               <strong style={{ fontSize: 14, color: 'var(--ink-strong)' }}>

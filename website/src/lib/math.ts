@@ -279,6 +279,9 @@ export interface ComposerEstimate {
   decodeWeightReadBytes: number;
   decodeArithmeticIntensity: number;
   attnSharePct: number;
+  mixerSharePct: number;
+  ffnSharePct: number;
+  embedSharePct: number;
 }
 
 export const LINEAR_MIXERS = new Set([
@@ -317,6 +320,35 @@ export const LINEAR_MIXERS = new Set([
   'mlstm',
   'lfm2_conv',
   'gau_relu2',
+  'abc',
+  'based',
+  'rebased',
+  'simple_gla',
+  'lightnet',
+  'hgrn',
+  'mamba1',
+  'rwkv6',
+  'precond_gdn',
+  'precond_kda',
+  'momentum_deltanet',
+  'gka',
+  'raven',
+  'gated_oja',
+]);
+
+export const SPARSE_MIXERS = new Set([
+  'dsa',
+  'nsa',
+  'moba',
+  'qsa',
+  'seer',
+  'cobs',
+  'hysparse2',
+  'cat_attn',
+  'dosa',
+  'infllm_v2',
+  'twilight',
+  'chunk_attn',
 ]);
 
 const MULTI_STREAM_RESIDUALS: Record<string, number> = {
@@ -387,12 +419,13 @@ export function estimateArchitectureCost(
   const effK = isMoe && cfg.moe_balance === 'relu_routing' ? Math.min(E, K + 0.5) : K;
   const expertKind = cfg.moe_expert_ffn ?? 'swiglu';
   const expertWidth = ffn === 'latent_moe' ? dLat : d;
+  const powluDeg = dim(cfg.powlu_degree, 3, 2, 16);
   const singleExpert = (expertKind === 'relu2' ? 2 : 3) * expertWidth * dExp + (expertKind === 'conv_swiglu' ? 4 * dExp : 0);
   const shared = dim(cfg.moe_num_shared, 1, 0);
   const router = d * E;
   const routerTotal = router * (cfg.moe_loop_router_mode === 'per_step' ? repeats : 1);
   const latentProj = ffn === 'latent_moe' ? 2 * d * dLat : 0;
-  const denseFfn = (ffn === 'relu2' ? 2 : 3) * d * dff + (ffn === 'conv_swiglu' ? 4 * dff : 0);
+  const denseFfn = (ffn === 'relu2' ? 2 : 3) * d * dff + (ffn === 'conv_swiglu' ? 4 * dff : 0) + (ffn === 'powlu' ? powluDeg : 0);
   const ffnTotal = isMoe ? latentProj + (E + shared) * singleExpert + routerTotal : denseFfn;
   const ffnActive = isMoe ? latentProj + (effK + shared) * singleExpert + routerTotal : denseFfn;
   const ffnExecuted = isMoe ? latentProj + (effK + shared) * singleExpert + router : denseFfn;
@@ -408,38 +441,73 @@ export function estimateArchitectureCost(
   let paramsActive = paramsTotal;
   let paramsDenseEquiv = paramsTotal;
   let executedParams = 0;
+  let executedFfnParams = 0;
   let kernelFlops = 0;
   let kvBytesPerToken = 0;
   let fixedStateBytes = 0;
   const chunk = dim(cfg.chunk_size, 16, 1, S);
   const window = dim(cfg.window_size, 512, 1, S);
-  const sparse = new Set(['dsa', 'nsa', 'moba', 'qsa', 'seer', 'cobs', 'hysparse2']);
+  const kvShareMode = cfg.kv_share_mode ?? 'none';
+  const kvShareTail = dim(cfg.kv_share_tail_layers, 0, 0, L);
+  const tailCutoff = kvShareTail > 0 ? Math.max(1, L - kvShareTail) : L;
+  const cedCutoff = kvShareMode === 'ced' && kvShareTail > 0 ? Math.max(1, L - kvShareTail) : Math.floor(L / 2);
+  let claKvReady = false;
+  let cedKvReady = false;
+  let tailKvReady = false;
   layers.forEach((kind, i) => {
     const count = multiplicities[i]!;
     const pe = every > 0 && (i + 1) % every === 0 ? cfg.hybrid_global_pe ?? 'nope' : cfg.pe ?? 'rope';
     const ropeDim = pe === 'nope' ? 0 : dim(cfg.rope_head_dim, 32, 0, hd);
     const linear = LINEAR_MIXERS.has(kind);
+    const isSparse = SPARSE_MIXERS.has(kind);
+    const shareEligible = !linear && kind !== 'mla' && kind !== 'tpa' && kind !== 'hymba' && kind !== 'yoco' && kind !== 'yoco_pp' && kind !== 'hysparse2' && kind !== 'kv_mirror' && kind !== 'lfm2_conv';
+    const inTail = kvShareTail === 0 || i >= tailCutoff;
+    const isKvConsumer = shareEligible && (
+      (kvShareMode === 'cla' && i % 2 === 1 && inTail && claKvReady) ||
+      (kvShareMode === 'ced' && i >= cedCutoff && cedKvReady) ||
+      (kvShareMode === 'none' && kvShareTail > 0 && i >= tailCutoff && tailKvReady)
+    );
+    if (shareEligible) {
+      if (kvShareMode === 'cla' && i % 2 === 0) claKvReady = true;
+      if (kvShareMode === 'ced' && i === cedCutoff - 1) cedKvReady = true;
+      if (kvShareMode === 'none' && kvShareTail > 0 && i === tailCutoff - 1) tailKvReady = true;
+    }
     // Paired heads attend over twice as many positions per head pair.
     // key_offset only shifts existing K channels: no parameters or larger cache.
-    const pairedKernel = cfg.paired_heads && !linear && kind !== 'mla' && kind !== 'tpa' && !sparse.has(kind) && kind !== 'hymba' && kind !== 'hysparse2' ? 2 : 1;
-    let projections = d * H * hd + 2 * d * Hkv * hd + H * hd * d;
+    const pairedKernel = cfg.paired_heads && !linear && kind !== 'mla' && kind !== 'tpa' && !isSparse && kind !== 'hymba' && kind !== 'hysparse2' ? 2 : 1;
+    let projections = d * H * hd + (isKvConsumer ? 0 : 2 * d * Hkv * hd) + H * hd * d;
     if (kind === 'mla') projections = d * qRank + qRank * H * (hd + ropeDim) + d * latentDim + latentDim * 2 * H * hd + d * ropeDim + H * hd * d;
     if (kind === 'tpa') projections = 3 * d * tpaRank * (H + hd) + H * hd * d;
     if (linear || kind === 'hymba') projections += 3 * d * H + d * 4;
     if (kind === 'yoco_pp') projections += 2; // Learned residual-local KV weights.
+    const hasTalking = Boolean(cfg.talking_heads) && !linear && !isSparse && kind !== 'mla' && kind !== 'tpa' && kind !== 'hymba' && kind !== 'lfm2_conv';
+    if (hasTalking) projections += 2 * H * H;
     const atEnd = L >= 6 ? i < 3 || i >= L - 3 : i === 0 || i === L - 1;
     const valueEmbed = cfg.use_value_embed && (cfg.value_embed_pattern !== 'ends' || atEnd) && !linear ? vocab * Hkv * hd : 0;
-    const common = projections + normParams + residualParams + valueEmbed;
+    const layerScalar = cfg.use_layer_scalar ? 1 : 0;
+    const common = projections + normParams + residualParams + valueEmbed + layerScalar;
     paramsTotal += common + ffnTotal;
     paramsActive += common + ffnActive;
     paramsDenseEquiv += count * (common + ffnActive);
     executedParams += count * (common + ffnExecuted);
-    kernelFlops += pairedKernel * count * 6 * H * (linear ? hd * chunk + hd * hd : hd * (kind === 'swa' ? window : sparse.has(kind) ? Math.min(S, Math.max(64, Math.round(S * 0.25))) : S));
-    const copies = kind === 'titans' || kind === 'mesanet' ? 2 : kind === 'lact' || kind === 'ttt_mlp' ? 3 : 1;
+    executedFfnParams += count * ffnExecuted;
+    const sparseEffLen = kind === 'chunk_attn' ? Math.min(S, Math.max(64, chunk * 4)) : Math.min(S, Math.max(64, Math.round(S * 0.25)));
+    kernelFlops += pairedKernel * count * 6 * H * (linear ? hd * chunk + hd * hd : hd * (kind === 'swa' ? window : isSparse ? sparseEffLen : S)) + (hasTalking ? count * 2 * S * H * H : 0);
     if (linear) {
-      fixedStateBytes += count * (kind === 'lfm2_conv' ? d * 3 * 4 : H * hd * hd * 4 * copies);
+      let stateElems = H * hd * hd;
+      if (kind === 'lfm2_conv') stateElems = d * 3;
+      else if (kind === 'hgrn') stateElems = H * hd;
+      else if (kind === 'mamba1') stateElems = H * hd * Math.min(16, hd);
+      else if (kind === 'abc' || kind === 'raven') stateElems = 2 * H * hd * Math.min(16, hd);
+      else if (kind === 'based' || kind === 'rebased') { const p = Math.min(8, hd); stateElems = H * p * (hd + 1); }
+      else if (kind === 'momentum_deltanet' || kind === 'gka') stateElems = 2 * H * hd * hd;
+      else if (kind === 'precond_gdn' || kind === 'precond_kda') stateElems = H * hd * hd + H * hd;
+      else if (kind === 'titans' || kind === 'mesanet') stateElems = 2 * H * hd * hd;
+      else if (kind === 'lact' || kind === 'ttt_mlp') stateElems = 3 * H * hd * hd;
+      fixedStateBytes += count * stateElems * 4;
       return;
     }
+    if (isKvConsumer) return;
     const kvCount = shareGlobalKv && kind !== 'swa' ? 1 : count;
     // Current portable YOCO uses dense self-decoder attention, not recurrent
     // state. Cross-decoder KV aliases the midpoint; YOCO++ also keeps local KV.
@@ -448,14 +516,21 @@ export function estimateArchitectureCost(
     const kv = kind === 'mla' ? (latentDim + ropeDim) * 4 : kind === 'tpa' ? 8 * tpaRank * (H + hd) : kind === 'hymba' || kind === 'gva' ? 4 * Hkv * hd : 8 * Hkv * hd;
     kvBytesPerToken += kvCount * kv * (kind === 'swa' ? Math.min(1, window / S) : 1);
   });
-  const flopsPerToken = 6 * (vocab * d + executedParams + memParams + modelExtras) + kernelFlops;
-  // BF16 weight streaming proxy; includes the output projection for every model.
-  const decodeWeightReadBytes = 2 * (executedParams + vocab * d + memParams + modelExtras);
+  const embedFlops = 6 * (vocab * d + memParams + modelExtras);
+  const ffnFlops = 6 * executedFfnParams;
+  const projFlops = 6 * (executedParams - executedFfnParams);
+  const flopsPerToken = embedFlops + projFlops + ffnFlops + kernelFlops;
+  // Weight streaming proxy: 0.25 B/param for packed ternary hidden weights, 2 B/param for BF16.
+  const hiddenWeightBytes = cfg.bitnet_ternary ? 0.25 : 2;
+  const decodeWeightReadBytes = hiddenWeightBytes * executedParams + 2 * (vocab * d + memParams + modelExtras);
   const decodeArithmeticIntensity = flopsPerToken / Math.max(1, decodeWeightReadBytes + kvBytesPerToken);
   return {
     paramsTotal, paramsActive, paramsDenseEquiv, effectiveDepth, flopsPerToken,
     kvOrStateBytesPerToken: kvBytesPerToken, fixedStateBytes,
     decodeWeightReadBytes, decodeArithmeticIntensity,
     attnSharePct: kernelFlops / flopsPerToken,
+    mixerSharePct: (projFlops + kernelFlops) / flopsPerToken,
+    ffnSharePct: ffnFlops / flopsPerToken,
+    embedSharePct: embedFlops / flopsPerToken,
   };
 }

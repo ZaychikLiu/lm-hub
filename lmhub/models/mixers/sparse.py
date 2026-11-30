@@ -14,7 +14,14 @@ import torch.nn.functional as F
 from ..config import LMConfig
 from ..norms import RMSNorm
 from ..pe import DroPE, build_alibi_bias
-from .attention import _rope, _apply_position
+from .attention import (
+    _rope,
+    _apply_position,
+    _apply_softcap,
+    _apply_attn_temp,
+    _effective_rope_base,
+    _param_dtype,
+)
 from .modifiers import CausalShortConv1d, OutputGate, _safe_float
 
 
@@ -33,7 +40,7 @@ def _masked_probs(scores: Tensor, mask: Tensor) -> Tensor:
 class SparseAttentionMixer(nn.Module):
     def __init__(self, config: LMConfig, layer_idx: int, mixer_type: str, pe_type: str):
         super().__init__()
-        if mixer_type not in {"nsa", "moba", "dsa", "qsa", "seer", "cobs"}:
+        if mixer_type not in {"nsa", "moba", "dsa", "qsa", "seer", "cobs", "cat_attn", "dosa", "infllm_v2", "twilight"}:
             raise ValueError(f"Unknown sparse mixer: {mixer_type}")
         if config.sparse_block_size < 1 or config.sparse_topk < 1:
             raise ValueError("Sparse block size and top-k must be positive")
@@ -55,12 +62,25 @@ class SparseAttentionMixer(nn.Module):
         self.v_norm = RMSNorm(self.head_dim, config.norm_eps) if config.v_norm else nn.Identity()
         self.k_conv = CausalShortConv1d(kv_width, config.conv_kernel_size) if mixer_type == "moba" else nn.Identity()
         self.output_gate = OutputGate(config.d_model, self.n_heads, self.head_dim, config.output_gate)
-        self.rope = _rope(config, self.head_dim, pe_type)
+        self.rope = _rope(config, self.head_dim, pe_type,
+                          rope_base=_effective_rope_base(config, layer_idx, mixer_type))
+        if getattr(config, "attn_temp_mode", "none") == "ssmax":
+            self.ssmax_scale = nn.Parameter(torch.full((self.n_heads,), float(getattr(config, "attn_temp_scale", 0.1)), dtype=torch.float32))
+            self.ssmax_scale._lmhub_role = "gate_1d"
+        else:
+            self.register_parameter("ssmax_scale", None)
         if mixer_type == "nsa":
             self.branch_gate = nn.Linear(config.d_model, self.n_heads * 3)
         if mixer_type == "seer":
             self.seer_q = nn.Linear(config.d_model, width, bias=False)
             self.seer_k = nn.Linear(config.d_model, width, bias=False)
+        if mixer_type == "cat_attn":
+            self.cat_k = nn.Linear(self.head_dim, self.head_dim, bias=False)
+            self.cat_v = nn.Linear(self.head_dim, self.head_dim, bias=False)
+        if mixer_type == "dosa":
+            idim = config.dsa_indexer_dim
+            self.dosa_q = nn.Linear(config.d_model, self.n_heads * idim, bias=False)
+            self.dosa_k = nn.Linear(config.d_model, self.n_kv_heads * idim, bias=False)
         if mixer_type == "dsa":
             index_width = config.dsa_indexer_heads * config.dsa_indexer_dim
             self.index_q = nn.Linear(config.d_model, index_width, bias=False)
@@ -86,9 +106,10 @@ class SparseAttentionMixer(nn.Module):
             raise ValueError("Value augmentation/residual must match projected values")
         return value
 
-    def _block_data(self, k: Tensor, v: Tensor):
+    def _block_data(self, k: Tensor, v: Tensor, block: int | None = None):
         """Block means; partial blocks are never visible as compressed history."""
-        length, block = k.shape[-2], self.block_size
+        length = k.shape[-2]
+        block = self.block_size if block is None else block
         count = (length + block - 1) // block
         pad = count * block - length
         def pool(z):
@@ -98,12 +119,13 @@ class SparseAttentionMixer(nn.Module):
             return z / sizes.to(z.dtype)[None, None, :, None]
         return pool(k), pool(v)
 
-    def _block_mask(self, q: Tensor, block_k: Tensor, length: int):
+    def _block_mask(self, q: Tensor, block_k: Tensor, length: int, scale_dim: int | None = None):
         block = self.block_size
         pos = torch.arange(length, device=q.device)
         block_ids = torch.arange(block_k.shape[-2], device=q.device)
         completed = (block_ids[None, :] + 1) * block - 1 <= pos[:, None]
-        routing = _fp32_matmul(q, block_k.transpose(-1, -2)) / math.sqrt(self.head_dim)
+        dim = self.head_dim if scale_dim is None else scale_dim
+        routing = _fp32_matmul(q, block_k.transpose(-1, -2)) / math.sqrt(dim)
         routing = routing.masked_fill(~completed, -torch.finfo(routing.dtype).max)
         selected = routing.topk(min(self.config.sparse_topk, block_k.shape[-2]), dim=-1).indices
         chosen = torch.zeros_like(routing, dtype=torch.bool).scatter(-1, selected, True)
@@ -154,6 +176,7 @@ class SparseAttentionMixer(nn.Module):
         else:
             k, v = shared_kv
         q, k = _apply_position(self.rope, q, k, shared_kv is not None)
+        q = _apply_attn_temp(q, k.shape[-2], self.config, self.pe_type, self.ssmax_scale)
         base_kv = (k, v)
         k = k.repeat_interleave(self.n_heads // k.shape[1], dim=1)
         v = v.repeat_interleave(self.n_heads // v.shape[1], dim=1)
@@ -163,9 +186,7 @@ class SparseAttentionMixer(nn.Module):
         if v_aug is not None:
             v = v + self._value_input(v_aug, v)
         scores = _fp32_matmul(q, k.transpose(-1, -2)) / math.sqrt(self.head_dim)
-        if self.config.logit_softcap > 0:
-            cap = self.config.logit_softcap
-            scores = cap * torch.tanh(scores / cap)
+        scores = _apply_softcap(scores, self.config)
         if self.pe_type == "alibi":
             scores = scores + build_alibi_bias(self.n_heads, length, x.device, scores.dtype)
         positions = torch.arange(length, device=x.device)
@@ -177,6 +198,52 @@ class SparseAttentionMixer(nn.Module):
         if self.mixer_type == "cobs":
             selected_mask = self._cumulant_mask(q, k)
             probs = _masked_probs(scores, selected_mask)
+            out = _fp32_matmul(F.dropout(probs, self.config.dropout, self.training), v)
+        elif self.mixer_type == "cat_attn":
+            c_sz = max(2, min(self.block_size, length))
+            raw_bk, raw_bv = self._block_data(k, v, block=c_sz)
+            comp_k = self.cat_k(raw_bk.to(_param_dtype(self.cat_k)))
+            comp_v = self.cat_v(raw_bv.to(_param_dtype(self.cat_v)))
+            comp_scores = _fp32_matmul(q, comp_k.transpose(-1, -2)) / math.sqrt(self.head_dim)
+            comp_scores = _apply_softcap(comp_scores, self.config)
+            block_ids = torch.arange(comp_k.shape[-2], device=x.device)
+            past_block_mask = block_ids[None, :] < (positions // c_sz)[:, None]
+            in_chunk_mask = ((positions[:, None] // c_sz) == (positions[None, :] // c_sz)) & causal
+            cat_scores = torch.cat((comp_scores, scores), dim=-1)
+            cat_mask = torch.cat((past_block_mask, in_chunk_mask), dim=-1)
+            probs = _masked_probs(cat_scores, cat_mask)
+            cat_v = torch.cat((comp_v, v), dim=-2)
+            out = _fp32_matmul(F.dropout(probs, self.config.dropout, self.training), cat_v)
+            selected_mask = cat_mask
+        elif self.mixer_type == "dosa":
+            idim = self.config.dsa_indexer_dim
+            dq = self.dosa_q(x).view(batch, length, self.n_heads, idim).transpose(1, 2)
+            dk = self.dosa_k(x).view(batch, length, self.n_kv_heads, idim).transpose(1, 2)
+            dk = dk.repeat_interleave(self.n_heads // dk.shape[1], dim=1)
+            block_dk, _ = self._block_data(dk, dk)
+            selected_mask, _, _ = self._block_mask(dq, block_dk, length, scale_dim=idim)
+            probs = _masked_probs(scores, selected_mask)
+            out = _fp32_matmul(F.dropout(probs, self.config.dropout, self.training), v)
+        elif self.mixer_type == "infllm_v2":
+            block_k, _ = self._block_data(k, v)
+            selected_mask, _, _ = self._block_mask(q, block_k, length)
+            sink_mask = causal & (positions[None, :] < min(4, length))
+            local_mask = causal & ((positions[:, None] - positions[None, :]) < max(1, self.config.window_size))
+            selected_mask = selected_mask | sink_mask | local_mask
+            probs = _masked_probs(scores, selected_mask)
+            out = _fp32_matmul(F.dropout(probs, self.config.dropout, self.training), v)
+        elif self.mixer_type == "twilight":
+            probs = _masked_probs(scores, causal)
+            sorted_p, sorted_idx = probs.sort(dim=-1, descending=True)
+            cum = sorted_p.cumsum(-1) - sorted_p
+            top_p = float(getattr(self.config, "twilight_top_p", 0.9))
+            keep_sorted = cum < top_p
+            keep_sorted[..., 0] = True
+            keep = torch.zeros_like(keep_sorted).scatter(-1, sorted_idx, keep_sorted)
+            local_floor = causal & ((positions[:, None] - positions[None, :]) < min(4, length))
+            selected_mask = (keep & causal) | local_floor
+            probs = probs * selected_mask.to(probs.dtype)
+            probs = probs / probs.sum(-1, keepdim=True).clamp_min(1e-20)
             out = _fp32_matmul(F.dropout(probs, self.config.dropout, self.training), v)
         elif self.mixer_type in {"nsa", "moba", "qsa", "seer"}:
             block_k, block_v = self._block_data(k, v)

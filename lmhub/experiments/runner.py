@@ -39,6 +39,8 @@ DEFAULT_PRESETS = (
     "t3_looped_moe", "loop_foil", "loop_prc_moe", "loop_loom_moe", "loop_latent_moe",
     "loop_hybrid_kda_mla_moe", "loop_attnres_moe", "loop_engram_moe",
     "k3", "mudd_gqa", "stable_gdn2_jproj", "nanogpt_speedrun", "situ_glu_gqa", "paired_head_gqa",
+    "precond_gdn", "momentum_deltanet", "gka", "stickbreaking_attn", "parallax",
+    "gated_mla", "cla_gqa", "powlu_gqa", "llama4_irope", "gemma4_hybrid",
 )
 
 
@@ -480,6 +482,14 @@ def run_scaling_ladder_demo(widths=(48, 64, 96, 128), steps=40, seed=42):
                 "compute_convention": "C = audited flops_per_token * D", "budget_scope": 'Joint width/token-budget diagnostic: batch size doubles between ascending widths to provide at least 2x compute spacing; N and D both increase.', "results": results, "seed": seed, "scope": "T0 synthetic width-scaling diagnostic (not a 50B Chinchilla extrapolation claim)"}
 
 
+_HW_EXPORT_FIELDS = (
+    "id", "name", "vendor", "memory_gb", "hbm_bw_tb_s", "bf16_tflops",
+    "fp8_tflops", "fp4_tflops", "interconnect_bw_gb_s", "interconnect_type",
+    "l2_cache_mb", "rdma_bw_gb_s", "scale_up_domain", "sfu_tflops",
+    "spec_status", "notes",
+)
+
+
 def run_systems_sweeps():
     from lmhub.systems.hardware import HARDWARE_CATALOG
     from lmhub.systems.kv_cache import ARCHITECTURES, sweep_kv_wall
@@ -495,7 +505,9 @@ def run_systems_sweeps():
                     n_heads=heads, n_kv_heads=kv, seq_len=8192, global_batch_tokens=1048576,
                     n_gpus=64, tp=tp, pp=pp, ep=ep, cp=2)
         plans.append({"name": name, "inputs": args, **plan_3d_parallelism(**args)})
-    return _json_value({"kv_wall": sweep_kv_wall(hw_id="b200_sxm", model_scale="70b"),
+    hardware = [{field: getattr(spec, field) for field in _HW_EXPORT_FIELDS} for spec in HARDWARE_CATALOG.values()]
+    return _json_value({"hardware": hardware,
+        "kv_wall": sweep_kv_wall(hw_id="b200_sxm", model_scale="70b"),
         "kv_wall_7b_h100": sweep_kv_wall(hw_id="h100_sxm", model_scale="7b"),
         "prefill_crossover": {hw: linear_vs_full_crossover(hw) for hw in HARDWARE_CATALOG},
         "roofline": [{"hw_id": hw, "arch": arch, **analyze_roofline(hw, arch, 7, 7, 32, 32, 8, 128, 8192)}

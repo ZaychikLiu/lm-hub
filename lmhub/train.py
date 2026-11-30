@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from contextlib import nullcontext
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -15,6 +16,7 @@ import torch
 
 
 def add_train_arguments(parser):
+    from lmhub.optim.optimizers import SUPPORTED_OPTIMIZERS
     source = parser.add_mutually_exclusive_group()
     source.add_argument('--config', type=Path)
     source.add_argument('--preset', default='dense_gqa')
@@ -25,25 +27,109 @@ def add_train_arguments(parser):
     parser.add_argument('--resume', default='auto')
     parser.add_argument('--dataset', choices=('synthetic', 'shards'), default='synthetic')
     parser.add_argument('--data-dir', type=Path)
+    parser.add_argument('--data-mix', type=Path, default=None)
+    parser.add_argument('--init-from', type=Path, default=None)
     for name, default in [('steps', 60), ('batch-size', 8), ('grad-accum', 1),
                           ('seq-len', None), ('width', None), ('warmup-steps', 5),
-                          ('eval-every', 10), ('save-every', 10), ('seed', 42)]:
+                          ('decay-steps', None), ('eval-every', 10), ('save-every', 10),
+                          ('telemetry-every', 0), ('eos-id', 0), ('wsm-merge-window', 0),
+                          ('seed', 42)]:
         parser.add_argument('--' + name, type=int, default=default)
-    for name, default in [('lr', 1e-3), ('weight-decay', .01), ('grad-clip', 1.), ('max-wall-hours', None)]:
+    for name, default in [('lr', 1e-3), ('min-lr-ratio', None), ('weight-decay', .01),
+                          ('grad-clip', 1.), ('max-wall-hours', None),
+                          ('z-loss-coef', 0.0), ('qk-clip-tau', 0.0), ('doc-mask-ratio', 1.0),
+                          ('rope-base', None), ('yarn-scale', None)]:
         parser.add_argument('--' + name, type=float, default=default)
-    parser.add_argument('--lr-schedule', choices=('cosine', 'wsd', 'constant'), default='cosine')
+    parser.add_argument('--lr-schedule', choices=('cosine', 'wsd', 'wsd_cosine', 'wsd_linear', 'wsd_1sqrt', 'constant'), default='cosine')
+    parser.add_argument('--optimizer', choices=SUPPORTED_OPTIMIZERS, default='adamw')
+    parser.add_argument('--pack-mode', choices=('concat', 'varlen'), default='concat')
     parser.add_argument('--bf16', action='store_true')
 
 
-def learning_rate(step, steps, peak, warmup=0, schedule='cosine'):
+def learning_rate(step, steps, peak, warmup=0, schedule='cosine', decay_steps=None, min_lr_ratio=None):
+    valid_schedules = ('cosine', 'wsd', 'wsd_cosine', 'wsd_linear', 'wsd_1sqrt', 'constant')
+    if schedule not in valid_schedules:
+        raise ValueError(f'Unknown lr_schedule {schedule!r}; expected one of {valid_schedules}')
+    if decay_steps is not None and (isinstance(decay_steps, bool) or not isinstance(decay_steps, int) or decay_steps < 0):
+        raise ValueError('decay_steps must be a nonnegative integer')
+    default_min = 0.0 if schedule == 'wsd_linear' else 0.1
+    min_ratio = default_min if min_lr_ratio is None else float(min_lr_ratio)
+    if not math.isfinite(min_ratio) or not 0.0 <= min_ratio <= 1.0:
+        raise ValueError('min_lr_ratio must lie in [0, 1]')
     if warmup and step <= warmup:
         return peak * step / warmup
-    progress = min(1., max(0., (step - warmup) / max(1, steps - warmup)))
     if schedule == 'constant':
         return peak
-    if schedule == 'wsd':
-        progress = max(0., (progress - .8) / .2)
-    return peak * (.1 + .9 * .5 * (1 + math.cos(math.pi * progress)))
+    progress = min(1., max(0., (step - warmup) / max(1, steps - warmup)))
+    if schedule == 'cosine':
+        return peak * (min_ratio + (1.0 - min_ratio) * 0.5 * (1.0 + math.cos(math.pi * progress)))
+    if decay_steps is None:
+        decay_progress = min(1.0, max(0.0, (progress - 0.8) / 0.2))
+    elif decay_steps == 0:
+        decay_progress = 0.0
+    else:
+        decay_start = max(warmup, steps - decay_steps)
+        decay_progress = 0.0 if step <= decay_start else min(1.0, max(0.0, (step - decay_start) / max(1, steps - decay_start)))
+    if schedule in ('wsd', 'wsd_cosine'):
+        factor = min_ratio + (1.0 - min_ratio) * 0.5 * (1.0 + math.cos(math.pi * decay_progress))
+    elif schedule == 'wsd_linear':
+        factor = min_ratio + (1.0 - min_ratio) * (1.0 - decay_progress)
+    else:  # wsd_1sqrt
+        factor = min_ratio + (1.0 - min_ratio) * (1.0 - math.sqrt(decay_progress))
+    return peak * factor
+
+
+def _resolve_data_mix(mix_path: Path, data_dir: Path | None, seq_len: int, seed: int, rank: int, world_size: int):
+    from lmhub.data.pipeline import ShardDataset, WeightedMixtureDataset
+    mix_path = Path(mix_path)
+    raw = json.loads(mix_path.read_text(encoding='utf-8'))
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError('data-mix JSON must be a nonempty mapping')
+    suffixes = ('.txt', '.bin', '.jsonl', '.parquet')
+
+    def _collect_shards(spec_item, domain_name):
+        if isinstance(spec_item, (str, Path)):
+            candidates = [Path(spec_item)]
+        elif isinstance(spec_item, list):
+            candidates = [Path(p) for p in spec_item]
+        else:
+            raise ValueError(f'Invalid shard specification for domain {domain_name!r}')
+        resolved = []
+        for cand in candidates:
+            if not cand.is_absolute():
+                near_mix = mix_path.parent / cand
+                near_data = (Path(data_dir) / cand) if data_dir is not None else near_mix
+                cand = near_mix if near_mix.exists() else near_data
+            if cand.is_dir():
+                resolved.extend(sorted(p for p in cand.glob('*') if p.suffix.lower() in suffixes))
+            else:
+                resolved.append(cand)
+        if not resolved:
+            raise ValueError(f'Domain {domain_name!r} resolved to zero shard files')
+        return resolved
+
+    domains = {}
+    for domain, entry in raw.items():
+        if isinstance(entry, (int, float)) and not isinstance(entry, bool):
+            weight = float(entry)
+            if data_dir is None:
+                cand = mix_path.parent / domain
+            else:
+                train_sub = Path(data_dir) / 'train' / domain
+                cand = train_sub if train_sub.exists() else Path(data_dir) / domain
+            shards = _collect_shards(cand, domain)
+        elif isinstance(entry, dict):
+            if 'weight' not in entry:
+                raise ValueError(f'Domain {domain!r} entry requires weight')
+            weight = float(entry['weight'])
+            source = entry.get('shards', entry.get('paths', entry.get('files', entry.get('path', entry.get('dir')))))
+            if source is None:
+                raise ValueError(f'Domain {domain!r} entry requires shards/paths')
+            shards = _collect_shards(source, domain)
+        else:
+            raise ValueError(f'Invalid entry for domain {domain!r} in data-mix')
+        domains[domain] = (ShardDataset(shards, rank=rank, world_size=world_size), weight)
+    return WeightedMixtureDataset(domains, seq_len=seq_len, seed=seed)
 
 
 class TrainingStream:
@@ -51,9 +137,15 @@ class TrainingStream:
     def __init__(self, config, args, rank=0, world_size=1):
         self.config, self.args = config, args
         self.buffer = []
+        self.doc_buffer = []
         self.dataset = None
         self.generator = torch.Generator().manual_seed(args.seed + rank)
-        if args.dataset == 'shards':
+        data_mix = getattr(args, 'data_mix', None)
+        if data_mix is not None:
+            self.dataset = _resolve_data_mix(data_mix, getattr(args, 'data_dir', None),
+                                             config.seq_len, args.seed + rank, rank, world_size)
+            self.iterator = iter(self.dataset)
+        elif args.dataset == 'shards':
             from lmhub.data.pipeline import ShardDataset, SplitManager
             root = Path(args.data_dir)
             manifests = {name: [p for p in (root / name).glob('*') if p.suffix in ('.txt', '.bin', '.jsonl', '.parquet')]
@@ -62,8 +154,62 @@ class TrainingStream:
             self.dataset = ShardDataset(self.splits['train'], rank=rank, world_size=world_size)
             self.iterator = iter(self.dataset)
 
+    def _next_nonempty_doc(self) -> list[int]:
+        if self.dataset is None:
+            length = self.config.seq_len
+            low = min(length, max(2, length // 2))
+            doc_len = int(torch.randint(low, length + 2, (1,), generator=self.generator).item())
+            return torch.randint(self.config.vocab_size, (doc_len,), generator=self.generator).tolist()
+        if self.doc_buffer:
+            return self.doc_buffer.pop(0)
+        empty = 0
+        while True:
+            try:
+                record = next(self.iterator)
+            except StopIteration:
+                self.iterator = iter(self.dataset)
+                empty += 1
+                if empty > 1:
+                    raise ValueError('Training rank has no usable shard records')
+                continue
+            if record:
+                if min(record) < 0 or max(record) >= self.config.vocab_size:
+                    raise ValueError('Shard token ID exceeds model vocabulary')
+                return list(record)
+
     def batch(self):
         b, length = self.args.batch_size, self.config.seq_len
+        pack_mode = getattr(self.args, 'pack_mode', 'concat')
+        if pack_mode == 'varlen':
+            from lmhub.data.pipeline import pack_sequences_varlen
+            eos_id = getattr(self.args, 'eos_id', 0)
+            doc_mask_ratio = getattr(self.args, 'doc_mask_ratio', 1.0)
+            cap = max(1, b * length)
+            docs: list[list[int]] = []
+            total_pairs = 0
+            while total_pairs < cap:
+                doc = self._next_nonempty_doc()
+                pairs = len(doc) - 1 if doc[-1] == eos_id else len(doc)
+                if pairs <= 0:
+                    continue
+                if total_pairs + pairs <= cap:
+                    docs.append(doc)
+                    total_pairs += pairs
+                elif not docs:
+                    take = cap + 1 if (len(doc) > cap and doc[cap] == eos_id) else cap
+                    docs.append(doc[:take])
+                    remainder = doc[take:]
+                    if remainder:
+                        self.doc_buffer.insert(0, remainder)
+                    total_pairs += cap
+                else:
+                    self.doc_buffer.insert(0, doc)
+                    break
+            packed = pack_sequences_varlen(docs, length, eos_id, doc_mask_ratio=doc_mask_ratio)
+            if packed['input_ids'].numel() == 0:
+                raise ValueError('Training rank has no usable varlen transitions')
+            return packed['input_ids'].unsqueeze(0), packed['targets'].unsqueeze(0), packed['cu_seqlens']
+
         if self.dataset is None:
             tokens = torch.randint(self.config.vocab_size, (b, length + 1), generator=self.generator)
         else:
@@ -88,29 +234,48 @@ class TrainingStream:
         return tokens[:, :-1], tokens[:, 1:]
 
     def state_dict(self):
-        return {'buffer': self.buffer, 'generator': self.generator.get_state(),
+        return {'buffer': self.buffer, 'doc_buffer': self.doc_buffer,
+                'generator': self.generator.get_state(),
                 'dataset': self.dataset.state_dict() if self.dataset is not None else None}
 
     def load_state_dict(self, state):
         self.buffer = list(state['buffer'])
+        self.doc_buffer = [list(d) for d in state.get('doc_buffer', ())]
         self.generator.set_state(state['generator'])
         if self.dataset is not None:
             self.dataset.load_state_dict(state['dataset'])
             self.iterator = iter(self.dataset)
 
 
+class _Utf8ByteAdapter:
+    """Encode text shards to UTF-8 bytes without requiring a 259-token vocabulary."""
+
+    def encode(self, text: str) -> list[int]:
+        return list(text.encode('utf-8'))
+
+
 def _validation_batches(config, args):
-    if args.dataset == 'synthetic':
+    data_dir = getattr(args, 'data_dir', None)
+    has_dev_shards = data_dir is not None and (Path(data_dir) / 'dev').is_dir()
+    if args.dataset == 'synthetic' and not (getattr(args, 'data_mix', None) is not None and has_dev_shards):
         generator = torch.Generator().manual_seed(args.seed + 10000)
         # Synthetic symbols represent one byte each, explicitly for this diagnostic.
         return [{'input_ids': torch.randint(config.vocab_size, (args.batch_size, config.seq_len + 1), generator=generator),
                  'num_bytes': args.batch_size * config.seq_len}]
     from lmhub.data.pipeline import ShardDataset
-    from lmhub.data.tokenizer import ByteTokenizer
-    import itertools
-    paths = [p for p in (Path(args.data_dir) / 'dev').glob('*') if p.suffix in ('.txt', '.bin', '.jsonl', '.parquet')]
-    return [{'input_ids': torch.tensor(doc[:config.seq_len + 1]), 'tokenizer': ByteTokenizer()} for doc in
-            itertools.islice(ShardDataset(paths), 32) if len(doc) > 1]
+    paths = sorted(p for p in (Path(data_dir) / 'dev').glob('*') if p.suffix in ('.txt', '.bin', '.jsonl', '.parquet'))
+    if config.vocab_size == 259:
+        from lmhub.data.tokenizer import ByteTokenizer
+        tokenizer = ByteTokenizer()
+        return [{'input_ids': torch.tensor(doc[:config.seq_len + 1], dtype=torch.long), 'tokenizer': tokenizer}
+                for doc in itertools.islice(ShardDataset(paths, tokenizer=tokenizer), 32) if len(doc) > 1]
+    batches = []
+    adapter = _Utf8ByteAdapter()
+    for doc in itertools.islice(ShardDataset(paths, tokenizer=adapter), 32):
+        if len(doc) > 1:
+            seq = [int(t) % config.vocab_size for t in doc[:config.seq_len + 1]]
+            batches.append({'input_ids': torch.tensor(seq, dtype=torch.long), 'num_bytes': len(seq) - 1})
+    return batches
 
 
 class _CheckpointState:
@@ -139,7 +304,9 @@ class _CheckpointState:
             else:
                 set_optimizer_state_dict(self.model, self.optimizer, state, options=options)
         else:
-            if self.optimizer is not None and len(state["param_groups"]) == 1 and len(self.optimizer.param_groups) > 1:
+            if (self.optimizer is not None and isinstance(state, dict)
+                    and "param_groups" in state and len(state["param_groups"]) == 1
+                    and len(self.optimizer.param_groups) > 1):
                 # Older checkpoints stored model-order parameters in one AdamW group.
                 old_group = state["param_groups"][0]
                 parameters = list(self.model.parameters())
@@ -173,6 +340,44 @@ def _cpu_state(value):
     return value
 
 
+def _json_safe(value):
+    if isinstance(value, torch.Tensor):
+        return _json_safe(value.detach().cpu().tolist())
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
+
+
+def _extract_max_logits_by_layer(model, outputs) -> dict[int, float]:
+    peaks: dict[int, float] = {}
+    for idx, block in enumerate(getattr(model, 'blocks', ())):
+        tele = getattr(getattr(block, 'mixer', None), 'last_telemetry', None)
+        if isinstance(tele, dict):
+            val = tele.get('max_attn_logit', tele.get('max_logit'))
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+                peaks[idx] = max(peaks.get(idx, float('-inf')), float(val))
+    raw_tele = outputs.get('telemetry') if isinstance(outputs, dict) else None
+    if isinstance(raw_tele, dict):
+        for key, item in raw_tele.items():
+            if not isinstance(item, dict) or 'layer_' not in key:
+                continue
+            val = item.get('max_attn_logit', item.get('max_logit'))
+            if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(val):
+                continue
+            for part in key.split('/'):
+                if part.startswith('layer_'):
+                    try:
+                        layer_idx = int(part[6:])
+                        peaks[layer_idx] = max(peaks.get(layer_idx, float('-inf')), float(val))
+                    except ValueError:
+                        pass
+    return peaks
+
+
 def train(args):
     """Run training and restore the caller's deterministic algorithm setting."""
     was_deterministic = torch.are_deterministic_algorithms_enabled()
@@ -186,12 +391,32 @@ def train(args):
 def _train(args):
     from lmhub.models.config import LMConfig
     from lmhub.models.registry import get_preset, build_model
-    from lmhub.protocol.compute import audit_model_cost
+    from lmhub.optim.optimizers import apply_qk_clip, build_optimizer, WSMCheckpointMerger
+    from lmhub.optim.telemetry import InternalHealthMonitor, accumulate_varlen_token_loss
+    from lmhub.protocol.compute import LINEAR_MIXERS, OPTIMIZER_COST_KEYS, audit_model_cost
+    from lmhub.protocol.fingerprint import method_source_fingerprint
     from lmhub.runtime.site import load_site_config, configure_environment
-    from lmhub.runtime.checkpoint import save_checkpoint, load_checkpoint, resolve_checkpoint
+    from lmhub.runtime.checkpoint import (
+        _save_tensor, _signature, load_checkpoint, load_weights_for_transfer,
+        resolve_checkpoint, save_checkpoint, verify_checkpoint,
+    )
     from lmhub.runtime.tracking import MetricsLogger, atomic_json, write_provenance, write_run_status
     from lmhub.data.eval import evaluate_bpb_and_cdf
-    from lmhub.protocol.fingerprint import method_source_fingerprint
+
+    optimizer_name = getattr(args, 'optimizer', 'adamw')
+    decay_steps = getattr(args, 'decay_steps', None)
+    min_lr_ratio = getattr(args, 'min_lr_ratio', None)
+    z_loss_coef = float(getattr(args, 'z_loss_coef', 0.0))
+    qk_clip_tau = float(getattr(args, 'qk_clip_tau', 0.0))
+    telemetry_every = int(getattr(args, 'telemetry_every', 0))
+    pack_mode = getattr(args, 'pack_mode', 'concat')
+    eos_id = int(getattr(args, 'eos_id', 0))
+    doc_mask_ratio = float(getattr(args, 'doc_mask_ratio', 1.0))
+    wsm_merge_window = int(getattr(args, 'wsm_merge_window', 0))
+    data_mix = getattr(args, 'data_mix', None)
+    init_from = getattr(args, 'init_from', None)
+    rope_base = getattr(args, 'rope_base', None)
+    yarn_scale = getattr(args, 'yarn_scale', None)
 
     for field in ('steps', 'batch_size', 'grad_accum', 'eval_every', 'save_every'):
         if getattr(args, field) < 1:
@@ -202,6 +427,21 @@ def _train(args):
         raise ValueError('weight-decay must be finite and nonnegative')
     if args.max_wall_hours is not None and (not math.isfinite(args.max_wall_hours) or args.max_wall_hours <= 0):
         raise ValueError('max-wall-hours must be finite and positive')
+    if optimizer_name not in OPTIMIZER_COST_KEYS:
+        raise ValueError(f'Unknown optimizer: {optimizer_name!r}')
+    if decay_steps is not None and decay_steps < 0:
+        raise ValueError('decay-steps must be nonnegative')
+    if min_lr_ratio is not None and (not math.isfinite(min_lr_ratio) or not 0.0 <= min_lr_ratio <= 1.0):
+        raise ValueError('min-lr-ratio must lie in [0, 1]')
+    if not math.isfinite(z_loss_coef) or z_loss_coef < 0:
+        raise ValueError('z-loss-coef must be finite and nonnegative')
+    if not math.isfinite(qk_clip_tau) or qk_clip_tau < 0:
+        raise ValueError('qk-clip-tau must be finite and nonnegative')
+    if telemetry_every < 0 or wsm_merge_window < 0:
+        raise ValueError('telemetry-every and wsm-merge-window must be nonnegative')
+    if not math.isfinite(doc_mask_ratio) or not 0.0 <= doc_mask_ratio <= 1.0:
+        raise ValueError('doc-mask-ratio must lie in [0, 1]')
+
     site = load_site_config(args.site_config, cli={'output_dir': args.output, 'data_dir': args.data_dir, 'backend': args.backend})
     configure_environment(site)
     args.data_dir = site['data_dir']
@@ -226,11 +466,20 @@ def _train(args):
         if args.width < 8 or args.width % config.n_heads:
             raise ValueError('width must be >= 8 and divisible by n_heads')
         updates.update(d_model=args.width, head_dim=args.width // config.n_heads, d_ff=round(2.75 * args.width))
+    if rope_base is not None:
+        updates['rope_base'] = float(rope_base)
+    if yarn_scale is not None:
+        updates['yarn_scale'] = float(yarn_scale)
+    if z_loss_coef > 0 and hasattr(config, 'lm_z_loss_coef'):
+        updates['lm_z_loss_coef'] = z_loss_coef
     config = config.with_updates(**updates)
     from lmhub.experiments.export_data import _sanitize
     if _sanitize(config.to_dict()) != config.to_dict():
         raise ValueError('Model configuration contains nonportable identity or path metadata')
     config.validate()
+    if not 0 <= eos_id < config.vocab_size:
+        raise ValueError('eos-id must lie in [0, vocab_size)')
+
     tpu = None
     if backend == 'tpu_xla':
         from lmhub.backends.tpu_xla import initialize_tpu, TPUPlan
@@ -253,16 +502,42 @@ def _train(args):
         torch.cuda.set_device(local)
     if distributed:
         torch.distributed.init_process_group('nccl' if device.type == 'cuda' else 'gloo')
+
     tokens_per_step = args.batch_size * config.seq_len * args.grad_accum * world
     audit = audit_model_cost(config, optimizer_step_tokens=tokens_per_step)
-    per_step = audit['flops_per_token_by_optimizer']['adamw'] * tokens_per_step
+    per_step = audit['flops_per_token_by_optimizer'][OPTIMIZER_COST_KEYS[optimizer_name]] * tokens_per_step
+
+    parent_sha256 = None
+    if init_from is not None:
+        init_path = Path(init_from)
+        verify_checkpoint(init_path)
+        parent_sha256 = _signature(init_path / 'complete.json')['sha256']
+
     protocol = {key: getattr(args, key) for key in ('steps', 'batch_size', 'grad_accum', 'seed', 'lr', 'lr_schedule', 'warmup_steps', 'weight_decay', 'grad_clip', 'bf16', 'dataset')}
+    if optimizer_name != 'adamw':
+        protocol['optimizer'] = optimizer_name
+    if decay_steps is not None:
+        protocol['decay_steps'] = decay_steps
+    if min_lr_ratio is not None:
+        protocol['min_lr_ratio'] = min_lr_ratio
+    if z_loss_coef > 0:
+        protocol['z_loss_coef'] = z_loss_coef
+    if qk_clip_tau > 0:
+        protocol['qk_clip_tau'] = qk_clip_tau
+    if pack_mode != 'concat':
+        protocol['pack_mode'] = pack_mode
+        protocol['eos_id'] = eos_id
+        protocol['doc_mask_ratio'] = doc_mask_ratio
+    if data_mix is not None:
+        protocol['data_mix'] = Path(data_mix).name
+    if parent_sha256 is not None:
+        protocol['parent_checkpoint_sha256'] = parent_sha256
     protocol.update(world_size=world, model_hash=config.fingerprint)
     protocol_hash = hashlib.sha256(json.dumps(protocol, sort_keys=True).encode()).hexdigest()
     compatibility = dict(model_hash=config.fingerprint, protocol_hash=protocol_hash, mode=args.mode)
+
     model = build_model(config).to(device)
     parity = None
-    from lmhub.protocol.compute import LINEAR_MIXERS
     if LINEAR_MIXERS.intersection(config.resolved_layer_mixers()):
         from lmhub.optim.parity import check_chunk_vs_recurrent_parity
         ids = torch.arange(2 * config.seq_len, device=device).reshape(2, config.seq_len) % config.vocab_size
@@ -281,8 +556,8 @@ def _train(args):
     elif distributed:
         model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[local] if device.type == 'cuda' else None)
     base = model.module if hasattr(model, 'module') else model
-    from lmhub.optim.optimizers import build_optimizer
-    optimizer = build_optimizer(base, name="adamw", lr=args.lr, weight_decay=args.weight_decay)
+    opt_kwargs = {'tau': qk_clip_tau} if optimizer_name == 'muon_clip' and qk_clip_tau > 0 else {}
+    optimizer = build_optimizer(base, name=optimizer_name, lr=args.lr, weight_decay=args.weight_decay, **opt_kwargs)
     checkpoint_model = _CheckpointState(base, fsdp=backend == 'fsdp2')
     checkpoint_optimizer = _CheckpointState(base, optimizer, fsdp=backend == 'fsdp2')
     stream = TrainingStream(config, args, rank, world)
@@ -296,55 +571,133 @@ def _train(args):
         if any(previous.get(key) != value for key, value in compatibility.items()):
             raise ValueError('Existing run compatibility mismatch')
     state = {'step': 0, 'cumulative_flops': 0., 'tokens': 0}
+    transfer_info = None
     if checkpoint:
         state = load_checkpoint(checkpoint, checkpoint_model, checkpoint_optimizer, data_stream=stream, map_location='cpu', **compatibility)
         if tpu:
             if 'xla_rng_state' not in state:
                 raise ValueError('Checkpoint lacks XLA RNG state')
             tpu['xla_model'].set_rng_state(state['xla_rng_state'], device=device)
+    elif init_from is not None:
+        transfer_info = load_weights_for_transfer(init_from, checkpoint_model, map_location='cpu', target_config=config)
+    wsm_checkpoints = list(state.get('wsm_checkpoints', ()))
     logger = MetricsLogger(rank_output)
     logger.rewind_events(state['step'])
     public_config = config.to_dict()
     metadata = {**compatibility, 'config': public_config, 'protocol': protocol,
                 'source_fingerprint': method_source_fingerprint(config), 'backend': backend,
-                'world_size': world, 'parity': parity, 'cost_audit': audit, 'tier': 'T0' if args.dataset == 'synthetic' else 'unclassified'}
+                'world_size': world, 'parity': parity, 'cost_audit': audit,
+                'tier': 'T0' if (args.dataset == 'synthetic' and data_mix is None) else 'unclassified'}
+    if parent_sha256 is not None:
+        metadata['parent_checkpoint_sha256'] = parent_sha256
+    if transfer_info is not None:
+        metadata['transfer'] = transfer_info
     write_provenance(rank_output, metadata)
     validation = _validation_batches(config, args)
+    monitor = InternalHealthMonitor() if telemetry_every > 0 else None
     started = time.monotonic()
     write_run_status(rank_output, {'status': 'running', 'step': state['step']})
+
     def checkpoint_now():
+        if wsm_merge_window > 0:
+            name = f"step-{state['step']}"
+            if not wsm_checkpoints or wsm_checkpoints[-1] != name:
+                wsm_checkpoints.append(name)
+            del wsm_checkpoints[:-wsm_merge_window]
+            state['wsm_checkpoints'] = list(wsm_checkpoints)
         if tpu:
             state['xla_rng_state'] = int(tpu['xla_model'].get_rng_state(device=device))
         save_checkpoint(rank_output / 'checkpoints' / f"step-{state['step']}", checkpoint_model, checkpoint_optimizer,
                         {**state, 'config': public_config}, data_stream=stream, **compatibility)
+
+    def _step_output_z_loss(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        logits_f = logits.float()
+        per_tok = logits_f.logsumexp(-1).square()
+        if pack_mode == 'varlen':
+            valid_mask = targets.ne(-100)
+            return (per_tok * valid_mask).sum() / valid_mask.sum().clamp_min(1)
+        return per_tok.mean()
+
     try:
         for step in range(state['step'] + 1, args.steps + 1):
             model.train()
+            if hasattr(optimizer, 'train'):
+                optimizer.train()
             base.set_step(step)
             optimizer.zero_grad(set_to_none=True)
-            lr = learning_rate(step, args.steps, args.lr, args.warmup_steps, args.lr_schedule)
+            lr = learning_rate(step, args.steps, args.lr, args.warmup_steps, args.lr_schedule,
+                               decay_steps=decay_steps, min_lr_ratio=min_lr_ratio)
             for group in optimizer.param_groups:
                 group['lr'] = lr
+            collect_tele = monitor is not None and step % telemetry_every == 0
             loss_value = ce_value = aux_value = 0.
-            for micro in range(args.grad_accum):
-                x, y = stream.batch()
-                if tpu:
-                    x, y = shard_tensor(x, tpu, is_batch=True), shard_tensor(y, tpu, is_batch=True)
-                else:
-                    x, y = x.to(device), y.to(device)
-                sync = model.no_sync() if distributed and backend == 'ddp' and micro + 1 < args.grad_accum else nullcontext()
-                if backend == 'fsdp2':
-                    model.set_requires_gradient_sync(micro + 1 == args.grad_accum)
-                with sync:
-                    with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=args.bf16):
-                        outputs = model(x, y)
-                        loss = outputs['loss'] / args.grad_accum
-                    if not torch.isfinite(loss):
-                        raise FloatingPointError('Non-finite training loss')
-                    loss.backward()
-                loss_value += float(loss.detach())
-                ce_value += float(outputs["ce_loss"].detach()) / args.grad_accum
-                aux_value += float(outputs["aux_loss"].detach()) / args.grad_accum
+            last_outputs = None
+            step_max_logits: dict[int, float] = {}
+
+            if pack_mode == 'varlen':
+                microbatches = [stream.batch() for _ in range(args.grad_accum)]
+                valid_counts = [int(mb[1].ne(-100).sum().item()) for mb in microbatches]
+                total_valid = max(1, sum(valid_counts))
+                micro_losses, micro_ces, micro_auxs = [], [], []
+                for micro, ((x, y, cu_seqlens), valid_cnt) in enumerate(zip(microbatches, valid_counts)):
+                    if tpu:
+                        x, y = shard_tensor(x, tpu, is_batch=True), shard_tensor(y, tpu, is_batch=True)
+                        cu_seqlens = cu_seqlens.to(device)
+                    else:
+                        x, y, cu_seqlens = x.to(device), y.to(device), cu_seqlens.to(device)
+                    sync = model.no_sync() if distributed and backend == 'ddp' and micro + 1 < args.grad_accum else nullcontext()
+                    if backend == 'fsdp2':
+                        model.set_requires_gradient_sync(micro + 1 == args.grad_accum)
+                    with sync:
+                        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=args.bf16):
+                            outputs = model(x, y, cu_seqlens=cu_seqlens, collect_telemetry=collect_tele)
+                            raw_loss = outputs['loss']
+                            if z_loss_coef > 0 and not hasattr(config, 'lm_z_loss_coef'):
+                                raw_loss = raw_loss + z_loss_coef * _step_output_z_loss(outputs['logits'], y)
+                            scaled_loss = raw_loss * (valid_cnt / total_valid)
+                        if not torch.isfinite(scaled_loss):
+                            raise FloatingPointError('Non-finite training loss')
+                        scaled_loss.backward()
+                    last_outputs = outputs
+                    micro_losses.append(raw_loss.detach())
+                    micro_ces.append(outputs['ce_loss'].detach())
+                    micro_auxs.append(outputs['aux_loss'].detach())
+                    if qk_clip_tau > 0 and optimizer_name != 'muon_clip':
+                        for k, v in _extract_max_logits_by_layer(base, outputs).items():
+                            step_max_logits[k] = max(step_max_logits.get(k, float('-inf')), v)
+                loss_value = float(accumulate_varlen_token_loss(micro_losses, valid_counts))
+                ce_value = float(accumulate_varlen_token_loss(micro_ces, valid_counts))
+                aux_value = float(accumulate_varlen_token_loss(micro_auxs, valid_counts))
+            else:
+                for micro in range(args.grad_accum):
+                    x, y = stream.batch()
+                    if tpu:
+                        x, y = shard_tensor(x, tpu, is_batch=True), shard_tensor(y, tpu, is_batch=True)
+                    else:
+                        x, y = x.to(device), y.to(device)
+                    sync = model.no_sync() if distributed and backend == 'ddp' and micro + 1 < args.grad_accum else nullcontext()
+                    if backend == 'fsdp2':
+                        model.set_requires_gradient_sync(micro + 1 == args.grad_accum)
+                    with sync:
+                        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=args.bf16):
+                            outputs = model(x, y, collect_telemetry=collect_tele)
+                            raw_loss = outputs['loss']
+                            if z_loss_coef > 0 and not hasattr(config, 'lm_z_loss_coef'):
+                                raw_loss = raw_loss + z_loss_coef * _step_output_z_loss(outputs['logits'], y)
+                            loss = raw_loss / args.grad_accum
+                        if not torch.isfinite(loss):
+                            raise FloatingPointError('Non-finite training loss')
+                        loss.backward()
+                    last_outputs = outputs
+                    loss_value += float(loss.detach())
+                    ce_value += float(outputs["ce_loss"].detach()) / args.grad_accum
+                    aux_value += float(outputs["aux_loss"].detach()) / args.grad_accum
+                    if qk_clip_tau > 0 and optimizer_name != 'muon_clip':
+                        for k, v in _extract_max_logits_by_layer(base, outputs).items():
+                            step_max_logits[k] = max(step_max_logits.get(k, float('-inf')), v)
+
+            if monitor is not None and collect_tele:
+                monitor.snapshot_weights(base)
             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip, error_if_nonfinite=True)
             if tpu:
                 from lmhub.backends.tpu_xla import optimizer_step
@@ -352,12 +705,20 @@ def _train(args):
             else:
                 optimizer.step()
             base.update_moe_biases()
+            if qk_clip_tau > 0 and optimizer_name != 'muon_clip':
+                apply_qk_clip(base, step_max_logits, tau=qk_clip_tau)
             state.update(step=step, cumulative_flops=state['cumulative_flops'] + per_step,
                          tokens=state['tokens'] + tokens_per_step)
             event = {'step': step, 'train_loss': loss_value, 'ce_loss': ce_value, 'aux_loss': aux_value, 'lr': lr, 'grad_norm': float(grad_norm),
                      'cumulative_flops': state['cumulative_flops']}
+            if monitor is not None and collect_tele and last_outputs is not None:
+                event['telemetry'] = _json_safe(monitor.collect_step(base, last_outputs, step))
             if step % args.eval_every == 0 or step == args.steps:
+                if hasattr(optimizer, 'eval'):
+                    optimizer.eval()
                 metrics = evaluate_bpb_and_cdf(model, validation)
+                if hasattr(optimizer, 'train'):
+                    optimizer.train()
                 if distributed:
                     # Every rank evaluates the same fixed corpus. Reduce sufficient
                     # statistics, keeping quantiles from that identical corpus.
@@ -370,7 +731,7 @@ def _train(args):
                                    num_tokens=int(count), num_bytes=byte_count)
                 event['validation'] = metrics
             logger.log(event)
-            atomic_json(rank_output / 'budget.json', {**state, 'audited_flops_per_step': per_step, 'optimizer': 'adamw'})
+            atomic_json(rank_output / 'budget.json', {**state, 'audited_flops_per_step': per_step, 'optimizer': optimizer_name})
             timed_out = args.max_wall_hours is not None and time.monotonic() - started >= args.max_wall_hours * 3600
             if distributed:
                 flag = torch.tensor(int(timed_out), device=device)
@@ -381,9 +742,30 @@ def _train(args):
             if timed_out:
                 write_run_status(rank_output, {'status': 'paused', 'step': step, 'reason': 'wall_budget'})
                 return {'status': 'paused', 'step': step, 'exit_code': 3}
+
+        wsm_summary = None
+        if wsm_merge_window > 0 and wsm_checkpoints:
+            merger = WSMCheckpointMerger()
+            for ckpt_name in wsm_checkpoints[-wsm_merge_window:]:
+                ckpt_dir = rank_output / 'checkpoints' / ckpt_name
+                verify_checkpoint(ckpt_dir)
+                merger.update(torch.load(ckpt_dir / 'model.pt', map_location='cpu', weights_only=True))
+            _save_tensor(rank_output / 'wsm_merged.pt', merger.merge())
+            wsm_summary = {
+                'window': wsm_merge_window,
+                'num_checkpoints': merger.num_checkpoints,
+                'checkpoints': wsm_checkpoints[-wsm_merge_window:],
+                'artifact': 'wsm_merged.pt',
+            }
+
         atomic_json(rank_output / 'bpb_final.json', json.loads((rank_output / 'metrics.jsonl').read_text().splitlines()[-1])['validation'])
-        write_run_status(rank_output, {'status': 'complete', **state})
-        return {'status': 'complete', **state}
+        final_status = {'status': 'complete', **state}
+        if parent_sha256 is not None:
+            final_status['parent_checkpoint_sha256'] = parent_sha256
+        if wsm_summary is not None:
+            final_status['wsm_merged'] = wsm_summary
+        write_run_status(rank_output, final_status)
+        return final_status
     except Exception as exc:
         write_run_status(rank_output, {'status': 'failed', 'step': state['step'], 'error_type': type(exc).__name__})
         raise

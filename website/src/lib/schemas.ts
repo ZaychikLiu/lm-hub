@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { LearningPoint, HealthSnapshot, CalibrationInfo, ParityCheckSummary, TripleAlignmentSummary, IsoFlopRow, OptimizerRow, ParityRow, ScalingRung, ScalingModel, MuPWidthRow, MuPSlope, MuPData, RooflineRow, PrefillCrossoverRow, SpecDecodeRow, PdTurnRow, PdDisaggRow, ParallelismPlan, KvWallPoint, KvWallBlock, SystemsData, AblationArm, AblationSuite, ConjectureLab, DlmCurveSeries, VerticalTracks, BenchmarkData, PresetRecord, PluginRecord, DomainInfo, DesignMilestone, EngineeringRule, ResearchAtlas, T3BudgetSpec, T3Cell, T3ScalingManifest, ArenaCard } from './types';
+import type { LearningPoint, HealthSnapshot, CalibrationInfo, ParityCheckSummary, TripleAlignmentSummary, IsoFlopRow, OptimizerRow, ParityRow, ScalingRung, ScalingModel, MuPWidthRow, MuPSlope, MuPData, RooflineRow, PrefillCrossoverRow, SpecDecodeRow, PdTurnRow, PdDisaggRow, ParallelismPlan, KvWallPoint, KvWallBlock, KernelCapabilities, T2WeightsCell, T2WeightsManifest, MultimodalDemo, SystemsData, AblationArm, AblationSuite, ConjectureLab, DlmCurveSeries, VerticalTracks, BenchmarkData, PresetRecord, PluginRecord, DomainInfo, DesignMilestone, EngineeringRule, ResearchAtlas, T3BudgetSpec, T3Cell, T3ScalingManifest, ArenaCard } from './types';
 
 export const LearningPointSchema: z.ZodType<LearningPoint> = z.object({
   step: z.number().finite(),
@@ -73,6 +73,27 @@ export const ConfigSummarySchema = z.object({
   use_backout: z.boolean().optional(),
   tie_embeddings: z.boolean().optional(),
   attnres_separate_sublayers: z.boolean().optional(),
+  kv_share_mode: z.enum(['none', 'cla', 'ced']).optional(),
+  kv_share_tail_layers: z.number().finite().optional(),
+  kv_equal_global_only: z.boolean().optional(),
+  talking_heads: z.boolean().optional(),
+  bitnet_ternary: z.boolean().optional(),
+  gka_ridge_ratio: z.number().finite().optional(),
+  gka_cheb_iters: z.number().finite().optional(),
+  twilight_top_p: z.number().finite().optional(),
+  powlu_degree: z.number().finite().optional(),
+  attn_temp_mode: z.enum(['none', 'irope', 'ssmax', 'yarn_mscale']).optional(),
+  attn_temp_scale: z.number().finite().optional(),
+  attn_temp_floor: z.number().finite().optional(),
+  hybrid_global_rope_base: z.number().finite().optional(),
+  attn_logit_softcap: z.union([z.number().finite(), z.null()]).optional(),
+  use_layer_scalar: z.boolean().optional(),
+  lm_z_loss_coef: z.number().finite().optional(),
+  mtp_mode: z.enum(['parallel_linear', 'sequential_block']).optional(),
+  precond_squash_x: z.number().finite().optional(),
+  kv_equal: z.boolean().optional(),
+  swiglu_clamp: z.number().finite().optional(),
+  use_mtp_heads: z.union([z.number().finite(), z.boolean()]).optional(),
   d_model: z.number().finite(),
   n_layers: z.number().finite(),
   n_heads: z.number().finite(),
@@ -395,8 +416,56 @@ export const KvWallBlockSchema: z.ZodType<KvWallBlock> = z.object({
   assumptions: z.string(),
 }).passthrough();
 
+export const KernelCapabilitiesSchema: z.ZodType<KernelCapabilities> = z.object({
+  schema: z.string().optional(),
+  torch: z.boolean().optional(),
+  cuda: z.boolean().optional(),
+  mps: z.boolean().optional(),
+  flash_attn: z.boolean().optional(),
+  linear_triton: z.boolean().optional(),
+  torch_xla: z.boolean().optional(),
+  jax: z.boolean().optional(),
+  linear_triton_mixers: z.number().finite().optional(),
+  sparse_flex_mixers: z.number().finite().optional(),
+}).passthrough();
+
+export const T2WeightsCellSchema: z.ZodType<T2WeightsCell> = z.object({
+  id: z.string(),
+  preset: z.string().optional(),
+  status: z.string(),
+  core_score: z.union([z.number().finite(), z.null()]).optional(),
+  val_bpb: z.union([z.number().finite(), z.null()]).optional(),
+  hf_weights: z.union([z.string(), z.null()]).optional(),
+}).passthrough();
+
+export const T2WeightsManifestSchema: z.ZodType<T2WeightsManifest> = z.object({
+  schema: z.string().optional(),
+  tier: z.string().optional(),
+  protocol: z.string().optional(),
+  tokens: z.number().finite().optional(),
+  status: z.string().optional(),
+  dataset: z.object({ name: z.string().optional(), revision: z.string().optional() }).passthrough().optional(),
+  evaluation: z.string().optional(),
+  weights_registry: z.object({ status: z.string().optional(), entries: z.array(z.unknown()).optional() }).passthrough().optional(),
+  cells: z.array(z.lazy(() => T2WeightsCellSchema)).optional(),
+}).passthrough();
+
+export const MultimodalDemoSchema: z.ZodType<MultimodalDemo> = z.object({
+  schema: z.string().optional(),
+  tier: z.string().optional(),
+  status: z.string(),
+  preset: z.string(),
+  pe: z.string().optional(),
+  vision_tokens: z.number().finite(),
+  text_tokens: z.number().finite(),
+  loss: z.number().finite(),
+  grads_finite: z.boolean(),
+  note: z.string(),
+}).passthrough();
+
 export const SystemsDataSchema: z.ZodType<SystemsData> = z.object({
- hardware: z.array(z.record(z.string(), z.unknown())).optional(),
+  hardware: z.array(z.record(z.string(), z.unknown())).optional(),
+  kernel_capabilities: z.lazy(() => KernelCapabilitiesSchema).optional(),
   kv_wall: z.lazy(() => KvWallBlockSchema),
   kv_wall_7b_h100: z.lazy(() => KvWallBlockSchema).optional(),
   prefill_crossover: z.record(z.string(), z.array(z.lazy(() => PrefillCrossoverRowSchema))),
@@ -484,9 +553,11 @@ export const VerticalTracksSchema: z.ZodType<VerticalTracks> = z.object({
   check_status: z.string(),
   evidence_verified: z.boolean(),
   note: z.string(),
-  budget_before: z.record(z.string(), z.unknown()),
-  budget_after: z.record(z.string(), z.unknown()),
-}).passthrough(),
+    budget_before: z.record(z.string(), z.unknown()),
+    budget_after: z.record(z.string(), z.unknown()),
+  }).passthrough(),
+  multimodal_demo: z.lazy(() => MultimodalDemoSchema).optional(),
+  kernel_capabilities: z.lazy(() => KernelCapabilitiesSchema).optional(),
 }).passthrough();
 
 export const BenchmarkDataSchema: z.ZodType<BenchmarkData> = z.object({
@@ -495,6 +566,12 @@ export const BenchmarkDataSchema: z.ZodType<BenchmarkData> = z.object({
   protocol: z.record(z.string(), z.unknown()).optional(),
   protocol_fingerprint: z.string().optional(),
   protocol_scope: z.string().optional(),
+  hardware: z.array(z.record(z.string(), z.unknown())).optional(),
+  hardware_count: z.number().finite().optional(),
+  t2_50b: z.lazy(() => T2WeightsManifestSchema).optional(),
+  kernel_capabilities: z.lazy(() => KernelCapabilitiesSchema).optional(),
+  axes: z.record(z.string(), z.unknown()).optional(),
+  tiers: z.union([z.record(z.string(), z.unknown()), z.array(z.record(z.string(), z.unknown()))]).optional(),
   isoflop: z.object({
   tier: z.string().optional(),
   anchor: z.string().optional(),
@@ -539,6 +616,7 @@ export const BenchmarkDataSchema: z.ZodType<BenchmarkData> = z.object({
 
 export const PresetRecordSchema: z.ZodType<PresetRecord> = z.object({
   public_url: z.string().optional(),
+  tier: z.string().optional(),
   name: z.string(),
   family: z.string(),
   title: z.string(),
@@ -616,8 +694,18 @@ export const ResearchAtlasSchema: z.ZodType<ResearchAtlas> = z.object({
   conjecture_lab_count: z.number().finite(),
   rule_count: z.number().finite(),
   domain_count: z.number().finite(),
+  hardware_count: z.number().finite().optional(),
+  axes: z.record(z.string(), z.unknown()).optional(),
+  tiers: z.union([z.record(z.string(), z.unknown()), z.array(z.record(z.string(), z.unknown()))]).optional(),
   domains: z.array(z.lazy(() => DomainInfoSchema)),
 }).passthrough(),
+  hardware: z.array(z.record(z.string(), z.unknown())).optional(),
+  hardware_count: z.number().finite().optional(),
+  t2_50b: z.lazy(() => T2WeightsManifestSchema).optional(),
+  kernel_capabilities: z.lazy(() => KernelCapabilitiesSchema).optional(),
+  axes: z.record(z.string(), z.unknown()).optional(),
+  optimizers: z.array(z.union([z.string(), z.record(z.string(), z.unknown())])).optional(),
+  tiers: z.union([z.record(z.string(), z.unknown()), z.array(z.record(z.string(), z.unknown()))]).optional(),
   design_timeline: z.array(z.lazy(() => DesignMilestoneSchema)),
   engineering_rules: z.array(z.lazy(() => EngineeringRuleSchema)),
 }).passthrough();
@@ -698,5 +786,6 @@ export const ArenaCardSchema: z.ZodType<ArenaCard> = z.object({
 
 export function parseBenchmarkData(raw: unknown): z.infer<typeof BenchmarkDataSchema> { return BenchmarkDataSchema.parse(raw); }
 export function parseResearchAtlas(raw: unknown): z.infer<typeof ResearchAtlasSchema> { return ResearchAtlasSchema.parse(raw); }
+export function parseT2Scaling(raw: unknown): z.infer<typeof T2WeightsManifestSchema> { return T2WeightsManifestSchema.parse(raw); }
 export function parseT3Scaling(raw: unknown): z.infer<typeof T3ScalingManifestSchema> { return T3ScalingManifestSchema.parse(raw); }
 export function parseArenaCards(raw: unknown): z.infer<typeof ArenaCardSchema>[] { return z.array(ArenaCardSchema).parse(raw); }

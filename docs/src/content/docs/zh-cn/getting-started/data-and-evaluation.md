@@ -26,3 +26,9 @@ LM Hub 将快速确定性微诊断（`T0`）与基于真实文件分片的训练
 ```bash
 python3 -m lmhub eval --checkpoint runs/example/checkpoints/step-60 --probes
 ```
+
+## CORE-22、长上下文评测、变长打包与数据准备
+
+- **`lmhub/data/core_eval.py`**：`evaluate_core22`（22 项中心化任务，支持 `smoke=True`）与 `evaluate_long_context`（`needle_acc`、`causal_bpb`）。
+- **`lmhub/data/pipeline.py` 与 `eval.py`**：`pack_sequences_varlen` + `check_doc_boundary_isolation`（文档边界零泄露校验）、`WeightedMixtureDataset`（支持精确断点恢复）、`audit_tokenizer`、`paired_clustered_bootstrap` 与 `min_k_percent_pp`。
+- **`lmhub/data/prepare.py`**：`prepare_dataset('synthetic' | 'local' | 'climbmix')`，本地校验分片或仅导出固定版本清单而不盲目触发大文件下载。

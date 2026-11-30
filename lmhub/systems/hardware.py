@@ -17,6 +17,10 @@ class HardwareSpec:
     tdp_w: float = 0.0
     notes: str = ""
     l2_cache_mb: float = 0.0
+    rdma_bw_gb_s: float = 50.0
+    scale_up_domain: int = 8
+    sfu_tflops: float | None = None
+    spec_status: str = "shipping"
 
     @property
     def ridge_bf16(self) -> float:
@@ -44,14 +48,22 @@ HARDWARE_CATALOG: dict[str, HardwareSpec] = {
         HardwareSpec("b200_sxm", "B200 SXM", "NVIDIA", 192, 8.00, 2250, 4500, 9000,
                      1800, "NVLink", l2_cache_mb=126),
         HardwareSpec("gb200_nvl72", "GB200 NVL72 (per GPU)", "NVIDIA", 192, 8, 2500,
-                     5000, 10000, 1800, "NVLS", l2_cache_mb=126),
+                     5000, 10000, 1800, "NVLS", l2_cache_mb=126, scale_up_domain=72),
         HardwareSpec("gb300_nvl144", "GB300 NVL144 (per GPU)", "NVIDIA", 288, 8, 2500,
-                     5000, 15000, 1800, "NVLS", l2_cache_mb=126),
+                     5000, 15000, 1800, "NVLS", l2_cache_mb=126, scale_up_domain=144),
+        HardwareSpec("vera_rubin_nvl72", "Vera Rubin NVL72 (per GPU)", "NVIDIA", 288, 22.0, 2500,
+                     5000, 25000, 3600, "NVLink6", scale_up_domain=72,
+                     spec_status="announced_spec",
+                     notes="Announced Vera Rubin NVL72 per-GPU dense spec (HBM4, NVLink 6)."),
         # ICI values are converted from gigabits/s to decimal gigabytes/s.
         HardwareSpec("tpu_v5p", "Google TPU v5p", "Google", 95, 2.76, 459,
                      interconnect_bw_gb_s=600, interconnect_type="ICI"),
         HardwareSpec("tpu_v6e", "Google TPU v6e Trillium", "Google", 32, 1.64, 918,
                      interconnect_bw_gb_s=400, interconnect_type="ICI"),
+        HardwareSpec("tpu_v7_ironwood", "Google TPU v7 Ironwood", "Google", 192, 7.38, 2307, 4614,
+                     interconnect_bw_gb_s=1200, interconnect_type="ICI",
+                     scale_up_domain=256, spec_status="announced_spec",
+                     notes="Announced Google TPU v7 Ironwood per-chip spec (HBM3e, 9.6 Tbps ICI)."),
         HardwareSpec("mi300x", "AMD Instinct MI300X", "AMD", 192, 5.3, 1307, 2614,
                      interconnect_bw_gb_s=896, interconnect_type="Infinity Fabric",
                      l2_cache_mb=256, notes="Infinity Cache used as last-level cache capacity."),

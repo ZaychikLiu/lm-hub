@@ -3,22 +3,30 @@ title: 快速上手
 description: 执行算力审计、分块/递归一致性校验、可断点续训运行、验证实验室与观测台数据导出。
 ---
 
-## 1. 算力审计、校准与一致性检查
+## 1. 算力审计、Diff、Doctor 与一致性检查
 
 ```bash
 python3 -m lmhub list
-python3 -m lmhub audit --preset hybrid_kda_mla_3_1
+python3 -m lmhub audit --preset kda
+python3 -m lmhub diff dense_gqa mla
+python3 -m lmhub doctor --preset dense_gqa
 python3 -m lmhub calibrate --preset moe_aux_free --anchor dense_gqa --tol 0.01
 python3 -m lmhub parity --preset stable_gdn2
+python3 -m lmhub new-method my_method --family others --hook mixer --out-dir lmhub/methods --with-test
 python3 -m lmhub plugins --audit
 ```
 
 ## 2. 确定性微基准、消融矩阵与验证实验室
 
 ```bash
+# 42 项确定性 CPU 验证实验
 python3 -m lmhub conjectures --all --fast
-python3 -m lmhub conjectures --lab stable_gdn2_sqrt_t_bound
+python3 -m lmhub conjectures --lab polar_express_vs_ns_and_psgd_shampoo
+
+# 14 组受控消融实验
 python3 -m lmhub ablate --suite residual_highways --fast
+
+# 完整 T0 微基准（65 个默认 IsoFLOP 候选）
 python3 -m lmhub bench --fast --out results/bench.json
 ```
 

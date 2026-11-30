@@ -90,8 +90,59 @@ def _has_value_embed(config: LMConfig, layer_idx: int) -> bool:
     return layer_idx == 0 or layer_idx == config.n_layers - 1
 
 
+def _param_dtype(layer: nn.Module) -> torch.dtype:
+    param = next(layer.parameters(), None)
+    return param.dtype if param is not None else torch.float32
+
+
+def _is_global_layer(config: LMConfig, layer_idx: int, mixer_type: str) -> bool:
+    if mixer_type in ("swa", "chunk_attn"):
+        return False
+    if not config.layer_mixers and config.hybrid_global_every > 0:
+        return (layer_idx + 1) % config.hybrid_global_every == 0
+    return True
+
+
+def _effective_rope_base(config: LMConfig, layer_idx: int, mixer_type: str) -> float:
+    global_base = getattr(config, "hybrid_global_rope_base", 0.0)
+    if global_base > 0 and _is_global_layer(config, layer_idx, mixer_type):
+        return float(global_base)
+    return float(config.rope_base)
+
+
+_NON_STD_KV_MIXERS = frozenset({"lfm2_conv", "mla", "tpa", "hymba"})
+
+
+def _is_kv_producer(config: LMConfig, idx: int) -> bool:
+    from .linear import LINEAR_MIXER_TYPES
+    resolved = config.resolved_layer_mixers()
+    if idx < 0 or idx >= len(resolved):
+        return False
+    kind = resolved[idx]
+    return kind not in _NON_STD_KV_MIXERS and kind not in LINEAR_MIXER_TYPES
+
+
+def _kv_share_producer_idx(config: LMConfig, layer_idx: int) -> int | None:
+    kv_share_mode = getattr(config, "kv_share_mode", "none")
+    if kv_share_mode == "cla" and layer_idx % 2 == 1 and layer_idx > 0:
+        return layer_idx - 1
+    if kv_share_mode == "ced" and layer_idx >= max(1, config.n_layers // 2):
+        return max(1, config.n_layers // 2) - 1
+    tail_layers = getattr(config, "kv_share_tail_layers", 0)
+    if tail_layers > 0:
+        tail_start = max(1, config.n_layers - tail_layers)
+        if layer_idx >= tail_start:
+            return tail_start - 1
+    return None
+
+
+def _attn_softcap(cfg: LMConfig) -> float:
+    softcap = getattr(cfg, "attn_logit_softcap", None)
+    return float(cfg.logit_softcap if softcap is None else softcap)
+
+
 def _apply_softcap(scores: Tensor, cfg: LMConfig) -> Tensor:
-    cap = cfg.logit_softcap
+    cap = _attn_softcap(cfg)
     if cap <= 0:
         return scores
     if getattr(cfg, "softcap_mode", "tanh") == "isru":
@@ -99,19 +150,23 @@ def _apply_softcap(scores: Tensor, cfg: LMConfig) -> Tensor:
     return cap * torch.tanh(scores / cap)
 
 
-def _rope(config: LMConfig, dim: int, pe_type: str):
+def _rope(config: LMConfig, dim: int, pe_type: str, rope_base: float | None = None):
     if pe_type in ("nope", "alibi"):
         return None
+    base = float(config.rope_base if rope_base is None else rope_base)
+    if pe_type == "pope":
+        from ..pe import PoPEEmbedding
+        return PoPEEmbedding(dim, base=base)
     if pe_type == "half_truncated_rope":
-        return RotaryEmbedding(dim, base=config.rope_base,
+        return RotaryEmbedding(dim, base=base,
                                yarn_scale=config.yarn_scale, half_truncated=True)
     if pe_type == "rope_2d":
-        return RoPE2D(dim, base=config.rope_base, grid_width=max(1, config.window_size))
+        return RoPE2D(dim, base=base, grid_width=max(1, config.window_size))
     if pe_type == "grape":
-        return GRAPERotaryEmbedding(dim, base=config.rope_base)
+        return GRAPERotaryEmbedding(dim, base=base)
     if pe_type == "drope":
-        return DroPE(dim, config.drope_drop_step, base=config.rope_base)
-    return RotaryEmbedding(dim, base=config.rope_base,
+        return DroPE(dim, config.drope_drop_step, base=base)
+    return RotaryEmbedding(dim, base=base,
                            yarn_scale=config.yarn_scale if pe_type == "yarn" else 1.0,
                            partial_ratio=config.partial_rope_ratio if pe_type == "partial_rope" else 1.0,
                            fope=pe_type == "fope")
@@ -122,9 +177,40 @@ def _apply_position(rotary, q, k, shared=False):
         return q, k
     if isinstance(rotary, GRAPERotaryEmbedding):
         return rotary(q, offset=k.shape[-2] - q.shape[-2]), k if shared else rotary(k)
+    if type(rotary).__name__ == "PoPEEmbedding":
+        return rotary(q, k, offset=0, q_only=shared)
     cos, sin = rotary(k.shape[-2], device=q.device, dtype=q.dtype)
     return (apply_rotary_emb(q, cos[-q.shape[-2]:], sin[-q.shape[-2]:]),
             k if shared else apply_rotary_emb(k, cos, sin))
+
+
+def _apply_attn_temp(q: Tensor, k_len: int, config: LMConfig, pe_type: str,
+                     ssmax_scale: nn.Parameter | None = None) -> Tensor:
+    mode = getattr(config, "attn_temp_mode", "none")
+    if mode == "none":
+        return q
+    t = q.shape[-2]
+    if mode == "irope":
+        if pe_type != "nope":
+            return q
+        pos = torch.arange(t, device=q.device, dtype=torch.float32) + (k_len - t)
+        floor = float(getattr(config, "attn_temp_floor", 8192.0))
+        scale = float(getattr(config, "attn_temp_scale", 0.1))
+        factor = 1.0 + scale * torch.log(torch.floor(pos / floor) + 1.0)
+        return q * factor[None, None, :, None].to(q.dtype)
+    if mode == "ssmax":
+        if ssmax_scale is None:
+            return q
+        pos = torch.arange(t, device=q.device, dtype=torch.float32) + (k_len - t)
+        s = ssmax_scale.float()
+        if s.numel() != q.shape[1]:
+            s = s.repeat_interleave(q.shape[1] // s.numel())
+        factor = s[None, :, None, None] * torch.log(pos + 2.0)[None, None, :, None]
+        return q * factor.to(q.dtype)
+    if mode == "yarn_mscale":
+        mscale = 0.1 * math.log(max(1.0, float(config.yarn_scale))) + 1.0
+        return q * mscale
+    raise ValueError(f"Unknown attn_temp_mode: {mode}")
 
 
 class StandardAttentionMixer(nn.Module):
@@ -157,16 +243,48 @@ class StandardAttentionMixer(nn.Module):
         self.diff_mode = getattr(config, "diff_attn_v2_mode", "split_gn")
         self.query_heads = self.n_heads * (2 if config.use_diff_attn_v2 and self.diff_mode == "published" else 1)
         self.q_proj = nn.Linear(config.d_model, self.query_heads * self.head_dim, bias=False)
-        self.v_proj = None if mixer_type == "mova" else nn.Linear(config.d_model, self.n_kv_heads * self.head_dim, bias=False)
-        # kv_equal ties the content projection; positional K rotation and key
-        # normalization remain separate from the value representation.
-        self.k_proj = None if mixer_type == "gva" or getattr(config, "kv_equal", False) else nn.Linear(config.d_model, self.n_kv_heads * self.head_dim, bias=False)
-        if mixer_type == "gva":
-            self.v_to_k = nn.Parameter(torch.eye(self.head_dim).repeat(self.n_heads, 1, 1))
+        producer_idx = _kv_share_producer_idx(config, layer_idx)
+        self.is_shared_kv_consumer = (
+            mixer_type in {"gqa", "mha", "mqa", "swa", "chunk_attn", "fox"}
+            and producer_idx is not None
+            and _is_kv_producer(config, producer_idx)
+        )
+        if self.is_shared_kv_consumer:
+            self.k_proj = None
+            self.v_proj = None
+            self.k_conv = nn.Identity()
+            self.k_norm = nn.Identity()
+            self.v_norm = nn.Identity()
+        else:
+            self.v_proj = None if mixer_type == "mova" else nn.Linear(config.d_model, self.n_kv_heads * self.head_dim, bias=False)
+            # kv_equal ties the content projection; positional K rotation and key
+            # normalization remain separate from the value representation.
+            kv_equal = getattr(config, "kv_equal", False) or (
+                getattr(config, "kv_equal_global_only", False)
+                and _is_global_layer(config, layer_idx, mixer_type)
+            )
+            self.k_proj = None if mixer_type == "gva" or kv_equal else nn.Linear(config.d_model, self.n_kv_heads * self.head_dim, bias=False)
+            if mixer_type == "gva":
+                self.v_to_k = nn.Parameter(torch.eye(self.head_dim).repeat(self.n_heads, 1, 1))
+            self.k_norm = RMSNorm(self.head_dim, config.norm_eps) if config.qk_norm or config.key_norm_only or mixer_type == "gva" else nn.Identity()
+            self.v_norm = RMSNorm(self.head_dim, config.norm_eps) if config.v_norm else nn.Identity()
         self.q_norm = RMSNorm(self.head_dim, config.norm_eps) if config.qk_norm and not config.key_norm_only else nn.Identity()
-        self.k_norm = RMSNorm(self.head_dim, config.norm_eps) if config.qk_norm or config.key_norm_only or mixer_type == "gva" else nn.Identity()
-        self.v_norm = RMSNorm(self.head_dim, config.norm_eps) if config.v_norm else nn.Identity()
-        self.rotary = _rope(config, self.head_dim, pe_type)
+        self.r_proj = nn.Linear(config.d_model, self.n_heads * self.head_dim, bias=False) if mixer_type == "parallax" else None
+        if getattr(config, "talking_heads", False):
+            self.talking_pre = nn.Parameter(torch.eye(self.n_heads))
+            self.talking_post = nn.Parameter(torch.eye(self.n_heads))
+            self.talking_pre._lmhub_role = "gate_1d"
+            self.talking_post._lmhub_role = "gate_1d"
+        else:
+            self.talking_pre = None
+            self.talking_post = None
+        if getattr(config, "attn_temp_mode", "none") == "ssmax":
+            self.ssmax_scale = nn.Parameter(torch.full((self.n_heads,), float(getattr(config, "attn_temp_scale", 0.1)), dtype=torch.float32))
+            self.ssmax_scale._lmhub_role = "gate_1d"
+        else:
+            self.register_parameter("ssmax_scale", None)
+        self.rotary = _rope(config, self.head_dim, pe_type,
+                            rope_base=_effective_rope_base(config, layer_idx, mixer_type))
         self.out_proj = nn.Linear(self.n_heads * self.head_dim, config.d_model, bias=False)
         self.output_gate = OutputGate(config.d_model, self.n_heads, self.head_dim, config.output_gate)
         self.value_mix_logit = nn.Parameter(torch.zeros(())) if config.residual == "value_residual" else None
@@ -216,6 +334,8 @@ class StandardAttentionMixer(nn.Module):
         if self.mixer_type == "gva":
             # K = KeyNorm(V) W^T; move W to the query to avoid a K projection.
             q = torch.einsum("bhti,hij->bhtj", q, self.v_to_k.repeat_interleave(self.query_heads // self.n_heads, 0))
+        if self.is_shared_kv_consumer and shared_kv is None:
+            raise ValueError(f"Shared KV consumer layer {self.layer_idx} requires shared_kv")
         if shared_kv is None:
             if self.mixer_type == "mova":
                 with torch.autocast(device_type=source.device.type, enabled=False):
@@ -230,6 +350,7 @@ class StandardAttentionMixer(nn.Module):
         else:
             k, v = shared_kv
         q, k = _apply_position(self.rotary, q, k, shared_kv is not None)
+        q = _apply_attn_temp(q, k.shape[-2], self.config, self.pe_type, self.ssmax_scale)
         if getattr(self.config, "key_offset", False) and shared_kv is None:
             split = self.head_dim // 2
             k_tail_shifted = F.pad(k[..., :-1, split:], (0, 0, 1, 0))
@@ -307,6 +428,9 @@ class StandardAttentionMixer(nn.Module):
             mask = distance >= 0
             if self.mixer_type == "swa":
                 mask = mask & (distance < cfg.window_size)
+            elif self.mixer_type == "chunk_attn":
+                w = max(1, cfg.window_size)
+                mask = mask & ((token[:, None] // w) == (token[None, :] // w))
             scores = _apply_softcap(scores, cfg).masked_fill(~mask, -torch.inf)
             probs = scores.softmax(-1)
             out_p = F.dropout(probs, cfg.dropout, self.training) @ vp
@@ -321,7 +445,7 @@ class StandardAttentionMixer(nn.Module):
                 }
         return out.to(x.dtype)
 
-    def _attend(self, x: Tensor, q: Tensor, k: Tensor, v: Tensor):
+    def _attend(self, x: Tensor, q: Tensor, k: Tensor, v: Tensor, r: Tensor | None = None):
         cfg = self.config
         t, s = q.shape[-2], k.shape[-2]
         k, v = _expand_heads(k, self.n_heads), _expand_heads(v, self.n_heads)
@@ -334,8 +458,9 @@ class StandardAttentionMixer(nn.Module):
                     and self.pe_type != "alibi" and self.inkling is None
                     and not cfg.learnable_sink and not cfg.use_xsa
                     and not cfg.use_softdelta and not cfg.use_diff_attn_v2
-                    and cfg.output_gate == "none" and cfg.logit_softcap == 0
-                    and not getattr(cfg, "paired_heads", False))
+                    and cfg.output_gate == "none" and _attn_softcap(cfg) == 0
+                    and not getattr(cfg, "paired_heads", False)
+                    and not getattr(cfg, "talking_heads", False))
         if cfg.backend not in {"reference", "reference_cpu", "eager"} and standard:
             out = F.scaled_dot_product_attention(q, k, v,
                 dropout_p=cfg.dropout if self.training else 0.0, is_causal=True)
@@ -352,13 +477,16 @@ class StandardAttentionMixer(nn.Module):
             mask = col[None, :] <= row[:, None]
             if self.mixer_type == "swa":
                 mask = mask & (col[None, :] > row[:, None] - cfg.window_size)
+            elif self.mixer_type == "chunk_attn":
+                w = max(1, cfg.window_size)
+                mask = mask & ((col[None, :] // w) == (row[:, None] // w))
             if self.forget_proj is not None:
                 log_f = F.logsigmoid(F.linear(x.float(), self.forget_proj.weight.float(), self.forget_proj.bias.float())).transpose(1, 2)
                 prefix = log_f.cumsum(-1, dtype=torch.float32)
                 if t != s:
                     raise ValueError("Forgetting attention requires a full sequence")
                 scores = scores + prefix.unsqueeze(-1) - prefix.unsqueeze(-2)
-            bias = self.inkling(x.to(self.inkling.query.weight.dtype), s) if self.inkling is not None else None
+            bias = self.inkling(x.to(_param_dtype(self.inkling.query)), s) if self.inkling is not None else None
             if bias is not None:
                 scores = scores + bias
             if self.wall_gate is not None:
@@ -376,17 +504,40 @@ class StandardAttentionMixer(nn.Module):
             if self.pe_type == "alibi":
                 scores = scores + build_alibi_bias(self.n_heads, s, x.device, torch.float32)[..., -t:, :]
             scores = _apply_softcap(scores, cfg)
+            if self.talking_pre is not None:
+                scores = torch.einsum("bkij,kh->bhij", scores, self.talking_pre.float())
+            sb_scores = scores if self.mixer_type == "stickbreaking_attn" else None
             scores = scores.masked_fill(~mask, -torch.inf)
             lse = torch.logsumexp(scores, dim=-1, keepdim=True) if self.sink_bias is not None else None
             summary = self.mixer_type in {"csa2", "ksa", "maglev", "nha"}
             needs_probs = (self.q2_proj is not None or self.mixer_type == "entmax_attn"
-                           or (self.diff_attn is None and not summary))
+                           or (self.diff_attn is None and not summary
+                               and self.mixer_type not in {"stickbreaking_attn", "parallax"}))
             probs = ((_entmax(scores, mask, getattr(cfg, "entmax_alpha", 1.5))
                       if self.mixer_type == "entmax_attn" else torch.softmax(scores, dim=-1))
                      if needs_probs else None)
             weights = probs if self.diff_attn is None else self.diff_attn.weights(q, k, mask, bias, x=x)
+            if self.mixer_type == "stickbreaking_attn":
+                z = sb_scores.masked_fill(~mask, 0.0)
+                log_s = F.logsigmoid(z)
+                log_1ms = F.logsigmoid(-z).masked_fill(~mask, 0.0)
+                prefix = log_1ms.cumsum(-1, dtype=torch.float32)
+                diag_prefix = prefix[..., :, s - t:].diagonal(dim1=-2, dim2=-1)[..., :, None]
+                log_rem = (diag_prefix - prefix).clamp(max=0.0)
+                weights = (log_s + log_rem).exp().masked_fill(~mask, 0.0)
+            elif self.mixer_type == "parallax":
+                if r is None:
+                    raise ValueError("Parallax attention requires residual query projection r")
+                p1 = torch.softmax(scores, dim=-1)
+                s2 = (r.float() @ k.float().transpose(-1, -2)).masked_fill(~mask, 0.0)
+                p2 = p1 * s2
+                d2 = p2.sum(-1, keepdim=True)
+                o1 = F.dropout(p1, cfg.dropout, self.training) @ v.float()
+                o2 = F.dropout(p2, cfg.dropout, self.training) @ v.float()
+                out = o1 * (1.0 + d2) - o2
+                probs = p1
             if self.q2_proj is not None:
-                q2 = _heads(self.q2_proj(x.to(self.q2_proj.weight.dtype)), self.n_heads).float()
+                q2 = _heads(self.q2_proj(x.to(_param_dtype(self.q2_proj))), self.n_heads).float()
                 scores2 = q2 @ k.float().transpose(-1, -2) / math.sqrt(self.head_dim)
                 # Branch two is shifted strictly into the past: diagonal is zero.
                 past = col[None, :] < row[:, None]
@@ -400,7 +551,9 @@ class StandardAttentionMixer(nn.Module):
             elif self.mixer_type == "row_l2_attn":
                 signed = scores.masked_fill(~mask, 0)
                 weights = signed / (signed.norm(dim=-1, keepdim=True) + cfg.norm_eps)
-            if self.mixer_type != "fix" and not summary:
+            if self.talking_post is not None and weights is not None:
+                weights = torch.einsum("bkij,kh->bhij", weights, self.talking_post.float())
+            if self.mixer_type not in {"fix", "parallax"} and not summary:
                 out = F.dropout(weights, cfg.dropout, self.training) @ v.float()
             if self.mixer_type == "fix":
                 if t != s:
@@ -442,6 +595,11 @@ class StandardAttentionMixer(nn.Module):
             return out, x.new_zeros(()), {"kv": None, "v": None, "telemetry": {}}
         q, k, v = self._project(x, shared_kv)
         base_kv = (k, v)
+        r = None
+        if self.r_proj is not None:
+            r = _heads(self.r_proj(x), self.n_heads)
+            if type(self.rotary).__name__ != "PoPEEmbedding":
+                r, _ = _apply_position(self.rotary, r, k, shared=True)
         if self.value_embed is not None and token_ids is not None:
             if token_ids.shape != (x.shape[0], v.shape[-2]):
                 raise ValueError("Value embedding IDs must cover the entire KV sequence")
@@ -453,7 +611,8 @@ class StandardAttentionMixer(nn.Module):
             v = (1 - a) * v + a * _value_like(v0, v)
         if v_aug is not None:
             v = v + _value_like(v_aug, v)
-        out = self.output_gate(x, self._attend(x, q, k, v))
+        attn_out = self._attend(x, q, k, v, r=r) if r is not None else self._attend(x, q, k, v)
+        out = self.output_gate(x, attn_out)
         out = self.out_proj(out.transpose(1, 2).reshape(x.shape[0], x.shape[1], -1))
         extras = {"kv": base_kv, "v": v, "telemetry": self.last_telemetry}
         if self.mixer_type == "kv_mirror":
@@ -484,7 +643,12 @@ class MLAMixer(nn.Module):
         self.k_up = nn.Linear(config.kv_lora_rank, h * d, bias=False)
         self.v_up = nn.Linear(config.kv_lora_rank, h * vd, bias=False)
         self.k_rope = nn.Linear(config.d_model, r, bias=False) if r else None
-        self.rotary = _rope(config, r, pe_type) if r else None
+        self.rotary = _rope(config, r, pe_type, rope_base=_effective_rope_base(config, layer_idx, "mla")) if r else None
+        if getattr(config, "attn_temp_mode", "none") == "ssmax":
+            self.ssmax_scale = nn.Parameter(torch.full((h,), float(getattr(config, "attn_temp_scale", 0.1)), dtype=torch.float32))
+            self.ssmax_scale._lmhub_role = "gate_1d"
+        else:
+            self.register_parameter("ssmax_scale", None)
         self.q_norm = RMSNorm(d, config.norm_eps) if config.mla_qk_norm else nn.Identity()
         self.k_norm = RMSNorm(d, config.norm_eps) if config.mla_qk_norm else nn.Identity()
         self.out_proj = nn.Linear(h * vd, config.d_model, bias=False)
@@ -511,8 +675,11 @@ class MLAMixer(nn.Module):
             ckv, kr = shared_kv
         if self.rope_dim > 0:
             qr, kr = _apply_position(self.rotary, qr, kr, shared_kv is not None)
-        absorbed = cfg.mla_absorb_decode and t == 1 and not cfg.mla_qk_norm and v0 is None and v_aug is None and not (self.value_embed is not None and token_ids is not None)
         s = ckv.shape[1]
+        q = _apply_attn_temp(q, s, cfg, self.pe_type, self.ssmax_scale)
+        if qr is not None:
+            qr = _apply_attn_temp(qr, s, cfg, self.pe_type, self.ssmax_scale)
+        absorbed = cfg.mla_absorb_decode and t == 1 and not cfg.mla_qk_norm and v0 is None and v_aug is None and not (self.value_embed is not None and token_ids is not None)
         with torch.autocast(device_type=x.device.type, enabled=False):
             if absorbed:
                 wk = self.k_up.weight.float().reshape(self.n_heads, self.head_dim, -1)
@@ -521,7 +688,7 @@ class MLAMixer(nn.Module):
                 k = None
             else:
                 q = self.q_norm(q)
-                k = self.k_norm(_heads(self.k_up(ckv.to(self.k_up.weight.dtype)), self.n_heads))
+                k = self.k_norm(_heads(self.k_up(ckv.to(_param_dtype(self.k_up))), self.n_heads))
                 scores = q.float() @ k.float().transpose(-1, -2)
             if self.rope_dim > 0:
                 scores = scores + qr.float() @ kr.float().transpose(-1, -2)
@@ -541,7 +708,7 @@ class MLAMixer(nn.Module):
                 # not participate in the absorbed attention computation.
                 v = _heads(F.linear(ckv.float(), self.v_up.weight.float()), self.n_heads)
             else:
-                v = _heads(self.v_up(ckv.to(self.v_up.weight.dtype)), self.n_heads)
+                v = _heads(self.v_up(ckv.to(_param_dtype(self.v_up))), self.n_heads)
                 if self.value_embed is not None and token_ids is not None:
                     if token_ids.shape != (b, s):
                         raise ValueError("Value embedding IDs must cover the entire KV sequence")
@@ -635,7 +802,13 @@ class TPAMixer(nn.Module):
                                      for name in ("q", "k", "v")})
         self.b_proj = nn.ModuleDict({name: nn.Linear(config.d_model, self.rank * self.head_dim, bias=False)
                                      for name in ("q", "k", "v")})
-        self.rotary = _rope(config, self.head_dim, pe_type)
+        self.rotary = _rope(config, self.head_dim, pe_type,
+                            rope_base=_effective_rope_base(config, layer_idx, "tpa"))
+        if getattr(config, "attn_temp_mode", "none") == "ssmax":
+            self.ssmax_scale = nn.Parameter(torch.full((self.n_heads,), float(getattr(config, "attn_temp_scale", 0.1)), dtype=torch.float32))
+            self.ssmax_scale._lmhub_role = "gate_1d"
+        else:
+            self.register_parameter("ssmax_scale", None)
         self.output_gate = OutputGate(config.d_model, self.n_heads, self.head_dim, config.output_gate)
         self.out_proj = nn.Linear(self.n_heads * self.head_dim, config.d_model, bias=False)
         self.last_telemetry = {}
@@ -670,6 +843,7 @@ class TPAMixer(nn.Module):
             k, v = cache
             k, v = _expand_heads(k, self.n_heads), _expand_heads(v, self.n_heads)
             q, k = _apply_position(self.rotary, q, k, shared=True)
+        q = _apply_attn_temp(q, k.shape[-2], self.config, self.pe_type, self.ssmax_scale)
         if v0 is not None:
             v = (v + _value_like(v0, v)) * 0.5
         if v_aug is not None:

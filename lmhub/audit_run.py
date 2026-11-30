@@ -26,7 +26,7 @@ def stable_cost(cost):
 def audit_run(run_dir):
     """Return a portable report; failures use fixed codes, never input text or paths."""
     from lmhub.models.config import LMConfig
-    from lmhub.protocol.compute import audit_model_cost
+    from lmhub.protocol.compute import OPTIMIZER_COST_KEYS, audit_model_cost
     from lmhub.protocol.fingerprint import method_source_fingerprint
     root = Path(run_dir)
     report = {'schema': 'lmhub-run-audit-v1', 'passed': False, 'errors': [], 'checks': {}}
@@ -45,7 +45,11 @@ def audit_run(run_dir):
         protocol = p['protocol']
         tokens_per_step = protocol['batch_size'] * protocol['grad_accum'] * protocol['world_size'] * config.seq_len
         proof = stable_cost(audit_model_cost(config, optimizer_step_tokens=tokens_per_step))
-        expected_step_cost = proof['flops_per_token_by_optimizer']['adamw'] * tokens_per_step
+        opt_name = budget.get('optimizer', 'adamw')
+        if not isinstance(opt_name, str) or opt_name not in OPTIMIZER_COST_KEYS:
+            raise ValueError('Unknown optimizer')
+        cost_key = OPTIMIZER_COST_KEYS[opt_name]
+        expected_step_cost = proof['flops_per_token_by_optimizer'][cost_key] * tokens_per_step
         step = budget['step']
         test('complete', status['status'] == 'complete' and step == protocol['steps'])
         test('steps', type(step) is int and step > 0 and [e['step'] for e in events] == list(range(1, step + 1)))
@@ -55,7 +59,11 @@ def audit_run(run_dir):
         source_hash = method_source_fingerprint(config)
         protocol_hash = hashlib.sha256(json.dumps(protocol, sort_keys=True).encode()).hexdigest()
         test('source_fingerprint', p['source_fingerprint'] == source_hash)
-        test('preflight_proof', stable_cost(p['cost_audit']) == proof and budget['optimizer'] == 'adamw')
+        protocol_opt = protocol.get('optimizer')
+        opt_valid = ('optimizer' in budget and isinstance(budget['optimizer'], str)
+                     and budget['optimizer'] in OPTIMIZER_COST_KEYS
+                     and (protocol_opt is None or protocol_opt == opt_name))
+        test('preflight_proof', stable_cost(p['cost_audit']) == proof and opt_valid)
         test('per_step_cost', math.isclose(budget['audited_flops_per_step'], expected_step_cost, rel_tol=1e-12))
         test('cumulative_flops', all(abs(e['cumulative_flops'] / (e['step'] * expected_step_cost) - 1) <= .02 for e in events)
              and abs(budget['cumulative_flops'] / (step * expected_step_cost) - 1) <= .02

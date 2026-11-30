@@ -343,3 +343,181 @@ def compute_pass_at_k_and_pass_pow_k(trial_successes: list[list[bool]], k: int) 
         failure = 0.0 if n - c < k else math.prod((n - c - i) / (n - i) for i in range(k))
         per_task.append({"n": n, "c": c, "pass@k": 1 - failure, "pass^k": (c / n) ** k})
     return {"k": k, "pass@k": sum(x["pass@k"] for x in per_task) / len(per_task), "pass^k": sum(x["pass^k"] for x in per_task) / len(per_task), "per_task": per_task}
+
+
+def paired_clustered_bootstrap(
+    scores_a,
+    scores_b,
+    *,
+    cluster_ids=None,
+    n_resamples: int = 1000,
+    alpha: float = 0.05,
+    seed: int = 42,
+) -> dict:
+    """Cluster-aware paired bootstrap confidence interval for ``mean(a - b)``."""
+    def _to_floats(seq, name):
+        if isinstance(seq, torch.Tensor):
+            items = seq.detach().cpu().reshape(-1).tolist()
+        else:
+            items = list(seq)
+        out = []
+        for x in items:
+            v = float(x)
+            if not math.isfinite(v):
+                raise ValueError(f"{name} must contain finite numeric scores")
+            out.append(v)
+        return out
+
+    a = _to_floats(scores_a, "scores_a")
+    b = _to_floats(scores_b, "scores_b")
+    if not a or len(a) != len(b):
+        raise ValueError("scores_a and scores_b must be equally sized nonempty sequences")
+    if isinstance(n_resamples, bool) or not isinstance(n_resamples, int) or n_resamples < 1:
+        raise ValueError("n_resamples must be a positive integer")
+    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not math.isfinite(alpha) or not 0.0 < alpha < 1.0:
+        raise ValueError("alpha must lie strictly in (0, 1)")
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise ValueError("seed must be an integer")
+
+    n = len(a)
+    if cluster_ids is None:
+        clusters_list = list(range(n))
+    else:
+        clusters_list = list(cluster_ids)
+        if len(clusters_list) != n:
+            raise ValueError("cluster_ids must match scores_a length")
+
+    cluster_buckets: dict = {}
+    for idx, cid in enumerate(clusters_list):
+        if cid not in cluster_buckets:
+            cluster_buckets[cid] = [0.0, 0]
+        cluster_buckets[cid][0] += a[idx] - b[idx]
+        cluster_buckets[cid][1] += 1
+
+    sums = [pair[0] for pair in cluster_buckets.values()]
+    counts = [pair[1] for pair in cluster_buckets.values()]
+    n_clusters = len(sums)
+
+    mean_a = sum(a) / n
+    mean_b = sum(b) / n
+    observed_diff = mean_a - mean_b
+
+    rng = random.Random(seed)
+    boot_diffs: list[float] = []
+    for _ in range(n_resamples):
+        drawn = rng.choices(range(n_clusters), k=n_clusters)
+        total_sum = sum(sums[idx] for idx in drawn)
+        total_cnt = sum(counts[idx] for idx in drawn)
+        boot_diffs.append(total_sum / max(1, total_cnt))
+
+    sorted_diffs = sorted(boot_diffs)
+
+    def _quantile(vals: list[float], q: float) -> float:
+        if len(vals) == 1:
+            return vals[0]
+        pos = q * (len(vals) - 1)
+        lo = int(math.floor(pos))
+        hi = min(len(vals) - 1, lo + 1)
+        frac = pos - lo
+        return vals[lo] * (1.0 - frac) + vals[hi] * frac
+
+    ci_low = _quantile(sorted_diffs, alpha / 2.0)
+    ci_high = _quantile(sorted_diffs, 1.0 - alpha / 2.0)
+    boot_mean = sum(boot_diffs) / n_resamples
+    if n_resamples > 1:
+        se = math.sqrt(sum((d - boot_mean) ** 2 for d in boot_diffs) / (n_resamples - 1))
+    else:
+        se = 0.0
+    cnt_le = sum(1 for d in boot_diffs if d <= 0.0)
+    cnt_ge = sum(1 for d in boot_diffs if d >= 0.0)
+    p_value = min(1.0, 2.0 * (min(cnt_le, cnt_ge) + 1) / (n_resamples + 1))
+
+    return {
+        "mean_a": float(mean_a),
+        "mean_b": float(mean_b),
+        "mean_diff": float(observed_diff),
+        "ci_low": float(ci_low),
+        "ci_high": float(ci_high),
+        "alpha": float(alpha),
+        "std_error": float(se),
+        "p_value": float(p_value),
+        "significant": bool(ci_low > 0.0 or ci_high < 0.0),
+        "num_samples": n,
+        "num_clusters": n_clusters,
+        "n_resamples": n_resamples,
+        "seed": seed,
+    }
+
+
+def min_k_percent_pp(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    mask: torch.Tensor | None = None,
+    k_frac: float = 0.2,
+) -> dict:
+    """Compute Min-K%++ (normalized token log-prob) and raw Min-K% scores."""
+    if not isinstance(logits, torch.Tensor) or logits.ndim not in (2, 3) or logits.numel() == 0:
+        raise ValueError("logits must be a nonempty 2D or 3D tensor")
+    if logits.shape[-1] < 2 or not logits.is_floating_point():
+        raise ValueError("logits must be floating point with vocabulary size >= 2")
+    targets = torch.as_tensor(targets, dtype=torch.long, device=logits.device)
+    if targets.shape != logits.shape[:-1]:
+        raise ValueError("targets must match logits leading dimensions")
+    if isinstance(k_frac, bool) or not isinstance(k_frac, (int, float)) or not math.isfinite(k_frac) or not 0.0 < k_frac <= 1.0:
+        raise ValueError("k_frac must lie in (0, 1]")
+
+    valid = targets != -100
+    if mask is not None:
+        m = torch.as_tensor(mask, dtype=torch.bool, device=logits.device)
+        if m.shape != targets.shape:
+            raise ValueError("mask must match targets shape")
+        valid = valid & m
+    if not bool(valid.any()):
+        raise ValueError("At least one valid token is required")
+
+    safe_targets = torch.where(valid, targets, 0)
+    if bool(((safe_targets < 0) | (safe_targets >= logits.shape[-1])).any()):
+        raise ValueError("targets contain out-of-vocabulary token IDs")
+
+    with torch.no_grad():
+        logits_f = logits.detach().double()
+        if not bool(torch.isfinite(logits_f).all()):
+            raise ValueError("logits must be finite")
+        log_probs = F.log_softmax(logits_f, dim=-1)
+        probs = log_probs.exp()
+        mu = (probs * log_probs).sum(dim=-1)
+        var = (probs * (log_probs - mu.unsqueeze(-1)).square()).sum(dim=-1).clamp_min(0.0)
+        target_logp = log_probs.gather(-1, safe_targets.unsqueeze(-1)).squeeze(-1)
+        z_scores = torch.where(
+            var > 1e-12,
+            (target_logp - mu) / var.sqrt().clamp_min(1e-12),
+            torch.zeros_like(target_logp),
+        )
+
+        valid_z = z_scores[valid]
+        valid_lp = target_logp[valid]
+        k = max(1, int(math.floor(k_frac * valid_z.numel())))
+        min_k_pp = float(valid_z.topk(k, largest=False).values.mean().item())
+        min_k_lp = float(valid_lp.topk(k, largest=False).values.mean().item())
+
+        per_seq: list[float] = []
+        if logits.ndim == 3:
+            for row_idx in range(logits.shape[0]):
+                row_valid = valid[row_idx]
+                if bool(row_valid.any()):
+                    rz = z_scores[row_idx][row_valid]
+                    rk = max(1, int(math.floor(k_frac * rz.numel())))
+                    per_seq.append(float(rz.topk(rk, largest=False).values.mean().item()))
+        else:
+            per_seq.append(min_k_pp)
+
+    return {
+        "min_k_pp_score": min_k_pp,
+        "min_k_logprob": min_k_lp,
+        "mean_z_score": float(valid_z.mean().item()),
+        "mean_logprob": float(valid_lp.mean().item()),
+        "k_frac": float(k_frac),
+        "k_tokens": k,
+        "num_valid_tokens": int(valid_z.numel()),
+        "per_sequence_scores": per_seq,
+    }

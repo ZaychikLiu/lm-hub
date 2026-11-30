@@ -2,14 +2,24 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
-import { estimateArchitectureCost, LINEAR_MIXERS } from '../src/lib/math.ts';
+import { estimateArchitectureCost, LINEAR_MIXERS, SPARSE_MIXERS } from '../src/lib/math.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const atlas = JSON.parse(fs.readFileSync(path.join(ROOT, 'src/data/research_atlas.json'), 'utf8'));
 
-test('LINEAR_MIXERS covers all specialized linear mixer slugs and estimateArchitectureCost works for all exported presets', () => {
-  for (const slug of ['mom', 'ham', 'cyfa', 'kla', 'eda', 'lightning', 'mlstm', 'gdn', 'kda']) {
-    assert.ok(LINEAR_MIXERS.has(slug), `missing ${slug}`);
+test('LINEAR_MIXERS and SPARSE_MIXERS cover all specialized v0.5 slugs and estimateArchitectureCost works for all exported presets', () => {
+  for (const slug of [
+    'mom', 'ham', 'cyfa', 'kla', 'eda', 'lightning', 'mlstm', 'gdn', 'kda',
+    'abc', 'based', 'rebased', 'simple_gla', 'lightnet', 'hgrn', 'mamba1',
+    'rwkv6', 'precond_gdn', 'precond_kda', 'momentum_deltanet', 'gka', 'raven', 'gated_oja',
+  ]) {
+    assert.ok(LINEAR_MIXERS.has(slug), `missing linear ${slug}`);
+  }
+  for (const slug of [
+    'dsa', 'nsa', 'moba', 'qsa', 'seer', 'cobs', 'hysparse2',
+    'cat_attn', 'dosa', 'infllm_v2', 'twilight', 'chunk_attn',
+  ]) {
+    assert.ok(SPARSE_MIXERS.has(slug), `missing sparse ${slug}`);
   }
   assert.equal(atlas.presets.length, atlas.preset_count);
   for (const preset of atlas.presets) {
@@ -100,4 +110,34 @@ test('paired heads double attention work while key offsets only rearrange keys',
   assert.equal(paired.kvOrStateBytesPerToken, plain.kvOrStateBytesPerToken);
   assert.equal(paired.flopsPerToken - plain.flopsPerToken, 4 * 6 * 4 * 32 * 128);
   assert.deepEqual(estimateArchitectureCost({ ...cfg, key_offset: true }), plain);
+});
+
+test('v0.5 knobs (powlu, bitnet_ternary, kv_share_mode, talking_heads) update cost & memory proxies accurately', () => {
+  const cfg = { d_model: 128, n_layers: 4, n_heads: 4, n_kv_heads: 2, head_dim: 32, seq_len: 512, vocab_size: 256, mixer: 'gqa' };
+  const base = estimateArchitectureCost(cfg);
+  assert.ok(Math.abs(base.mixerSharePct + base.ffnSharePct + base.embedSharePct - 1) < 1e-9);
+
+  const powlu = estimateArchitectureCost({ ...cfg, ffn: 'powlu', powlu_degree: 4 });
+  assert.equal(powlu.paramsTotal - base.paramsTotal, 4 * 4);
+
+  const bitnet = estimateArchitectureCost({ ...cfg, bitnet_ternary: true });
+  assert.equal(bitnet.paramsTotal, base.paramsTotal);
+  assert.ok(bitnet.decodeWeightReadBytes < base.decodeWeightReadBytes);
+  assert.ok(bitnet.decodeArithmeticIntensity > base.decodeArithmeticIntensity);
+
+  const cla = estimateArchitectureCost({ ...cfg, kv_share_mode: 'cla' });
+  const ced = estimateArchitectureCost({ ...cfg, kv_share_mode: 'ced' });
+  assert.equal(cla.kvOrStateBytesPerToken, base.kvOrStateBytesPerToken / 2);
+  assert.equal(ced.kvOrStateBytesPerToken, base.kvOrStateBytesPerToken / 2);
+  assert.ok(cla.paramsTotal < base.paramsTotal);
+
+  const talking = estimateArchitectureCost({ ...cfg, talking_heads: true });
+  assert.equal(talking.paramsTotal - base.paramsTotal, 4 * 2 * 4 * 4);
+  assert.ok(talking.flopsPerToken > base.flopsPerToken);
+
+  for (const lin of ['abc', 'based', 'rebased', 'simple_gla', 'lightnet', 'hgrn', 'mamba1', 'rwkv6', 'precond_gdn', 'precond_kda', 'momentum_deltanet', 'gka', 'raven', 'gated_oja']) {
+    const est = estimateArchitectureCost({ ...cfg, mixer: lin });
+    assert.equal(est.kvOrStateBytesPerToken, 0, lin);
+    assert.ok(est.fixedStateBytes > 0, lin);
+  }
 });

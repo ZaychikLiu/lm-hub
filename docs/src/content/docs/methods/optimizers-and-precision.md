@@ -5,15 +5,15 @@ description: Optimizers, Precision & Training Objectives reference mechanisms, i
 
 Optimizer, precision, and training objective are orthogonal to architecture. A mechanism comparison must record all three. The public interfaces live in `lmhub/optim/optimizers.py`, `optim/precision.py`, `rl/algorithms.py`, and `dlm/diffusion.py`. [Compare optimizers](https://zaychikliu.github.io/lm-hub/#ablations?suite=optimizer_comparison).
 
-## The 24 optimizer choices
+## The 28 optimizer choices
 
 `build_optimizer(model, name, lr, weight_decay, group_mode)` dispatches the following `SUPPORTED_OPTIMIZERS`. Names describe local implementations and hybrid compositions, not a claim that every original training recipe has been reproduced.
 
 | Family | Registered choices |
 |---|---|
 | Adaptive and sign | `adamw`, `cautious_adamw`, `ademamix`, `lion`, `schedule_free`, `adam_atan2` |
-| Polar and matrix | `muon_hybrid`, `normuon_hybrid`, `cautious_muon`, `muon_clip`, `contra_soft_muon`, `transport_muon`, `muonr_hybrid`, `polar_adamw`, `anvil_hybrid`, `streaming_muon` |
-| Preconditioned and low-rank | `soap_hybrid`, `dion_hybrid`, `mars_hybrid`, `sso_hybrid`, `galore_hybrid` |
+| Polar and matrix | `muon_hybrid`, `normuon_hybrid`, `cautious_muon`, `muon_clip`, `contra_soft_muon`, `transport_muon`, `muonr_hybrid`, `polar_adamw`, `polar_express_hybrid`, `newton_muon`, `anvil_hybrid`, `streaming_muon` |
+| Preconditioned, Kronecker and low-rank | `soap_hybrid`, `dion_hybrid`, `mars_hybrid`, `sso_hybrid`, `galore_hybrid`, `psgd_kron`, `shampoo_hybrid` |
 | Constrained and spectral | `hyperball_hybrid`, `scion_hybrid`, `echelon_hybrid` |
 
 ```text

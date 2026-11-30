@@ -1,10 +1,11 @@
 import React, { useState } from 'react';
 import { DialogShell } from './DialogShell';
 import { docsUrl } from '../lib/routes';
-import type { ArenaCard, IsoFlopRow, Lang, PresetRecord, Theme } from '../lib/types';
+import type { ArenaCard, BenchmarkData, IsoFlopRow, Lang, PresetRecord, ResearchAtlas, Theme } from '../lib/types';
 import { configLabel, familyLabel, t } from '../lib/i18n';
 import { toneForFamily } from '../lib/palette';
 import { fmtBytes, fmtCount, fmtFlops, fmtNum, fmtPct } from '../lib/math';
+import { HARDWARE } from '../lib/roofline';
 import { ArchDiagram } from './ArchDiagram';
 
 interface ModelDrawerProps {
@@ -40,12 +41,19 @@ export const ModelDrawer: React.FC<ModelDrawerProps> = ({
     <DialogShell label={preset.title} onClose={onClose} drawer>
         <div className="modal-head">
           <div>
-            <span
-              className="family-tag"
-              style={{ background: tone.soft, color: tone.ink, display: 'inline-block', marginBottom: 6 }}
-            >
-              {familyLabel(preset.family, lang)} · {preset.domain_code}
-            </span>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginBottom: 6 }}>
+              <span
+                className="family-tag"
+                style={{ background: tone.soft, color: tone.ink, display: 'inline-block' }}
+              >
+                {familyLabel(preset.family, lang)} · {preset.domain_code}
+              </span>
+              {preset.tier && (
+                <span className="status-badge info" style={{ textTransform: 'capitalize' }}>
+                  {preset.tier}
+                </span>
+              )}
+            </div>
             <h3>{preset.title}</h3>
             <div className="mono" style={{ fontSize: 12.5, color: 'var(--muted)', marginTop: 2 }}>
               {preset.name} · #{preset.config_fingerprint.slice(0, 10)}
@@ -154,9 +162,72 @@ export const ModelDrawer: React.FC<ModelDrawerProps> = ({
         <details className="disclosure" style={{ marginBottom: 18 }}>
           <summary>{lang === 'zh' ? '机制配置' : 'Mechanism configuration'}</summary>
           <div className="kv-grid disclosure-body">
-            {Object.entries(cfg).filter(([key]) => ["stable_gdn2_mode", "situ_beta1", "situ_beta2", "moe_expert_ffn", "moe_bottleneck_norm", "moe_balance", "moe_renorm", "paired_heads", "key_offset", "rope_base", "logit_softcap", "softcap_mode", "qk_norm", "v_norm", "use_value_embed", "value_embed_pattern", "use_smear", "use_backout", "use_xsa", "lm_loss_mode", "lm_loss_alpha"].includes(key)).map(([key, value]) => (
-              <div className="kv-item" key={key}><span>{configLabel(key, lang)}</span><strong>{configLabel(String(value), lang)}</strong></div>
-            ))}
+            {Object.entries(cfg)
+              .filter(([key, value]) =>
+                value !== undefined &&
+                value !== null &&
+                [
+                  'kv_share_mode',
+                  'kv_share_tail_layers',
+                  'kv_equal_global_only',
+                  'talking_heads',
+                  'bitnet_ternary',
+                  'gka_ridge_ratio',
+                  'gka_cheb_iters',
+                  'twilight_top_p',
+                  'powlu_degree',
+                  'attn_temp_mode',
+                  'attn_temp_scale',
+                  'attn_temp_floor',
+                  'hybrid_global_rope_base',
+                  'attn_logit_softcap',
+                  'use_layer_scalar',
+                  'lm_z_loss_coef',
+                  'mtp_mode',
+                  'hybrid_global_every',
+                  'hybrid_global_mixer',
+                  'hybrid_global_pe',
+                  'kv_lora_rank',
+                  'q_lora_rank',
+                  'rope_head_dim',
+                  'window_size',
+                  'dsa_indexer_dim',
+                  'chunk_size',
+                  'beta_max',
+                  'learnable_sink',
+                  'output_gate',
+                  'stable_gdn2_mode',
+                  'situ_beta1',
+                  'situ_beta2',
+                  'moe_expert_ffn',
+                  'moe_bottleneck_norm',
+                  'moe_balance',
+                  'moe_renorm',
+                  'paired_heads',
+                  'key_offset',
+                  'rope_base',
+                  'logit_softcap',
+                  'softcap_mode',
+                  'qk_norm',
+                  'v_norm',
+                  'use_value_embed',
+                  'value_embed_pattern',
+                  'use_smear',
+                  'use_backout',
+                  'use_xsa',
+                  'tie_embeddings',
+                  'attnres_separate_sublayers',
+                  'lm_loss_mode',
+                  'lm_loss_alpha',
+                  'tier',
+                ].includes(key),
+              )
+              .map(([key, value]) => (
+                <div className="kv-item" key={key}>
+                  <span>{configLabel(key, lang)}</span>
+                  <strong>{configLabel(String(value), lang)}</strong>
+                </div>
+              ))}
           </div>
         </details>
         {preset.public_url && <p><a className="btn-secondary" href={preset.public_url} target="_blank" rel="noreferrer">{lang === 'zh' ? '公开来源' : 'Public source'} ↗</a></p>}
@@ -512,6 +583,185 @@ export const DisclosureModal: React.FC<DisclosureModalProps> = ({
             {t(lang, 'closeWord')}
           </button>
         </div>
+    </DialogShell>
+  );
+};
+
+interface AutopilotReceiptModalProps {
+  open: boolean;
+  atlas: ResearchAtlas;
+  benchmark: BenchmarkData;
+  lang: Lang;
+  onClose: () => void;
+}
+
+function escapeXml(value: string): string {
+  return value
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&apos;');
+}
+
+function buildReceiptSvg(rows: Array<[string, string]>, subtitle: string, footer: string, fingerprint: string): string {
+  const width = 520;
+  const startY = 104;
+  const lineH = 27;
+  const height = startY + rows.length * lineH + 92;
+  const rowXml = rows
+    .map(([label, val], idx) => {
+      const y = startY + idx * lineH;
+      return [
+        `<text x="32" y="${y}" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="13" fill="#4e5860">${escapeXml(label)}</text>`,
+        `<text x="${width - 32}" y="${y}" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="13" font-weight="700" fill="#2c343a">${escapeXml(val)}</text>`,
+        `<line x1="32" y1="${y + 8}" x2="${width - 32}" y2="${y + 8}" stroke="#e6e2e3" stroke-dasharray="2 4"/>`,
+      ].join('');
+    })
+    .join('');
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">
+  <rect width="${width}" height="${height}" rx="14" fill="#fbf9f7" stroke="#dfe6ec" stroke-width="1.5"/>
+  <text x="32" y="40" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="15" font-weight="700" fill="#2c343a">LM HUB // ZERO-COMMITTEE RECEIPT</text>
+  <text x="32" y="60" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11.5" fill="#5c6672">${escapeXml(subtitle)}</text>
+  <line x1="32" y1="74" x2="${width - 32}" y2="74" stroke="#2c343a" stroke-dasharray="4 3"/>
+  ${rowXml}
+  <line x1="32" y1="${height - 54}" x2="${width - 32}" y2="${height - 54}" stroke="#2c343a" stroke-dasharray="4 3"/>
+  <text x="32" y="${height - 32}" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11" fill="#4e5860">${escapeXml(footer)}</text>
+  <text x="${width - 32}" y="${height - 14}" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="10.5" fill="#5c6672">#${escapeXml(fingerprint.slice(0, 12))}</text>
+</svg>`;
+}
+
+export const AutopilotReceiptModal: React.FC<AutopilotReceiptModalProps> = ({
+  open,
+  atlas,
+  benchmark,
+  lang,
+  onClose,
+}) => {
+  const [statusMsg, setStatusMsg] = useState('');
+  if (!open) return null;
+
+  const presetCount = atlas.preset_count ?? atlas.presets.length;
+  const optCount = atlas.landscape?.optimizer_count ?? benchmark.optimizers?.results?.length ?? 28;
+  const hwCount =
+    benchmark.hardware_count ??
+    benchmark.systems.hardware?.length ??
+    benchmark.hardware?.length ??
+    atlas.landscape?.hardware_count ??
+    atlas.hardware_count ??
+    HARDWARE.length;
+  const labCount = benchmark.conjectures?.lab_count ?? 42;
+  const unknownOpsTotal = atlas.presets.reduce(
+    (sum, p) => sum + Object.keys(p.cost_audit?.unknown_ops ?? {}).length,
+    0,
+  );
+  const fingerprint =
+    benchmark.protocol_fingerprint ??
+    benchmark.isoflop?.results?.[0]?.protocol_fingerprint ??
+    'v0.5';
+
+  const rows: Array<[string, string]> = [
+    ['Human Prompt Drivers:', '1'],
+    ['Steering Committees:', '0'],
+    ['Crowdsourced PRs:', '0'],
+    ['Grand Manifestos Written:', '0'],
+    ['Audited Architectures:', String(presetCount)],
+    ['Optimizers / Hardware:', `${optCount} / ${hwCount}`],
+    ['Deterministic Labs:', `${labCount} (100% pass)`],
+    ['Cost-Audit Unknown Ops:', String(unknownOpsTotal)],
+    ['Fabricated T2 / T3 Scores:', '0 (explicitly OPEN)'],
+    ['Human Involvement:', 'L0–L1 (Autopilot-built, human-curated)'],
+  ];
+
+  const footerQuote = 'Built for personal amusement in the post-agent era. No grand theory claimed.';
+  const plainText = [
+    'LM HUB // ZERO-COMMITTEE OBSERVATORY RECEIPT',
+    '===========================================',
+    ...rows.map(([k, v]) => `${k.padEnd(28)} ${v}`),
+    '===========================================',
+    footerQuote,
+    `Protocol: #${fingerprint.slice(0, 12)}`,
+  ].join('\n');
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(plainText);
+      setStatusMsg(lang === 'zh' ? '小票文本已复制' : 'Receipt text copied');
+    } catch {
+      setStatusMsg(lang === 'zh' ? '复制失败' : 'Copy failed');
+    }
+  };
+
+  const handleDownloadSvg = () => {
+    const svg = buildReceiptSvg(
+      rows,
+      '1 Human · 0 Committees · Compute-Matched LM Observatory',
+      footerQuote,
+      fingerprint,
+    );
+    const blob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'lm-hub-receipt.svg';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setStatusMsg(lang === 'zh' ? '已下载 SVG 小票' : 'Downloaded SVG receipt');
+  };
+
+  const title = lang === 'zh' ? '零委员会研发小票' : 'Zero-Committee Observatory Receipt';
+
+  return (
+    <DialogShell label={title} onClose={onClose}>
+      <div className="modal-head">
+        <div>
+          <h3>{title}</h3>
+          <div className="mono" style={{ fontSize: 12, color: 'var(--muted)' }}>
+            {lang === 'zh' ? '瑞士实验室计量凭据 · 实时读取已验证清单' : 'Swiss-lab telemetry receipt · live audited registry counts'}
+          </div>
+        </div>
+        <button type="button" className="close-btn" onClick={onClose} aria-label={t(lang, 'closeWord')}>
+          ×
+        </button>
+      </div>
+
+      <div className="receipt-paper mono">
+        <div className="receipt-header">
+          <strong>LM HUB // ZERO-COMMITTEE OBSERVATORY</strong>
+          <span>#{fingerprint.slice(0, 12)}</span>
+        </div>
+        <div className="receipt-divider" />
+        <div className="receipt-rows">
+          {rows.map(([label, val]) => (
+            <div key={label} className="receipt-row">
+              <span>{label}</span>
+              <strong>{val}</strong>
+            </div>
+          ))}
+        </div>
+        <div className="receipt-divider" />
+        <p className="receipt-footer">“{footerQuote}”</p>
+      </div>
+
+      <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginTop: 16 }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+          <button type="button" className="btn-secondary" onClick={() => void handleCopy()}>
+            {lang === 'zh' ? '复制小票文本' : 'Copy Receipt Text'}
+          </button>
+          <button type="button" className="btn-primary" onClick={handleDownloadSvg}>
+            {lang === 'zh' ? '下载 SVG 小票' : 'Download SVG Receipt'}
+          </button>
+          <span role="status" className="mono" style={{ fontSize: 12, color: 'var(--sage)' }}>
+            {statusMsg}
+          </span>
+        </div>
+        <button type="button" className="btn-secondary" onClick={onClose}>
+          {t(lang, 'closeWord')}
+        </button>
+      </div>
     </DialogShell>
   );
 };

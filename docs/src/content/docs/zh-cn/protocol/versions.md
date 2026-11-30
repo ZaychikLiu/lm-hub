@@ -7,15 +7,15 @@ description: 从 T0 微诊断到 T3 10²⁰ FLOPs 规模扩展的已注册协议
 
 ## 已注册规范
 
-| 协议 ID | 层级与定位 | 上下文 | 词表 | 全局批 Token | 优化器 | 学习率调度 | 当前状态 |
-|---|---|---:|---:|---:|---|---|---|
-| `local-micro-v1` | `T0` 本地与 Gym 微验证 | 64 | 256 | 256 | `adamw` | `constant` | 运行中（CPU / Gym） |
-| `lab-mps-v1` | `T1` 工作站开发配方 | 512 | 4,096 | 32,768 | `muon_hybrid` | `cosine` | `lmhub train` 开发规格 |
-| `scaling-ladder-v1` | `T0` 合成多宽度稳定性诊断 | 256 | 1,024 | 8,192 | `muon_hybrid` | `cosine` | 运行中诊断 |
-| `longctx-32k-v1` | `T2` 32K 长上下文记忆规范 | 32,768 | 32,768 | 262,144 | `muon_hybrid` | `cosine` | 需 CUDA 与本地分片数据 |
-| `formal-50b-v1` | `T2` 全规模正式对照预算 | 2,048 | 32,768 | 1,048,576 | `muon_hybrid` | `wsd` | 开放认领 |
-| `nextt-reference-50b-v1` | 49.152B 参考对齐规格 | 2,048 | 32,768 | 1,048,576 | `muon_hybrid` | `wsd` | 参考对齐方式 |
-| `nextt-scale-2k-v1` | **`T3`** `10²⁰` FLOPs 2K 扩展阶梯 | 2,048 | 32,768 | 524,288 | `muon_hybrid` | `wsd` | 开放单元（`t3.json`） |
+| 协议 ID | 层级与定位 | 上下文 | 词表 | 全局批 Token | 优化器 | 学习率调度 | 精度 | 当前状态 |
+|---|---|---:|---:|---:|---|---|---|---|
+| `local-micro-v1` | `T0` 本地与 Gym 微验证 | 128 | 256 | 1,024 | `muon_hybrid` | `constant` | `fp32` | 运行中（CPU / Gym） |
+| `lab-mps-v1` | `T1` 工作站开发配方 | 512 | 4,096 | 4,096 | `muon_hybrid` | `constant` | `fp32` | `lmhub train` 开发规格 |
+| `scaling-ladder-v1` | `T0` 合成多宽度稳定性诊断 | 512 | 4,096 | 4,096 | `muon_hybrid` | `constant` | `fp32` | 运行中诊断 |
+| `longctx-32k-v1` | `T2` 32K 长上下文记忆规范 | 32,768 | 4,096 | 32,768 | `muon_hybrid` | `constant` | `bf16` | 需 CUDA 与本地分片数据 |
+| `formal-50b-v1` | `T2` 全规模正式对照预算 | 2,048 | 50,304 | 524,288 | `muon_hybrid` | `constant` | `bf16` | 开放认领 |
+| `nextt-reference-50b-v1` | `T2` 49.152B 参考对齐规格 | 2,048 | 32,768 | 1,048,576 | `muon_hybrid` | `constant` | `bf16` | 开放单元（`configs/scaling/t2_50b.json`） |
+| `nextt-scale-2k-v1` | `T3` `10²⁰` FLOPs 2K 扩展阶梯 | 2,048 | 32,768 | 524,288 | `muon_hybrid` | `constant` | `bf16` | 开放单元（`configs/scaling/t3.json`） |
 
 ## 累计权重衰减
 

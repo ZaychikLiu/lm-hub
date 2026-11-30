@@ -1,0 +1,98 @@
+{
+  "schema": "lmhub-t2-50b-v1",
+  "tier": "T2",
+  "protocol": "nextt-reference-50b-v1",
+  "tokens": 49152000000,
+  "status": "open",
+  "dataset": {
+    "name": "karpathy/climbmix-400b-shuffle",
+    "revision": "915333b4f8b8684f39aeaafea600fea6f43fb703"
+  },
+  "evaluation": "CORE-22",
+  "weights_registry": {
+    "status": "open",
+    "entries": []
+  },
+  "cells": [
+    {
+      "id": "dense_gqa",
+      "preset": "dense_gqa",
+      "status": "open",
+      "core_score": null,
+      "val_bpb": null,
+      "hf_weights": null
+    },
+    {
+      "id": "gdn",
+      "preset": "gdn",
+      "status": "open",
+      "core_score": null,
+      "val_bpb": null,
+      "hf_weights": null
+    },
+    {
+      "id": "kda",
+      "preset": "kda",
+      "status": "open",
+      "core_score": null,
+      "val_bpb": null,
+      "hf_weights": null
+    },
+    {
+      "id": "precond_gdn",
+      "preset": "precond_gdn",
+      "status": "open",
+      "core_score": null,
+      "val_bpb": null,
+      "hf_weights": null
+    },
+    {
+      "id": "hybrid_kda_mla_3_1",
+      "preset": "hybrid_kda_mla_3_1",
+      "status": "open",
+      "core_score": null,
+      "val_bpb": null,
+      "hf_weights": null
+    },
+    {
+      "id": "dsa_moe",
+      "preset": "dsa_moe",
+      "status": "open",
+      "core_score": null,
+      "val_bpb": null,
+      "hf_weights": null
+    },
+    {
+      "id": "attnres_canon_abcd",
+      "preset": "attnres_canon_abcd",
+      "status": "open",
+      "core_score": null,
+      "val_bpb": null,
+      "hf_weights": null
+    },
+    {
+      "id": "loop_prc_moe",
+      "preset": "loop_prc_moe",
+      "status": "open",
+      "core_score": null,
+      "val_bpb": null,
+      "hf_weights": null
+    },
+    {
+      "id": "k3",
+      "preset": "k3",
+      "status": "open",
+      "core_score": null,
+      "val_bpb": null,
+      "hf_weights": null
+    },
+    {
+      "id": "nanogpt_speedrun",
+      "preset": "nanogpt_speedrun",
+      "status": "open",
+      "core_score": null,
+      "val_bpb": null,
+      "hf_weights": null
+    }
+  ]
+}

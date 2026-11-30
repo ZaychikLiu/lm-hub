@@ -71,20 +71,22 @@ def zoo_page(atlas: dict, *, zh: bool) -> str:
         if zh:
             lines = [
                 f"## {heading}\n",
-                "| 预设 (`id`) | 核心轴 (`mixer` / `pe` / `residual` / `ffn` / `loop`) | 关键机制 | arXiv |",
-                "|---|---|---|---|",
+                "| 预设 (`id`) | 层级 | 核心轴 (`mixer` / `pe` / `residual` / `ffn` / `loop`) | 关键机制 | arXiv |",
+                "|---|---|---|---|---|",
             ]
         else:
             lines = [
                 f"## {heading}\n",
-                "| Preset (`id`) | 5-Axis Spec (`mixer` / `pe` / `residual` / `ffn` / `loop`) | Key Mechanism | arXiv |",
-                "|---|---|---|---|",
+                "| Preset (`id`) | Tier | 5-Axis Spec (`mixer` / `pe` / `residual` / `ffn` / `loop`) | Key Mechanism | arXiv |",
+                "|---|---|---|---|---|",
             ]
         for p in items:
             cs = p["config_summary"]
+            tier = clean_cell(p.get("tier") or "study")
             axes = f"`{cs['mixer']}` / `{cs['pe']}` / `{cs['residual']}` / `{cs['ffn']}` / `{cs['loop_mode']}`"
-            ref = f"[arXiv:{p['arxiv_id']}](https://arxiv.org/abs/{p['arxiv_id']})" if p.get("arxiv_id") else "—"
-            lines.append(f"| [`{p['name']}`]({OBSERVATORY_URL}#atlas?preset={p['name']}) ({clean_cell(p['title'])}) | {axes} | {clean_cell(p['tagline'])} | {ref} |")
+            raw_id = str(p["arxiv_id"]).removeprefix("arXiv:").strip() if p.get("arxiv_id") else ""
+            ref = f"[arXiv:{raw_id}](https://arxiv.org/abs/{raw_id})" if raw_id else "—"
+            lines.append(f"| [`{p['name']}`]({OBSERVATORY_URL}#atlas?preset={p['name']}) ({clean_cell(p['title'])}) | `{tier}` | {axes} | {clean_cell(p['tagline'])} | {ref} |")
         sections.append("\n".join(lines))
 
     if zh:
@@ -447,22 +449,64 @@ def check_parity() -> list[str]:
             errs.append(f"Heading parity mismatch: {relative}: EN={en_count}, ZH={zh_count}")
     atlas = load_json("research_atlas.json")
     bench = load_json("benchmark_data.json")
-    counts = {
+    optimizers_meta = bench.get("optimizers")
+    optimizer_count: int | None = None
+    if isinstance(atlas.get("optimizer_count"), int):
+        optimizer_count = atlas["optimizer_count"]
+    elif isinstance(atlas.get("optimizers"), list):
+        optimizer_count = len(atlas["optimizers"])
+    elif isinstance(optimizers_meta, dict):
+        if isinstance(optimizers_meta.get("optimizer_count"), int):
+            optimizer_count = optimizers_meta["optimizer_count"]
+        elif isinstance(optimizers_meta.get("rows"), list) and optimizers_meta["rows"]:
+            optimizer_count = len(optimizers_meta["rows"])
+    if optimizer_count is None:
+        try:
+            sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+            from lmhub.optim.optimizers import SUPPORTED_OPTIMIZERS
+            optimizer_count = len(SUPPORTED_OPTIMIZERS)
+        except Exception:
+            optimizer_count = None
+    counts: dict[str, int] = {
         "architecture": len(atlas["presets"]),
         "lab": len(bench["conjectures"]["labs"]),
         "suite": len(bench["ablations"]["suites"]),
     }
-    # Catalog size differs from the measured optimizer subset in the export.
+    if optimizer_count is not None:
+        counts["optimizer"] = optimizer_count
     document = (ROOT / "website/index.html").read_text(encoding="utf-8")
     metadata = " ".join(re.findall(r"<title\b[^>]*>.*?</title>|<meta\b[^>]*>", document, re.IGNORECASE | re.DOTALL))
     for number, plus, category in re.findall(
-        r"(\d+)(\+?)\s+(?:LLM\s+|verification\s+|ablation\s+)?(architectures?|presets?|labs?|suites?)\b",
+        r"(\d+)(\+?)\s+(?:LLM\s+|verification\s+|ablation\s+|registered\s+)?(architectures?|presets?|labs?|suites?|optimizers?)\b",
         metadata, re.IGNORECASE,
     ):
-        key = "architecture" if category.lower().startswith(("architecture", "preset")) else ("lab" if category.lower().startswith("lab") else "suite")
+        cat = category.lower()
+        if cat.startswith(("architecture", "preset")):
+            key = "architecture"
+        elif cat.startswith("lab"):
+            key = "lab"
+        elif cat.startswith("suite"):
+            key = "suite"
+        else:
+            key = "optimizer"
+        if key not in counts:
+            continue
         claimed, actual = int(number), counts[key]
         if (plus and claimed > actual) or (not plus and claimed != actual):
             errs.append(f"Website metadata count mismatch: {category} claims {number}{plus}, export has {actual}")
+    valid_tabs = {"results", "leaderboard", "ablations", "arena", "scaling", "atlas"}
+    link_paths = [*sorted(DOCS.rglob("*.md")), *sorted(DOCS.rglob("*.mdx"))]
+    for readme_name in ("README.md", "README.zh-CN.md"):
+        candidate = ROOT / readme_name
+        if candidate.is_file():
+            link_paths.append(candidate)
+    for path in link_paths:
+        body = re.sub(r"(?ms)^```.*?^```[^\n]*", "", path.read_text(encoding="utf-8"))
+        tabs = set(re.findall(r"(?:https?://zaychikliu\.github\.io)?/lm-hub/#([A-Za-z0-9_-]+)", body))
+        tabs.update(re.findall(r"#([A-Za-z0-9_-]+)\?", body))
+        for tab in sorted(tabs - valid_tabs):
+            rel = path.relative_to(ROOT).as_posix() if path.is_relative_to(ROOT) else path.name
+            errs.append(f"Invalid Observatory deep-link tab #{tab} in {rel}")
     return list(dict.fromkeys(errs))
 
 

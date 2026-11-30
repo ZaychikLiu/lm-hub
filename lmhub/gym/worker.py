@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 GATES = ("construction", "numerical", "causal", "checkpoint", "cost_coverage")
+OPTIONAL_GATES = ("telemetry_health",)
+ALL_GATES = GATES + OPTIONAL_GATES
 
 
 def main(stage):
@@ -61,16 +63,27 @@ def main(stage):
     generator = torch.Generator().manual_seed(protocol.seed + 1)
     data = torch.randint(min(256, config.vocab_size), (steps + 1, config.seq_len + 1), generator=generator)
     losses = []
+    check_health = "telemetry_health" in gates
+    if check_health:
+        from lmhub.optim.telemetry import InternalHealthMonitor
+        monitor = InternalHealthMonitor()
+    else:
+        monitor = None
+    health_reports = []
     model.train()
-    for row in data[:steps]:
+    for step_idx, row in enumerate(data[:steps], 1):
         optimizer.zero_grad(set_to_none=True)
-        result = model(row[:-1][None], targets=row[1:][None], collect_telemetry=False)
+        result = model(row[:-1][None], targets=row[1:][None], collect_telemetry=check_health)
         loss = result["loss"]
         assert bool(torch.isfinite(loss)), "nonfinite training loss"
         loss.backward()
         assert all(bool(torch.isfinite(p.grad).all()) for p in model.parameters() if p.grad is not None), "nonfinite gradient"
+        if monitor is not None:
+            monitor.snapshot_weights(model)
         optimizer.step()
         assert all(bool(torch.isfinite(p).all()) for p in model.parameters()), "nonfinite weights"
+        if monitor is not None:
+            health_reports.append(monitor.collect_step(model, result, step_idx))
         losses.append(float(loss.detach()))
     model.eval()
     x, y = data[-1:, :-1], data[-1:, 1:]
@@ -98,7 +111,31 @@ def main(stage):
             torch.testing.assert_close(before, after, atol=0, rtol=0)
     if "cost_coverage" in gates:
         assert not prepared["calibration"]["audit"]["unknown_ops"], "uncovered operations"
+    telemetry_summary = None
+    if check_health:
+        critical_alerts = {
+            "nonfinite_weights_gradients_or_telemetry",
+            "gradient_explosion",
+            "attention_logit_explosion",
+            "hidden_state_explosion",
+            "activation_outliers",
+            "linear_attention_state_explosion",
+            "excessive_effective_learning_rate",
+            "attention_entropy_collapse",
+            "loss_tail_spike",
+        }
+        all_alerts = sorted({alert for r in health_reports for alert in r.get("alerts", [])})
+        fatal = sorted(a for a in all_alerts if a in critical_alerts)
+        assert not fatal, f"telemetry_health failed: {fatal}"
+        telemetry_summary = {
+            "passed": True,
+            "alerts": all_alerts,
+            "max_grad_norm": max((r["grad_norm"] for r in health_reports), default=0.0),
+            "steps_checked": len(health_reports),
+        }
     result = {"steps": steps, "train_losses": losses, "dev_bpb": dev_bpb,
               "dev_bytes": config.seq_len, "optimizer": "adamw", "gates": {g: True for g in gates},
               "benchmark_complete": False}
+    if telemetry_summary is not None:
+        result["telemetry_health"] = telemetry_summary
     Path("result.json").write_text(json.dumps(result, allow_nan=False))

@@ -251,3 +251,292 @@ def verify_scaling_ladder(rungs: list[dict]) -> dict[str, Any]:
     return {'valid': all(checks.values()), 'passed': all(checks.values()),
             'checks': checks, 'warnings': warnings, 'rungs': rows,
             'spacing_ratios': ratios, 'loss_gains': gains}
+
+
+def effective_repeated_tokens(D: float, U_D: float, R_D_star: float = 15.0) -> float:
+    """Effective unique-data tokens under epoch repetition (Muennighoff et al., 2023).
+
+    Returns ``D`` when ``D <= U_D`` (no repetition), and
+    ``U_D + U_D * R_D_star * (1 - exp(-(D / U_D - 1) / R_D_star))`` for ``D > U_D``.
+    """
+    for name, val in (("D", D), ("U_D", U_D), ("R_D_star", R_D_star)):
+        if isinstance(val, bool) or not math.isfinite(val) or val <= 0:
+            raise ValueError(f"{name} must be finite and positive")
+    if D <= U_D:
+        return float(D)
+    repeats = D / U_D - 1.0
+    return float(U_D * (1.0 + R_D_star * (-math.expm1(-repeats / R_D_star))))
+
+
+def fit_data_constrained_law(
+    points: list[dict],
+    fixed_E: float | None = None,
+    *,
+    fixed_R_D_star: float | None = None,
+) -> dict[str, Any]:
+    """Fit Muennighoff et al. (2023) data-constrained scaling law by Gauss-Newton.
+
+    Law: ``L(N, D, U_D) = E + A * N^-alpha + B * D'(D, U_D, R_D_star)^-beta``,
+    where ``D' = effective_repeated_tokens(D, U_D, R_D_star)``.
+    """
+    n, d, y = _data(points)
+    u_d_list = []
+    for p in points:
+        if any(k in p for k in ("U_D", "U", "u_d", "unique_tokens")):
+            u_val = _value(p, ("U_D", "U", "u_d", "unique_tokens"))
+        else:
+            u_val = _value(p, ("D", "d", "tokens", "n_tokens"))
+        u_d_list.append(u_val)
+    u_d = np.array(u_d_list, dtype=np.float64)
+    if not np.all(np.isfinite(u_d) & (u_d > 0)):
+        raise ValueError("U_D (unique_tokens) must be finite and positive")
+    repeats = np.maximum(0.0, d / u_d - 1.0)
+    has_repeats = bool(np.any(repeats > 0))
+    if fixed_R_D_star is None and not has_repeats:
+        raise ValueError("Repeated-epoch points (D > U_D) are required to identify R_D_star")
+    if fixed_R_D_star is not None and (not math.isfinite(fixed_R_D_star) or fixed_R_D_star <= 0):
+        raise ValueError("fixed_R_D_star must be finite and positive")
+    if fixed_E is not None and not (math.isfinite(fixed_E) and 0 <= fixed_E < y.min()):
+        raise ValueError("fixed_E must be finite, nonnegative, and below every loss")
+    if np.ptp(np.log(n)) == 0 or np.ptp(np.log(d)) == 0:
+        raise ValueError("Both N and D must vary to identify their exponents")
+
+    free_e = fixed_E is None
+    free_r = fixed_R_D_star is None
+    count = 4 + int(free_r) + int(free_e)
+    if len(y) < count:
+        raise ValueError(f"At least {count} observations are required")
+
+    ln0, ld0 = float(np.mean(np.log(n))), float(np.mean(np.log(d)))
+    x = np.log(n) - ln0
+    scale = float(np.mean(y))
+
+    def unpack(t: np.ndarray):
+        a, b, alpha, beta = np.exp(t[:4])
+        idx = 4
+        r_star = float(np.exp(t[idx])) if free_r else float(fixed_R_D_star)
+        if free_r:
+            idx += 1
+        e = float(t[idx]) if free_e else float(fixed_E)
+        return a, b, alpha, beta, r_star, e
+
+    def evaluate(t: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        a, b, alpha, beta, r_star, e = unpack(t)
+        u_mat = a * np.exp(np.clip(-alpha * x, -100, 100))
+        ratio = repeats / r_star
+        exp_neg = np.exp(-np.clip(ratio, 0.0, 100.0))
+        d_eff = np.where(repeats > 0, u_d * (1.0 + r_star * (1.0 - exp_neg)), d)
+        z_eff = np.log(d_eff) - ld0
+        v_mat = b * np.exp(np.clip(-beta * z_eff, -100, 100))
+        jac = [u_mat, v_mat, -alpha * x * u_mat, -beta * z_eff * v_mat]
+        if free_r:
+            dd_dr = np.where(repeats > 0, u_d * (1.0 - exp_neg - ratio * exp_neg), 0.0)
+            dv_dlogr = -beta * v_mat * (r_star / np.maximum(d_eff, 1e-30)) * dd_dr
+            jac.append(dv_dlogr)
+        if free_e:
+            jac.append(np.ones_like(x))
+        return e + u_mat + v_mat, np.stack(jac, axis=1)
+
+    def bound(t: np.ndarray) -> np.ndarray:
+        t = t.copy()
+        t[:2] = np.clip(t[:2], -40, 40)
+        t[2:4] = np.clip(t[2:4], math.log(0.001), math.log(3.0))
+        idx = 4
+        if free_r:
+            t[idx] = np.clip(t[idx], math.log(0.1), math.log(1000.0))
+            idx += 1
+        if free_e:
+            t[idx] = np.clip(t[idx], 0.0, float(y.min()) * (1.0 - 1e-10))
+        return t
+
+    best = None
+    r_inits = (5.0, 15.0, 40.0) if free_r else (float(fixed_R_D_star),)
+    for exponent, e_fraction in ((0.3, 0.5), (0.1, 0.1), (0.6, 0.8)):
+        for r_init in r_inits:
+            e0 = float(y.min()) * e_fraction if free_e else float(fixed_E)
+            amplitude = max((scale - e0) / 2.0, 1e-8)
+            init_vals = [math.log(amplitude), math.log(amplitude), math.log(exponent), math.log(exponent)]
+            if free_r:
+                init_vals.append(math.log(r_init))
+            if free_e:
+                init_vals.append(e0)
+            t = np.array(init_vals, dtype=np.float64)
+            damping = 1e-3
+            iterations = 0
+            for iterations in range(180):
+                pred, jac = evaluate(t)
+                residual = (pred - y) / scale
+                j = jac / scale
+                cost = float(residual @ residual)
+                h = j.T @ j
+                try:
+                    delta = np.linalg.solve(
+                        h + damping * np.diag(np.maximum(np.diag(h), 1e-10)),
+                        -j.T @ residual,
+                    )
+                except np.linalg.LinAlgError:
+                    damping *= 10.0
+                    continue
+                candidate = bound(t + delta)
+                rnew = (evaluate(candidate)[0] - y) / scale
+                newcost = float(rnew @ rnew)
+                if newcost < cost:
+                    t = candidate
+                    damping = max(damping / 3.0, 1e-12)
+                    if cost - newcost < 1e-16 or np.linalg.norm(delta) < 1e-9:
+                        break
+                else:
+                    damping = min(damping * 10.0, 1e12)
+            pred, jac = evaluate(t)
+            cost = float(np.sum((pred - y) ** 2))
+            if best is None or cost < best[0]:
+                best = (cost, t, pred, jac, iterations + 1)
+
+    assert best is not None
+    sse, t, pred, jac, iterations = best
+    a, b, alpha, beta, r_star, e = unpack(t)
+    log_a = math.log(a) + alpha * ln0
+    log_b = math.log(b) + beta * ld0
+    A_val, B_val = math.exp(log_a), math.exp(log_b)
+    params = {"E": e, "A": A_val, "B": B_val, "alpha": float(alpha), "beta": float(beta), "R_D_star": float(r_star)}
+
+    def optimal(compute: float, unique_tokens: float = math.inf) -> dict[str, float]:
+        if not math.isfinite(compute) or compute < 6:
+            raise ValueError("Compute budget must be finite and >= 6 FLOPs")
+        if unique_tokens != math.inf and (not math.isfinite(unique_tokens) or unique_tokens <= 0):
+            raise ValueError("unique_tokens must be positive or inf")
+        log_product = math.log(compute / 6.0)
+
+        def loss_at(log_n: float) -> float:
+            d_val = math.exp(log_product - log_n)
+            d_eff_val = d_val if unique_tokens == math.inf else effective_repeated_tokens(d_val, unique_tokens, r_star)
+            return e + math.exp(log_a - alpha * log_n) + B_val * (d_eff_val ** (-beta))
+
+        lo, hi = 0.0, log_product
+        ratio = (math.sqrt(5.0) - 1.0) / 2.0
+        left, right = hi - ratio * (hi - lo), lo + ratio * (hi - lo)
+        fl, fr = loss_at(left), loss_at(right)
+        for _ in range(72):
+            if fl < fr:
+                hi, right, fr = right, left, fl
+                left = hi - ratio * (hi - lo)
+                fl = loss_at(left)
+            else:
+                lo, left, fl = left, right, fr
+                right = lo + ratio * (hi - lo)
+                fr = loss_at(right)
+        log_n = 0.5 * (lo + hi)
+        opt_n = math.exp(log_n)
+        opt_d = math.exp(log_product - log_n)
+        eff_d = opt_d if unique_tokens == math.inf else effective_repeated_tokens(opt_d, unique_tokens, r_star)
+        return {
+            "C": float(compute),
+            "N": opt_n,
+            "D": opt_d,
+            "effective_D": eff_d,
+            "unique_tokens": float(unique_tokens),
+            "loss": loss_at(log_n),
+        }
+
+    rank = int(np.linalg.matrix_rank(jac))
+    warnings = []
+    if len(y) <= count:
+        warnings.append("No residual degrees of freedom; the fit does not establish predictive validity.")
+    if rank < count:
+        warnings.append("Rank-deficient fit: parameters are not identifiable from these observations.")
+    if free_e:
+        warnings.append("Free E can be weakly identified; fix E or validate on held-out scaling rungs.")
+    sst = float(np.sum((y - y.mean()) ** 2))
+    r2 = (1.0 - sse / sst) if sst > 0 else (1.0 if sse < 1e-20 else 0.0)
+    return {
+        "params": params, **params,
+        "r2": r2, "R2": r2,
+        "mape": float(np.mean(np.abs((pred - y) / y)) * 100.0),
+        "mape_units": "percent",
+        "predicted_losses": pred.tolist(),
+        "residuals": (pred - y).tolist(),
+        "optimal_allocation": optimal,
+        "rank": rank,
+        "n_points": len(y),
+        "n_fit_parameters": count,
+        "iterations": iterations,
+        "warnings": warnings,
+        "law": "E + A*N**(-alpha) + B*D_eff**(-beta)",
+    }
+
+
+def inference_optimal_allocation(
+    fit_result: dict[str, Any],
+    total_compute: float,
+    inference_tokens: float = 0.0,
+    *,
+    training_flops_per_param_token: float = 6.0,
+    inference_flops_per_param_token: float = 2.0,
+) -> dict[str, Any]:
+    """Compute inference-aware optimal (N, D) under lifetime FLOP budget (Sardana et al., 2024).
+
+    Minimizes ``L(N, D)`` subject to
+    ``training_flops_per_param_token * N * D + inference_flops_per_param_token * N * D_inf = total_compute``.
+    """
+    src = fit_result.get("params", fit_result)
+    e = float(src["E"])
+    a = float(src["A"])
+    b = float(src["B"])
+    alpha = float(src["alpha"])
+    beta = float(src["beta"])
+    g = float(src.get("G", 0.0))
+    for name, val in (("total_compute", total_compute), ("training_flops_per_param_token", training_flops_per_param_token)):
+        if isinstance(val, bool) or not math.isfinite(val) or val <= 0:
+            raise ValueError(f"{name} must be finite and positive")
+    for name, val in (("inference_tokens", inference_tokens), ("inference_flops_per_param_token", inference_flops_per_param_token)):
+        if isinstance(val, bool) or not math.isfinite(val) or val < 0:
+            raise ValueError(f"{name} must be finite and nonnegative")
+
+    inf_cost_per_param = inference_flops_per_param_token * inference_tokens
+    min_budget = training_flops_per_param_token + inf_cost_per_param
+    if total_compute < min_budget:
+        raise ValueError("total_compute too small for >= 1 param and >= 1 training token plus inference demand")
+
+    def solve_for_inf(inf_cost: float) -> tuple[float, float, float]:
+        max_n = total_compute / (training_flops_per_param_token + inf_cost)
+        lo, hi = 0.0, math.log(max(1.0 + 1e-12, max_n))
+        ratio = (math.sqrt(5.0) - 1.0) / 2.0
+
+        def loss_at(log_n: float) -> float:
+            n_val = math.exp(log_n)
+            d_val = max(1.0, (total_compute - inf_cost * n_val) / (training_flops_per_param_token * n_val))
+            return e + a * (n_val ** (-alpha)) + b * (d_val ** (-beta)) + g * (n_val ** (-alpha)) * (d_val ** (-beta))
+
+        left, right = hi - ratio * (hi - lo), lo + ratio * (hi - lo)
+        fl, fr = loss_at(left), loss_at(right)
+        for _ in range(84):
+            if fl < fr:
+                hi, right, fr = right, left, fl
+                left = hi - ratio * (hi - lo)
+                fl = loss_at(left)
+            else:
+                lo, left, fl = left, right, fr
+                right = lo + ratio * (hi - lo)
+                fr = loss_at(right)
+        log_n = 0.5 * (lo + hi)
+        n_opt = math.exp(log_n)
+        d_opt = (total_compute - inf_cost * n_opt) / (training_flops_per_param_token * n_opt)
+        return n_opt, d_opt, loss_at(log_n)
+
+    opt_n, opt_d, opt_loss = solve_for_inf(inf_cost_per_param)
+    chin_n, chin_d, chin_loss = solve_for_inf(0.0)
+    return {
+        "N": opt_n,
+        "D": opt_d,
+        "loss": opt_loss,
+        "total_compute": float(total_compute),
+        "train_compute": training_flops_per_param_token * opt_n * opt_d,
+        "inference_compute": inf_cost_per_param * opt_n,
+        "inference_tokens": float(inference_tokens),
+        "tokens_per_param": opt_d / opt_n,
+        "chinchilla_N": chin_n,
+        "chinchilla_D": chin_d,
+        "chinchilla_loss": chin_loss,
+        "chinchilla_tokens_per_param": chin_d / chin_n,
+        "overtraining_ratio": (opt_d / opt_n) / (chin_d / chin_n),
+    }

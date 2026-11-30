@@ -1,8 +1,11 @@
 """Small tokenizer contract; third-party implementations are loaded on demand."""
 from __future__ import annotations
 
+from collections.abc import Mapping
 import hashlib
+import inspect
 import json
+import math
 from numbers import Integral
 
 
@@ -91,12 +94,243 @@ class _TiktokenTokenizer:
         return length(token_ids) if isinstance(token_ids, Integral) else [length(t) for t in token_ids]
 
 
-def load_tokenizer(kind: str = "byte", name_or_path: str | None = None):
-    """Load byte, tiktoken encoding, or a Hugging Face AutoTokenizer.
+class _HFTokenizerWrapper:
+    """Wrap a Hugging Face tokenizer with deterministic hashing and byte queries."""
 
-    HF tokenizers retain their native API. For exact BPB provide source-byte
-    metadata with evaluation batches: arbitrary HF token decoding is not additive.
-    Loading an HF tokenizer may download files when they are not cached.
+    def __init__(self, tokenizer):
+        self.tokenizer = tokenizer
+        vocab = tokenizer.get_vocab() if hasattr(tokenizer, "get_vocab") else None
+        raw_vocab_size = getattr(tokenizer, "vocab_size", None)
+        if raw_vocab_size is None and isinstance(vocab, Mapping):
+            raw_vocab_size = len(vocab)
+        self.vocab_size = int(raw_vocab_size or 0)
+        self.bos_id = self.bos_token_id = getattr(tokenizer, "bos_token_id", None)
+        self.eos_id = self.eos_token_id = getattr(tokenizer, "eos_token_id", None)
+        self.pad_id = self.pad_token_id = getattr(tokenizer, "pad_token_id", None)
+        special_ids = set(getattr(tokenizer, "all_special_ids", ()) or ())
+        for sid in (self.bos_id, self.eos_id, self.pad_id):
+            if sid is not None:
+                special_ids.add(int(sid))
+        self._special_ids = frozenset(int(x) for x in special_ids)
+
+        backend = getattr(tokenizer, "backend_tokenizer", None)
+        if backend is not None and callable(getattr(backend, "to_str", None)):
+            canonical = backend.to_str()
+        elif isinstance(vocab, Mapping):
+            canonical = json.dumps(
+                {
+                    "vocab": sorted((str(k), int(v)) for k, v in vocab.items()),
+                    "special_ids": sorted(self._special_ids),
+                    "bos": self.bos_id,
+                    "eos": self.eos_id,
+                    "pad": self.pad_id,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        else:
+            canonical = json.dumps(
+                {
+                    "cls": type(tokenizer).__name__,
+                    "vocab_size": self.vocab_size,
+                    "special_ids": sorted(self._special_ids),
+                    "bos": self.bos_id,
+                    "eos": self.eos_id,
+                    "pad": self.pad_id,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+        self.sha256_fingerprint = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        self.fingerprint = self.sha256_fingerprint
+
+    def __getattr__(self, name: str):
+        return getattr(self.tokenizer, name)
+
+    def __call__(self, *args, **kwargs):
+        return self.tokenizer(*args, **kwargs)
+
+    def encode(
+        self,
+        text: str,
+        *,
+        add_bos: bool = False,
+        add_eos: bool = False,
+        add_special_tokens: bool = False,
+    ) -> list[int]:
+        if not isinstance(text, str):
+            raise TypeError("encode expects str")
+        try:
+            ids = self.tokenizer.encode(text, add_special_tokens=add_special_tokens)
+        except TypeError:
+            ids = self.tokenizer.encode(text)
+        out = [int(t) for t in ids]
+        if add_bos:
+            if self.bos_id is None:
+                raise ValueError("This HF tokenizer has no BOS token")
+            out = [int(self.bos_id)] + out
+        if add_eos:
+            if self.eos_id is None:
+                raise ValueError("This HF tokenizer has no EOS token")
+            out = out + [int(self.eos_id)]
+        return out
+
+    def decode(self, ids, **kwargs) -> str:
+        token_list = [int(t) for t in ids]
+        try:
+            return self.tokenizer.decode(token_list, **kwargs)
+        except TypeError:
+            return self.tokenizer.decode(token_list)
+
+    def _single_token_bytes(self, token: int) -> int:
+        if isinstance(token, bool) or not isinstance(token, Integral) or token < 0:
+            raise ValueError(f"Invalid token ID: {token!r}")
+        tid = int(token)
+        if tid in self._special_ids:
+            return 0
+        if hasattr(self.tokenizer, "convert_ids_to_tokens"):
+            tok_str = self.tokenizer.convert_ids_to_tokens(tid)
+            if isinstance(tok_str, str) and len(tok_str) == 6 and tok_str.startswith("<0x") and tok_str.endswith(">"):
+                try:
+                    int(tok_str[3:5], 16)
+                    return 1
+                except ValueError:
+                    pass
+        try:
+            text = self.tokenizer.decode([tid], skip_special_tokens=True)
+        except TypeError:
+            text = self.tokenizer.decode([tid])
+        return len(text.encode("utf-8"))
+
+    def bytes_per_token(self, token_ids):
+        if isinstance(token_ids, bool):
+            raise ValueError(f"Invalid token ID: {token_ids!r}")
+        if isinstance(token_ids, Integral):
+            return self._single_token_bytes(token_ids)
+        return [self._single_token_bytes(t) for t in token_ids]
+
+
+def _encode_no_special(tokenizer, text: str) -> list[int]:
+    try:
+        params = inspect.signature(tokenizer.encode).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "add_special_tokens" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        ids = tokenizer.encode(text, add_special_tokens=False)
+    else:
+        ids = tokenizer.encode(text)
+    return [int(t) for t in ids]
+
+
+def _decode_clean(tokenizer, ids: list[int]) -> str:
+    try:
+        params = inspect.signature(tokenizer.decode).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "skip_special_tokens" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return tokenizer.decode(ids, skip_special_tokens=True)
+    return tokenizer.decode(ids)
+
+
+def _decode_token_piece(tokenizer, tid: int) -> str:
+    try:
+        return _decode_clean(tokenizer, [tid])
+    except UnicodeDecodeError:
+        return ""
+
+
+def audit_tokenizer(tokenizer, samples_by_domain: dict[str, list[str]]) -> dict:
+    """Audit compression, domain parity, roundtrip fidelity, and multiword tokens."""
+    if not isinstance(samples_by_domain, Mapping) or not samples_by_domain:
+        raise ValueError("samples_by_domain must be a nonempty mapping")
+
+    by_domain: dict[str, dict[str, float | int]] = {}
+    token_text_cache: dict[int, str] = {}
+    total_bytes = 0
+    total_tokens = 0
+    total_words = 0
+    total_exact = 0
+    total_samples = 0
+    total_multiword = 0
+
+    for domain, texts in samples_by_domain.items():
+        if not isinstance(domain, str) or not domain:
+            raise ValueError("Domain names must be nonempty strings")
+        if not isinstance(texts, (list, tuple)) or not texts or any(not isinstance(t, str) for t in texts):
+            raise ValueError(f"Domain {domain!r} must contain a nonempty list of strings")
+
+        d_bytes = 0
+        d_tokens = 0
+        d_words = 0
+        d_exact = 0
+        d_multiword = 0
+        for text in texts:
+            ids = _encode_no_special(tokenizer, text)
+            d_bytes += len(text.encode("utf-8"))
+            d_tokens += len(ids)
+            d_words += len(text.split())
+            decoded = _decode_clean(tokenizer, ids)
+            if decoded == text:
+                d_exact += 1
+            for tid in ids:
+                piece = token_text_cache.get(tid)
+                if piece is None:
+                    piece = _decode_token_piece(tokenizer, tid)
+                    token_text_cache[tid] = piece
+                if len(piece.split()) >= 2:
+                    d_multiword += 1
+
+        if d_tokens == 0 or d_bytes == 0:
+            raise ValueError(f"Domain {domain!r} produced zero tokens or zero bytes")
+
+        by_domain[domain] = {
+            "bytes": d_bytes,
+            "tokens": d_tokens,
+            "words": d_words,
+            "samples": len(texts),
+            "bytes_per_token": d_bytes / d_tokens,
+            "tokens_per_word": (d_tokens / d_words) if d_words > 0 else float(d_tokens),
+            "roundtrip_exact_rate": d_exact / len(texts),
+            "multiword_token_frac": d_multiword / d_tokens,
+        }
+        total_bytes += d_bytes
+        total_tokens += d_tokens
+        total_words += d_words
+        total_exact += d_exact
+        total_samples += len(texts)
+        total_multiword += d_multiword
+
+    ref_domain = "en" if "en" in by_domain else ("english" if "english" in by_domain else next(iter(by_domain)))
+    ref_tpb = by_domain[ref_domain]["tokens"] / by_domain[ref_domain]["bytes"]
+    domain_parity_vs_en = {
+        domain: (stats["tokens"] / stats["bytes"]) / ref_tpb
+        for domain, stats in by_domain.items()
+    }
+    overall_bpt = total_bytes / total_tokens
+    overall_tpw = (total_tokens / total_words) if total_words > 0 else float(total_tokens)
+    result = {
+        "bytes_per_token": overall_bpt,
+        "tokens_per_word": overall_tpw,
+        "domain_parity_vs_en": domain_parity_vs_en,
+        "roundtrip_exact_rate": total_exact / total_samples,
+        "multiword_token_frac": total_multiword / total_tokens,
+        "by_domain": by_domain,
+        "parity_reference_domain": ref_domain,
+        "tokenizer_fingerprint": getattr(tokenizer, "sha256_fingerprint", getattr(tokenizer, "fingerprint", None)),
+    }
+    for key in ("bytes_per_token", "tokens_per_word", "roundtrip_exact_rate", "multiword_token_frac"):
+        if not math.isfinite(result[key]):
+            raise ValueError(f"Non-finite tokenizer audit metric: {key}")
+    return result
+
+
+def load_tokenizer(kind: str = "byte", name_or_path: str | None = None):
+    """Load byte, tiktoken encoding, or a wrapped Hugging Face AutoTokenizer.
+
+    HF tokenizers are wrapped with ``_HFTokenizerWrapper`` while retaining their
+    native API. For exact BPB provide source-byte metadata with evaluation
+    batches: arbitrary HF token decoding is not additive. Loading an HF
+    tokenizer may download files when they are not cached.
     """
     if kind == "byte":
         if name_or_path is not None:
@@ -115,5 +349,5 @@ def load_tokenizer(kind: str = "byte", name_or_path: str | None = None):
             from transformers import AutoTokenizer
         except ImportError as exc:
             raise ImportError("HF tokenizer requires optional package 'transformers' (pip install transformers)") from exc
-        return AutoTokenizer.from_pretrained(name_or_path, trust_remote_code=False)
+        return _HFTokenizerWrapper(AutoTokenizer.from_pretrained(name_or_path, trust_remote_code=False))
     raise ValueError(f"Unknown tokenizer kind: {kind!r}")

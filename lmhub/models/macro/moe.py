@@ -13,7 +13,7 @@ from ..norms import RMSNorm
 class DenseFFN(nn.Module):
     def __init__(self, config: LMConfig) -> None:
         super().__init__()
-        self.kind = 'relu2' if config.ffn == 'relu2' else ('situ_glu' if config.ffn == 'situ_glu' else 'swiglu')
+        self.kind = config.ffn if config.ffn in ('relu2', 'situ_glu', 'powlu') else 'swiglu'
         self.situ_beta1 = float(getattr(config, 'situ_beta1', 4.0))
         self.situ_beta2 = float(getattr(config, 'situ_beta2', 25.0))
         self.clamp = config.swiglu_clamp
@@ -22,6 +22,12 @@ class DenseFFN(nn.Module):
         self.w_down = nn.Linear(config.d_ff, config.d_model, bias=False)
         self.conv = nn.Conv1d(config.d_ff, config.d_ff, config.conv_kernel_size,
                               groups=config.d_ff, bias=False) if config.ffn == 'conv_swiglu' else None
+        if self.kind == 'powlu':
+            degree = int(getattr(config, 'powlu_degree', 3))
+            self.powlu_coef = nn.Parameter(torch.tensor(
+                [1.0 / (10.0 ** i) for i in range(degree)], dtype=torch.float32))
+        else:
+            self.register_parameter('powlu_coef', None)
 
     def forward(self, x: Tensor, token_ids: Tensor | None = None, *, step: int = 0, active_mask: Tensor | None = None) -> tuple[Tensor, Tensor]:
         up = self.w_up(x)
@@ -32,6 +38,12 @@ class DenseFFN(nn.Module):
             situ = (self.situ_beta1 * torch.tanh(gate / self.situ_beta1)) * torch.sigmoid(gate)
             up_cap = self.situ_beta2 * torch.tanh(up / self.situ_beta2)
             h = situ * up_cap
+        elif self.kind == 'powlu':
+            z = F.relu(self.w_gate(x).float()).clamp_max(8.0)
+            poly = self.powlu_coef[0].float() * z
+            for i in range(1, self.powlu_coef.numel()):
+                poly = poly + self.powlu_coef[i].float() * z.pow(i + 1)
+            h = (poly * up.float()).to(x.dtype)
         else:
             h = F.silu(self.w_gate(x)) * up
             if self.clamp > 0:
@@ -295,7 +307,7 @@ class LatentMoE(MoEFFN):
 
 def build_ffn(config: LMConfig, layer_idx: int,
               shared_experts_pool: nn.ModuleList | None = None) -> nn.Module:
-    if config.ffn in ('swiglu', 'relu2', 'conv_swiglu', 'situ_glu') or layer_idx < config.moe_dense_prefix_layers:
+    if config.ffn in ('swiglu', 'relu2', 'conv_swiglu', 'situ_glu', 'powlu') or layer_idx < config.moe_dense_prefix_layers:
         return DenseFFN(config)
     cls = LatentMoE if config.ffn == 'latent_moe' else MoEFFN
     return cls(config, layer_idx, shared_experts_pool)

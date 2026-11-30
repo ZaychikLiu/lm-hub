@@ -1,14 +1,14 @@
 ---
 title: Scaling Overview
-description: Separating T0 synthetic width-scaling checks, μP coordinate diagnostics, and the open T3 10²⁰-FLOPs 16-cell scaling ladder.
+description: Separating T0 synthetic width-scaling checks, completeP/μP diagnostics, data-constrained fits, and open T2-50B & T3 scaling cells.
 ---
 
-LM Hub separates two distinct scaling workflows so synthetic CPU width checks are never confused with empirical compute-law extrapolations:
+LM Hub separates synthetic CPU scaling checks from empirical cluster scaling plans so synthetic runs are never confused with large-scale pretraining results:
 
-1. **T0 Synthetic Width-Scaling & μP Check (`lmhub/scaling/{isoflop,mup}.py`)**:
-   - Runs matched FLOPs across compact widths (`48, 64, 96, 128`) with cosine warmup+decay LR (`scaling-ladder-v1`).
-   - Fits Chinchilla power-law coefficients (`E, A, B, α, β`) and verifies monotonic convergence (`verify_scaling_ladder()`).
-   - Evaluates SP vs μP coordinate stability across `d_model = (128, 256, 512, 1024)` (`python3 -m lmhub mup-check`).
-2. **T3 `10²⁰`-FLOPs Fixed-Compute Scaling Study (`configs/scaling/t3.json`)**:
-   - Pre-registered **16-cell** matrix (`4 families × 4 depths`) at `2,048` context (`nextt-scale-2k-v1`).
-   - All 16 T3 cells start cleanly as **`open`** for reproducible cluster contributions rather than synthetic estimates.
+1. **T0 Synthetic Width-Scaling, Data-Constrained Fits & CompleteP/μP (`lmhub/scaling/{isoflop,mup,batch_lr}.py`)**:
+   - Runs matched FLOPs across compact widths (`48, 64, 96, 128`) (`scaling-ladder-v1`).
+   - Fits Chinchilla power-law coefficients (`E, A, B, α, β`), data-constrained repeated-token laws (`fit_data_constrained_law`, `effective_repeated_tokens`), gradient-noise batch/LR scaling (`batch_lr.py`), and verifies monotonic convergence (`verify_scaling_ladder()`).
+   - Evaluates SP vs μP vs CompleteP (`apply_completep_scaling`, `verify_hp_transfer_grid`) across width and depth (`python3 -m lmhub mup-check`).
+2. **Open `T2-50B` & `T3` (`10²⁰`-FLOPs) Scaling Matrices (`configs/scaling/{t2_50b,t3}.json`)**:
+   - `T2-50B` (`configs/scaling/t2_50b.json`, 10 cells, `nextt-reference-50b-v1`) and `T3` (`configs/scaling/t3.json`, 16 cells, `nextt-scale-2k-v1`).
+   - All T2-50B and T3 cells remain strictly **`open`** for reproducible cluster contributions rather than synthetic estimates.

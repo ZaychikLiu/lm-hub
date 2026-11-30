@@ -49,6 +49,18 @@ const GYM_TOOLS = [
     summaryZh: '查询当前 BudgetLedger 剩余可用算力 FLOPs 与最大运行次数配额。',
     sample: '{"command":"get_budget"}',
   },
+  {
+    name: 'list_runs',
+    summaryEn: 'List recorded candidate runs from the SQLite campaign ledger with optional status filter.',
+    summaryZh: '从 SQLite 实验账本查询已记录候选运行列表，支持按状态与数量筛选。',
+    sample: '{"command":"list_runs","status":"completed","limit":10}',
+  },
+  {
+    name: 'compare_against_noise_floor',
+    summaryEn: 'Test whether candidate scores clear the baseline run noise floor at a configured z-threshold.',
+    summaryZh: '按给定 z 阈值检验候选分数是否显著高于（或低于）基线噪声基底。',
+    sample: '{"command":"compare_against_noise_floor","candidate_scores":[3.02],"baseline_scores":[3.12,3.14],"z_threshold":2.0}',
+  },
 ] as const;
 
 const PRINCIPLES = [

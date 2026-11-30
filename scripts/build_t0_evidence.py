@@ -4,6 +4,7 @@ This explicit rebuild replaces generated snapshots; ordinary run exports remain
 append-only. A previous snapshot must have a valid seal before replacement.
 """
 import json
+import re
 import sys
 from pathlib import Path
 from dataclasses import asdict, replace
@@ -100,8 +101,15 @@ write('configs/scaling/t3.json',dict(schema='lmhub-t3-scaling-v1',tier='T3',trai
 # Synchronize sealed planning/card bundles without rerunning measured benchmarks.
 from lmhub.experiments.export_data import _sanitize
 site=Path('website/src/data')
-for filename, payload in (
- ('t3_scaling.json', json.loads(Path('configs/scaling/t3.json').read_text())),
- ('arena_cards.json', [json.loads(path.read_text()) for path in sorted(Path('results/arena').glob('*.json'))]),
-):
- (site/filename).write_text(json.dumps(_sanitize(payload),ensure_ascii=False,separators=(',',':'),allow_nan=False)+'\n',encoding='utf-8')
+bundles = [
+ ('t3_scaling.json', json.loads(Path('configs/scaling/t3.json').read_text(encoding='utf-8'))),
+ ('arena_cards.json', [json.loads(path.read_text(encoding='utf-8')) for path in sorted(Path('results/arena').glob('*.json'))]),
+]
+t2_path = Path('configs/scaling/t2_50b.json')
+if t2_path.is_file():
+ bundles.append(('t2_50b.json', json.loads(t2_path.read_text(encoding='utf-8'))))
+for filename, payload in bundles:
+ encoded = json.dumps(_sanitize(payload),ensure_ascii=False,separators=(',',':'),allow_nan=False)+'\n'
+ if re.search(r'/(?:Users|home)/', encoded):
+  raise ValueError(f'Local user path in {filename} export')
+ (site/filename).write_text(encoded,encoding='utf-8')

@@ -153,12 +153,12 @@ def check(root='.'):
     """Validate every public ledger, including seals, live source and cost proofs."""
     import hashlib
     from lmhub.models.config import LMConfig
-    from lmhub.protocol.compute import audit_model_cost
+    from lmhub.protocol.compute import OPTIMIZER_COST_KEYS, audit_model_cost
     from lmhub.protocol.fingerprint import method_source_fingerprint
     from lmhub.protocol.spec import Protocol
     root = Path(root)
     errors, checked, error_codes = [], [], {}
-    shared_json, source_fingerprints = {}, {}
+    shared_json, source_fingerprints, cost_audits = {}, {}, {}
     shared_paths = {root / 'website/src/data/benchmark_data.json', root / 'results/methods/index.json'}
 
     def read_shared(path):
@@ -201,15 +201,26 @@ def check(root='.'):
                     if config.fingerprint != entry['config_fingerprint']:
                         raise ValueError('Config mismatch')
                     proof = entry['cost_proof']
-                    actual = stable_cost(audit_model_cost(config, seq_len=proof['seq_len'], batch_size=proof['batch_size'],
-                                                         optimizer_step_tokens=proof['optimizer_step_tokens']))
+                    if not isinstance(proof, dict):
+                        raise ValueError('Cost proof mismatch')
+                    p_seq = proof['seq_len']
+                    p_batch = proof['batch_size']
+                    p_opt = proof['optimizer_step_tokens']
+                    if any(type(v) is not int or v < 1 for v in (p_seq, p_batch, p_opt)):
+                        raise ValueError('Cost proof mismatch')
+                    cost_key = (config.fingerprint, p_seq, p_batch, p_opt)
+                    if cost_key not in cost_audits:
+                        cost_audits[cost_key] = stable_cost(
+                            audit_model_cost(config, seq_len=p_seq, batch_size=p_batch, optimizer_step_tokens=p_opt)
+                        )
+                    actual = cost_audits[cost_key]
                     if not _cost_proof_matches(proof, actual):
                         raise ValueError('Cost proof mismatch')
                     # Trace costs first so lazy model imports cannot enter the source trace.
-                    config_key = json.dumps(config.to_dict(), sort_keys=True, separators=(',', ':'))
-                    if config_key not in source_fingerprints:
-                        source_fingerprints[config_key] = method_source_fingerprint(config)
-                    if entry['source_fingerprint'] != source_fingerprints[config_key]:
+                    source_key = (config.fingerprint, min(config.seq_len, 2))
+                    if source_key not in source_fingerprints:
+                        source_fingerprints[source_key] = method_source_fingerprint(config)
+                    if entry['source_fingerprint'] != source_fingerprints[source_key]:
                         raise ValueError('Source mismatch')
                 if isinstance(entry.get('protocol'), dict):
                     protocol_hash = (hashlib.sha256(json.dumps(entry['protocol'], sort_keys=True).encode()).hexdigest()
@@ -252,8 +263,12 @@ def check(root='.'):
                     if status['status'] != item['status'] or provenance['mode'] != item['mode'] or budget != item['budget'] or metrics != item['metrics']:
                         raise ValueError('Snapshot outcome mismatch')
                     if audit['passed']:
+                        opt_name = budget.get('optimizer', 'adamw')
+                        if 'optimizer' not in budget or not isinstance(opt_name, str) or opt_name not in OPTIMIZER_COST_KEYS:
+                            raise ValueError('Run totals mismatch')
+                        opt_cost_key = OPTIMIZER_COST_KEYS[opt_name]
                         expected_tokens = budget['step'] * item['cost_proof']['optimizer_step_tokens']
-                        expected_flops = expected_tokens * item['cost_proof']['flops_per_token_by_optimizer']['adamw']
+                        expected_flops = expected_tokens * item['cost_proof']['flops_per_token_by_optimizer'][opt_cost_key]
                         if budget['tokens'] != expected_tokens or abs(budget['cumulative_flops']/expected_flops-1) > .02 or metrics != events[-1]['validation']:
                             raise ValueError('Run totals mismatch')
             if item['schema'] in ('lmhub-run-audit-v1', 'lmhub-benchmark-audit-v1'):

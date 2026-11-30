@@ -27,15 +27,20 @@ test('new hybrid names preserve the explicit mixer instead of guessing a topolog
 
 test('new mode defaults reset and explicit preset modes survive loading', async () => {
   const { normalizeComposerConfig, COMPOSER_OPTIMIZERS } = await import('../src/lib/composerConfig.ts');
-  assert.equal(COMPOSER_OPTIMIZERS.length, 24);
-  assert.equal(new Set(COMPOSER_OPTIMIZERS).size, 24);
+  assert.equal(COMPOSER_OPTIMIZERS.length, 28);
+  assert.equal(new Set(COMPOSER_OPTIMIZERS).size, 28);
   assert.ok(COMPOSER_OPTIMIZERS.includes('anvil_hybrid'));
   assert.ok(COMPOSER_OPTIMIZERS.includes('streaming_muon'));
+  for (const opt of ['psgd_kron', 'shampoo_hybrid', 'polar_express_hybrid', 'newton_muon']) {
+    assert.ok(COMPOSER_OPTIMIZERS.includes(opt), `missing ${opt}`);
+  }
   const cfg = createPresetConfig({ name: 'custom', config_summary: {
     mixer: 'stable_gdn2', stable_gdn2_mode: 'j_proj', ffn: 'situ_glu',
     pe: 'half_truncated_rope', residual: 'mudd', paired_heads: true, n_heads: 4,
     softcap_mode: 'isru', logit_softcap: 15, lm_loss_mode: 'tsallis_fy', lm_loss_alpha: 1.7,
     use_value_embed: true, value_embed_pattern: 'ends',
+    kv_share_mode: 'cla', talking_heads: true, bitnet_ternary: true,
+    attn_temp_mode: 'irope', mtp_mode: 'sequential_block',
   } }, defaults);
   assert.equal(cfg.stable_gdn2_mode, 'j_proj');
   assert.equal(cfg.pe, 'half_truncated_rope');
@@ -44,15 +49,26 @@ test('new mode defaults reset and explicit preset modes survive loading', async 
   assert.equal(cfg.softcap_mode, 'isru');
   assert.equal(cfg.lm_loss_alpha, 1.7);
   assert.equal(cfg.value_embed_pattern, 'ends');
+  assert.equal(cfg.kv_share_mode, 'cla');
+  assert.equal(cfg.talking_heads, true);
+  assert.equal(cfg.bitnet_ternary, true);
+  assert.equal(cfg.attn_temp_mode, 'irope');
+  assert.equal(cfg.mtp_mode, 'sequential_block');
   const clean = createPresetConfig({ name: 'dense', config_summary: { mixer: 'gqa' } }, defaults);
   assert.equal(clean.softcap_mode, 'tanh');
   assert.equal(clean.key_offset, false);
   assert.equal(clean.paired_heads, false);
   assert.equal(clean.moe_renorm, true);
   assert.equal(clean.value_embed_pattern, 'all');
-  const edited = normalizeComposerConfig({ ...cfg, mixer: 'gqa', n_heads: 3, lm_loss_mode: 'renyi', use_value_embed: false });
+  assert.equal(clean.kv_share_mode, 'none');
+  assert.equal(clean.talking_heads, false);
+  assert.equal(clean.bitnet_ternary, false);
+  assert.equal(clean.attn_temp_mode, 'none');
+  const edited = normalizeComposerConfig({ ...cfg, mixer: 'gqa', n_heads: 3, n_layers: 1, lm_loss_mode: 'renyi', use_value_embed: false, powlu_degree: 1 });
   assert.equal(edited.stable_gdn2_mode, 'symmetric');
   assert.equal(edited.paired_heads, false);
+  assert.equal(edited.kv_share_mode, 'none');
+  assert.equal(edited.powlu_degree, 3);
   assert.equal(edited.lm_loss_alpha, 0.5);
   assert.equal(edited.value_embed_pattern, 'all');
   assert.equal(normalizeComposerConfig({ ...cfg, lm_loss_alpha: 3 }).lm_loss_alpha, 1.5);

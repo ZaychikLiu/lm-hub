@@ -92,3 +92,15 @@ def compute_lm_loss(logits: Tensor, targets: Tensor, *, mode: str = "cross_entro
     if reduction == "sum":
         return losses.sum()
     return losses.sum() / valid.sum().clamp_min(1)
+
+
+def output_z_loss(logits: Tensor, targets: Tensor | None = None,
+                  ignore_index: int = -100) -> Tensor:
+    """PaLM / OLMo-2 FP32 logsumexp(logits)^2 z-loss averaged over valid tokens."""
+    z_sq = torch.logsumexp(logits.float(), dim=-1).square()
+    if targets is None:
+        return z_sq.mean()
+    valid = targets.ne(ignore_index)
+    if valid.shape != z_sq.shape:
+        valid = valid.reshape(z_sq.shape)
+    return (z_sq * valid).sum() / valid.sum().clamp_min(1)

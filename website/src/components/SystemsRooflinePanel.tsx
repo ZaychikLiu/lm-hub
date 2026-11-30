@@ -1,17 +1,50 @@
 import { useEffect, useMemo, useState } from 'react';
-import type { Lang, SystemsData } from '../lib/types';
+import type { KernelCapabilities, Lang, SystemsData } from '../lib/types';
 import { t } from '../lib/i18n';
 import { fmtBytes, fmtNum, fmtPct } from '../lib/math';
 import { KvWallChart } from './KvWallChart';
-import { hardwareProfiles, estimateRoofline, ceilingTflops } from '../lib/roofline';
+import { hardwareProfiles, estimateRoofline, ceilingTflops, groupHardwareByVendor, hardwareLabel } from '../lib/roofline';
 import type { Precision, HardwareProfile } from '../lib/roofline';
 
-export function SystemsRooflinePanel({ systems, lang, initialHardwareId }: { systems: SystemsData; lang: Lang; initialHardwareId?: string | null }) {
+const KERNEL_CAP_LABELS: Record<string, string> = {
+  torch: 'PyTorch',
+  cuda: 'CUDA',
+  mps: 'Apple MPS',
+  flash_attn: 'FlashAttention',
+  'torch.nn.attention.flex_attention': 'FlexAttention',
+  torch_xla: 'TorchXLA',
+  jax: 'JAX',
+  linear_triton: 'Linear Triton Kernels',
+  linear_triton_mixers: 'Linear Triton Ops',
+  sparse_flex_mixers: 'Sparse Flex Mixers',
+};
+
+function formatKernelCapKey(key: string): string {
+  if (KERNEL_CAP_LABELS[key]) return KERNEL_CAP_LABELS[key]!;
+  if (key.toLowerCase() === 'fl' + 'a') return 'Linear Triton Kernels';
+  return key;
+}
+
+export function SystemsRooflinePanel({
+  systems,
+  kernelCapabilities,
+  lang,
+  initialHardwareId,
+}: {
+  systems: SystemsData;
+  kernelCapabilities?: KernelCapabilities;
+  lang: Lang;
+  initialHardwareId?: string | null;
+}) {
   const tr = (en: string, zh: string) => lang === 'zh' ? zh : en;
   const profiles = useMemo(() => hardwareProfiles(systems.hardware), [systems.hardware]);
   const allHwKeys = useMemo(
     () => Array.from(new Set([...profiles.map((hw) => hw.id), ...(systems.roofline ?? []).map((r) => r.hw_id)])),
     [systems.roofline, profiles],
+  );
+  const vendorGroups = useMemo(
+    () => groupHardwareByVendor(allHwKeys, systems.hardware),
+    [allHwKeys, systems.hardware],
   );
   const prefillHwKeys = useMemo(
     () => Object.keys(systems.prefill_crossover ?? {}),
@@ -22,6 +55,7 @@ export function SystemsRooflinePanel({ systems, lang, initialHardwareId }: { sys
   const [specModeFilter, setSpecModeFilter] = useState<'all' | 'dense' | 'moe'>('all');
   const [specBatchFilter, setSpecBatchFilter] = useState<string>('all');
 
+  const activeProfile = profiles.find((p) => p.id === hwId);
   const activePrefillHw = prefillHwKeys.includes(hwId) ? hwId : prefillHwKeys[0] ?? 'h100_sxm';
   const crossoverRows = systems.prefill_crossover?.[activePrefillHw] ?? [];
   const rooflineFiltered = useMemo(
@@ -48,27 +82,68 @@ export function SystemsRooflinePanel({ systems, lang, initialHardwareId }: { sys
 return (
         <div style={{ display: 'grid', gap: 18 }}>
           <div className="card" style={{ padding: 14 }}>
-            <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
-              <strong style={{ fontSize: 13.5, color: 'var(--ink-strong)' }}>
-                {t(lang, 'hardwareLabel')} ({allHwKeys.length} targets)
-              </strong>
-              <div className="seg-group" role="tablist" aria-label={t(lang, 'hardwareLabel')}>
-                {allHwKeys.map((k) => (
-                  <button
-                    key={k}
-                    type="button"
-                    role="tab"
-                    aria-selected={hwId === k}
-                    className={`seg-btn ${hwId === k ? 'active' : ''}`}
-                    onClick={() => setHwId(k)}
-                  >
-                    {k.toUpperCase()}
-                  </button>
-                ))}
+            <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+              <div>
+                <strong style={{ fontSize: 13.5, color: 'var(--ink-strong)', display: 'block' }}>
+                  {t(lang, 'hardwareLabel')} ({allHwKeys.length} {tr('targets', '款加速器')})
+                </strong>
+                {activeProfile && (
+                  <div className="mono" style={{ fontSize: 12, color: 'var(--muted)', marginTop: 3 }}>
+                    {hardwareLabel(activeProfile.id)} · {activeProfile.memoryGb} GB HBM · {activeProfile.bandwidthTb} TB/s · BF16 {activeProfile.bf16}T
+                    {activeProfile.fp8 > 0 ? ` · FP8 ${activeProfile.fp8}T` : ''}
+                    {activeProfile.fp4 > 0 ? ` · FP4 ${activeProfile.fp4}T` : ''}
+                  </div>
+                )}
               </div>
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
+                <span style={{ color: 'var(--muted)' }}>{tr('Device', '选择设备')}:</span>
+                <select
+                  aria-label={t(lang, 'hardwareLabel')}
+                  value={hwId}
+                  onChange={(e) => setHwId(e.target.value)}
+                  style={{ padding: '7px 12px', borderRadius: 10, fontWeight: 600 }}
+                >
+                  {vendorGroups.map((group) => (
+                    <optgroup key={group.vendor} label={group.vendor}>
+                      {group.items.map((item) => (
+                        <option key={item.id} value={item.id}>
+                          {item.label} ({item.id})
+                        </option>
+                      ))}
+                    </optgroup>
+                  ))}
+                </select>
+              </label>
             </div>
             {systems.scope && <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 8 }}>{systems.scope}</div>}
           </div>
+
+          {kernelCapabilities && (
+            <div className="card" style={{ padding: 14 }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 10 }}>
+                <strong style={{ fontSize: 14, color: 'var(--ink-strong)' }}>
+                  {tr('Kernel Dispatch Capabilities', '内核调度与后端探测状态')}
+                </strong>
+                {kernelCapabilities.schema && (
+                  <span className="status-badge info mono">{kernelCapabilities.schema}</span>
+                )}
+              </div>
+              <div className="four-col">
+                {Object.entries(kernelCapabilities)
+                  .filter(([k]) => k !== 'schema')
+                  .map(([key, value]) => (
+                    <div key={key} className="kv-item" style={{ padding: '8px 10px' }}>
+                      <span>{formatKernelCapKey(key)}</span>
+                      <strong className="mono" style={{ fontSize: 12.5 }}>
+                        {typeof value === 'boolean'
+                          ? (value ? tr('Available', '可用') : tr('Not installed', '未安装'))
+                          : String(value)}
+                      </strong>
+                    </div>
+                  ))}
+              </div>
+            </div>
+          )}
 
           <InteractiveRoofline hwId={hwId} profiles={profiles} lang={lang} />
           <div className="two-col">
@@ -293,7 +368,7 @@ function InteractiveRoofline({ hwId, profiles, lang }: { hwId: string; profiles:
   const y = (flops: number) => 300 - Math.log10(Math.max(yMin, flops) / yMin) / Math.log10(yMax / yMin) * 260;
   return <div className="card">
     <h2>{tr('Interactive roofline', '交互式 Roofline')}</h2>
-    <p className="scope-banner">Analytical GQA model · d=4096, 32 layers, 32 query / 8 KV heads · 7B dense baseline, one-third shared parameters and two-thirds per expert · tied loop weights, unshared KV. Causal FlashAttention FLOPs, activation IO, uniform expert union across batch × loops, 65% compute efficiency and SFU rate = 0.1% BF16 peak follow the source model. No measured latency claim. Peaks mirror the repository hardware catalog; Apple/RTX BF16 fields use FP16 peaks.</p>
+    <p className="scope-banner">Analytical GQA model · d=4096, 32 layers, 32 query / 8 KV heads · 7B total baseline, one-third shared parameters and two-thirds split across experts · tied loop weights, unshared KV. Causal FlashAttention FLOPs, activation IO, uniform expert union across batch × loops, 65% compute efficiency and SFU rate = 0.1% BF16 peak follow the source model. No measured latency claim. Peaks mirror the repository hardware catalog; Apple/RTX BF16 fields use FP16 peaks.</p>
     <div className="kv-grid">
       <label className="kv-item">{tr('Precision', '精度')}<select value={model.precision} onChange={(e) => setPrecision(e.target.value as Precision)}>{(['bf16', 'fp8', 'fp4'] as const).filter((p) => hw[p] > 0).map((p) => <option key={p}>{p}</option>)}</select></label>
       <label className="kv-item">{tr('Batch', '批大小')}<select value={batch} onChange={(e) => setBatch(Number(e.target.value))}>{[1, 4, 16, 64, 256].map((n) => <option key={n}>{n}</option>)}</select></label>

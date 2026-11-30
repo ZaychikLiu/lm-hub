@@ -1,6 +1,6 @@
 import React, { useId } from 'react';
 import type { ConfigSummary } from '../lib/types';
-import { LINEAR_MIXERS } from '../lib/math';
+import { LINEAR_MIXERS, SPARSE_MIXERS } from '../lib/math';
 
 interface ArchDiagramProps {
   config: Partial<ConfigSummary>;
@@ -26,25 +26,23 @@ export const ArchDiagram: React.FC<ArchDiagramProps> = ({
   const ffn = config.ffn ?? 'swiglu';
   const residual = config.residual ?? 'prenorm';
   const memory = config.memory_aug ?? 'none';
+  const kvShare = config.kv_share_mode ?? 'none';
+  const every = config.hybrid_global_every ?? 0;
 
-  const hasHybridLayout = (config.hybrid_global_every ?? 0) > 0 || new Set(config.layer_mixers ?? []).size > 1;
+  const hasHybridLayout = every > 0 || new Set(config.layer_mixers ?? []).size > 1;
   const isLinear = !hasHybridLayout && family !== 'hybrid' && (family === 'linear' || LINEAR_MIXERS.has(mixer));
-  const isSparse =
-    family === 'sparse' ||
-    mixer === 'dsa' ||
-    mixer === 'qsa' ||
-    mixer === 'nsa' ||
-    mixer === 'seer' ||
-    mixer === 'moba' ||
-    mixer === 'hysparse2';
+  const isSparse = family === 'sparse' || SPARSE_MIXERS.has(mixer);
   const isHybrid =
     hasHybridLayout || family === 'hybrid' || mixer.startsWith('hybrid') || mixer === 'yoco' || mixer === 'yoco_pp';
   const isLooped = family === 'looped' || loopMode !== 'none';
   const isMoe = family === 'moe' || ffn === 'moe' || ffn === 'latent_moe';
   const isLatent = mixer === 'mla';
+  const isKvShared = kvShare !== 'none' || (config.kv_share_tail_layers ?? 0) > 0;
   const isMultiStream =
     family === 'residual' ||
     ['mudd', 'hc', 'mhc', 'mhc_lite', 'go_mhc', 'simple_hc', 'attnres', 'block_attnres', 'lr_attnres', 'mhar', 'msar'].includes(residual);
+
+  const hybridRatioLabel = every > 1 ? `${every - 1}:1 mix` : '3:1 mix';
 
   if (compact) {
     const vw = 280;
@@ -72,6 +70,11 @@ export const ArchDiagram: React.FC<ArchDiagramProps> = ({
               strokeWidth={1.1}
             />
           ))}
+          {isSparse && (
+            <text x={38} y={64} textAnchor="middle" fontSize={9} fill="var(--muted)" className="mono">
+              top-k
+            </text>
+          )}
         </g>
 
         <line x1={74} y1={34} x2={96} y2={34} stroke="var(--muted)" strokeWidth={1.3} markerEnd={`url(#${arrowId})`} />
@@ -92,7 +95,7 @@ export const ArchDiagram: React.FC<ArchDiagramProps> = ({
               />
             ))}
             <text x={125} y={64} textAnchor="middle" fontSize={9.5} fill="var(--muted)" className="mono">
-              state S_t
+              S_t · C={config.chunk_size ?? 16}
             </text>
           </g>
         ) : isHybrid ? (
@@ -111,7 +114,7 @@ export const ArchDiagram: React.FC<ArchDiagramProps> = ({
               />
             ))}
             <text x={130} y={64} textAnchor="middle" fontSize={9.5} fill="var(--muted)" className="mono">
-              3:1 mix
+              {hybridRatioLabel}
             </text>
           </g>
         ) : isLatent ? (
@@ -126,7 +129,7 @@ export const ArchDiagram: React.FC<ArchDiagramProps> = ({
             <rect x={102} y={18} width={48} height={32} rx={8} fill="var(--purple-soft)" stroke="var(--purple)" strokeWidth={1.4} />
             <path d="M 150 28 C 166 10, 92 10, 106 20" fill="none" stroke="var(--purple)" strokeWidth={1.3} strokeDasharray="3 2" className="arch-flow" />
             <text x={126} y={38} textAnchor="middle" fontSize={10} fontWeight={650} fill="var(--ink-strong)" className="mono">
-              r×core
+              {config.loop_repeats ?? 2}×core
             </text>
           </g>
         ) : (
@@ -135,6 +138,11 @@ export const ArchDiagram: React.FC<ArchDiagramProps> = ({
             <text x={127} y={38} textAnchor="middle" fontSize={10} fontWeight={650} fill="var(--ink-strong)" className="mono">
               {trunc(mixer, 7)}
             </text>
+            {isKvShared && (
+              <text x={127} y={64} textAnchor="middle" fontSize={9} fill="var(--sage)" className="mono">
+                {kvShare !== 'none' ? kvShare.toUpperCase() : 'kv-share'}
+              </text>
+            )}
           </g>
         )}
 
@@ -161,7 +169,7 @@ export const ArchDiagram: React.FC<ArchDiagramProps> = ({
           )}
           {!isMoe && (
             <text x={230} y={37} textAnchor="middle" fontSize={10} fill="var(--ink-strong)" className="mono">
-              {memory !== 'none' ? `+${trunc(memory, 7)}` : trunc(ffn, 9)}
+              {memory !== 'none' ? `+${trunc(memory, 7)}` : config.bitnet_ternary ? '1.58b FFN' : trunc(ffn, 9)}
             </text>
           )}
         </g>
@@ -169,19 +177,25 @@ export const ArchDiagram: React.FC<ArchDiagramProps> = ({
         {isMultiStream && (
           <path d="M 35 16 Q 140 2 230 16" fill="none" stroke="var(--purple)" strokeDasharray="4 3" strokeWidth={1.2} />
         )}
+        {isKvShared && (
+          <path d="M 108 16 Q 130 4 152 16" fill="none" stroke="var(--sage)" strokeDasharray="2 2" strokeWidth={1.2} />
+        )}
       </svg>
     );
   }
 
   const w = 500;
-  const h = 122;
+  const h = 126;
   const stages = [
     { label: 'Embed + PE', sub: `${config.pe ?? 'rope'} · ${config.norm ?? 'rmsnorm'}` },
-    { label: isLinear ? 'State Mixer' : isHybrid ? 'Hybrid Mixer' : 'Mixer', sub: `${mixer} (H=${config.n_heads ?? 12})` },
+    {
+      label: isLinear ? 'State Mixer' : isHybrid ? `Hybrid (${hybridRatioLabel})` : isSparse ? 'Sparse Mixer' : 'Mixer',
+      sub: isLinear ? `${mixer} (C=${config.chunk_size ?? 16})` : isKvShared ? `${mixer} · ${kvShare !== 'none' ? kvShare.toUpperCase() : 'share'}` : `${mixer} (H=${config.n_heads ?? 12})`,
+    },
     { label: 'Residual', sub: residual },
     {
       label: isMoe ? `MoE ${config.moe_top_k ?? 2}/${config.moe_num_experts ?? 8}` : 'FFN / Depth',
-      sub: isLooped ? `loop:${loopMode}` : ffn,
+      sub: isLooped ? `loop:${loopMode}` : config.bitnet_ternary ? `${ffn} · 1.58b` : ffn,
     },
   ];
 
@@ -208,11 +222,11 @@ export const ArchDiagram: React.FC<ArchDiagramProps> = ({
               stroke={idx === 1 ? accent : 'var(--line-cool)'}
               strokeWidth={idx === 1 ? 1.8 : 1.2}
             />
-            <text x={x + boxW / 2} y={48} textAnchor="middle" fontSize={12.5} fontWeight={650} fill="var(--ink-strong)">
+            <text x={x + boxW / 2} y={48} textAnchor="middle" fontSize={12} fontWeight={650} fill="var(--ink-strong)">
               {st.label}
             </text>
-            <text x={x + boxW / 2} y={66} textAnchor="middle" fontSize={11} fill="var(--muted)" className="mono">
-              {trunc(st.sub, 14)}
+            <text x={x + boxW / 2} y={66} textAnchor="middle" fontSize={10.5} fill="var(--muted)" className="mono">
+              {trunc(st.sub, 15)}
             </text>
             {idx < stages.length - 1 && (
               <line
@@ -238,8 +252,11 @@ export const ArchDiagram: React.FC<ArchDiagramProps> = ({
         className={isLooped ? 'arch-flow' : undefined}
         markerEnd={isLooped ? `url(#${arrowId})` : undefined}
       />
-      <text x={250} y={106} textAnchor="middle" fontSize={11.5} fill="var(--muted)" className="mono">
-        L={config.n_layers ?? 12} · d={config.d_model ?? 768} · mem={memory} · active={mixer}
+      <text x={250} y={108} textAnchor="middle" fontSize={11} fill="var(--muted)" className="mono">
+        L={config.n_layers ?? 12} · d={config.d_model ?? 768} · mem={memory}
+        {isLinear ? ` · C=${config.chunk_size ?? 16}` : ''}
+        {isKvShared ? ` · kv=${kvShare !== 'none' ? kvShare : `tail:${config.kv_share_tail_layers}`}` : ''}
+        {every > 0 ? ` · ${every - 1}:1 ${config.hybrid_global_mixer ?? 'gqa'}` : ''}
       </text>
     </svg>
   );

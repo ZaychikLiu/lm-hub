@@ -5,15 +5,15 @@ description: 优化器、精度与训练目标 reference mechanisms, interfaces,
 
 优化器、精度和训练目标独立于架构。比较机制时应同时记录三者。公开接口位于 `lmhub/optim/optimizers.py`、`optim/precision.py`、`rl/algorithms.py` 和 `dlm/diffusion.py`。[比较优化器](https://zaychikliu.github.io/lm-hub/#ablations?suite=optimizer_comparison)。
 
-## 24 个优化器选项
+## 28 个优化器选项
 
 `build_optimizer(model, name, lr, weight_decay, group_mode)` 分发下列 `SUPPORTED_OPTIMIZERS`。这些名称指当前实现与混合组合，不表示已复现各论文的完整训练配方。
 
 | 系列 | 注册名称 |
 |---|---|
 | 自适应与符号更新 | `adamw`, `cautious_adamw`, `ademamix`, `lion`, `schedule_free`, `adam_atan2` |
-| 极分解与矩阵更新 | `muon_hybrid`, `normuon_hybrid`, `cautious_muon`, `muon_clip`, `contra_soft_muon`, `transport_muon`, `muonr_hybrid`, `polar_adamw`, `anvil_hybrid`, `streaming_muon` |
-| 预条件与低秩 | `soap_hybrid`, `dion_hybrid`, `mars_hybrid`, `sso_hybrid`, `galore_hybrid` |
+| 极分解与矩阵更新 | `muon_hybrid`, `normuon_hybrid`, `cautious_muon`, `muon_clip`, `contra_soft_muon`, `transport_muon`, `muonr_hybrid`, `polar_adamw`, `polar_express_hybrid`, `newton_muon`, `anvil_hybrid`, `streaming_muon` |
+| 预条件、Kronecker 与低秩 | `soap_hybrid`, `dion_hybrid`, `mars_hybrid`, `sso_hybrid`, `galore_hybrid`, `psgd_kron`, `shampoo_hybrid` |
 | 约束与谱更新 | `hyperball_hybrid`, `scion_hybrid`, `echelon_hybrid` |
 
 ```text

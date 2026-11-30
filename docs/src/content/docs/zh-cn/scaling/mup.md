@@ -7,4 +7,4 @@ description: 验证 Standard Parameterization (SP) 与 μP 在宽度缩放时的
 python3 -m lmhub mup-check --preset dense_gqa
 ```
 
-`run_coordinate_check()` 在 `128 → 1024` 宽度梯度上记录隐层 `act_rms`、更新步幅 `delta_h_rms` 与输出 `logit_rms` 随对数宽度的斜率（理想 μP 迁移斜率接近于 `0`）。
+`run_coordinate_check()` 在 `128 → 1024` 宽度梯度上记录隐层 `act_rms`、更新步幅 `delta_h_rms` 与输出 `logit_rms` 随对数宽度的斜率（理想 μP 迁移斜率接近于 `0`）。`apply_completep_scaling()` 与 `verify_hp_transfer_grid()` 进一步扩展宽度与深度联合迁移（`alpha_depth`），并在缩放时保持 `talking_heads` 等 `gate_1d` 参数的单位阵初始化。

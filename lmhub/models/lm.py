@@ -7,13 +7,13 @@ import torch
 from torch import Tensor, nn
 import torch.nn.functional as F
 
-from ..losses import apply_softcap, compute_lm_loss
+from ..losses import apply_softcap, compute_lm_loss, output_z_loss
 from .config import LMConfig
 from .norms import build_norm
 from .mixers.hybrid import build_mixer
 from .macro.residual import (HyperConnectionRouter, AttnResAggregator,
                              DepthResidualAggregator, ResidualUpdate, HC_MODES, DEPTH_MODES)
-from .macro.moe import build_ffn, MoEFFN
+from .macro.moe import build_ffn, DenseFFN, MoEFFN
 from .macro.memory import (EngramMemory, MemoryAttentionValueAug, XGramMemory,
                            ProductKeyMemory, PLEStemMemory, CartridgePrefix, OverEmbeddingMemory)
 from .mixers.modifiers import CanonABCD, CopyPasteLMHead
@@ -33,6 +33,13 @@ class _Sparse24(nn.Module):
         mask = torch.zeros_like(padded).scatter(-1, chosen, 1)
         sparse = (padded * mask).reshape(weight.shape[0], -1)[:, :width]
         return weight + (sparse - weight).detach()
+
+
+class _BitNet158Weight(nn.Module):
+    def forward(self, weight: Tensor) -> Tensor:
+        scale = weight.float().abs().mean().clamp_min(1e-5)
+        w_q = ((weight.float() / scale).round().clamp(-1.0, 1.0) * scale).to(weight.dtype)
+        return weight + (w_q - weight).detach()
 
 
 class ModularBlock(nn.Module):
@@ -58,6 +65,11 @@ class ModularBlock(nn.Module):
         self.residual_update = ResidualUpdate(update_config) if not (self.hc or self.attnres) else None
         self.canon = nn.ModuleList(CanonABCD(config.d_model, config.conv_kernel_size) for _ in range(4)) if config.canon_abcd else None
         self.x0_lambdas = nn.Parameter(torch.zeros(2)) if config.use_resid_x0_lambdas else None
+        if getattr(config, "use_layer_scalar", False):
+            self.layer_scalar = nn.Parameter(torch.ones(()))
+            self.layer_scalar._lmhub_role = "gate_1d"
+        else:
+            self.register_parameter("layer_scalar", None)
         sig_params = inspect.signature(self.mixer.forward).parameters
         self.mixer_keywords = frozenset(sig_params)
         self.mixer_var_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
@@ -155,7 +167,73 @@ class ModularBlock(nn.Module):
                 x = self.residual_update(self.alpha * x, out, bridge=bridge)
                 if self.config.residual in ("postnorm", "deepnorm"):
                     x = norm(x)
+        if self.layer_scalar is not None:
+            x = x * self.layer_scalar.to(x.dtype)
         return x, aux, extras
+
+
+class _SequentialMTPStage(nn.Module):
+    """Single DeepSeek-V3 style sequential MTP block."""
+
+    def __init__(self, config: LMConfig):
+        super().__init__()
+        self.hidden_norm = build_norm("rmsnorm", config.d_model, config.norm_eps)
+        self.embed_norm = build_norm("rmsnorm", config.d_model, config.norm_eps)
+        self.proj = nn.Linear(2 * config.d_model, config.d_model, bias=False)
+        self.ffn_norm = build_norm("rmsnorm", config.d_model, config.norm_eps)
+        self.ffn = DenseFFN(config.with_updates(ffn="swiglu"))
+
+    def forward(self, hidden: Tensor, token_embeds: Tensor) -> Tensor:
+        combined = torch.cat((self.hidden_norm(hidden), self.embed_norm(token_embeds)), dim=-1)
+        h = self.proj(combined)
+        ffn_out, _ = self.ffn(self.ffn_norm(h))
+        return h + ffn_out
+
+
+class SequentialMTPModule(nn.Module):
+    """Chained DeepSeek-V3 Multi-Token Prediction stages sharing token_embedding & lm_head."""
+
+    def __init__(self, config: LMConfig):
+        super().__init__()
+        self.config = config
+        self.stages = nn.ModuleList(
+            _SequentialMTPStage(config) for _ in range(int(config.use_mtp_heads))
+        )
+
+    def forward(
+        self,
+        hidden: Tensor,
+        targets: Tensor,
+        token_embedding: nn.Embedding,
+        final_norm: nn.Module,
+        lm_head: nn.Linear,
+    ) -> list[Tensor]:
+        losses: list[Tensor] = []
+        h = hidden
+        seq_len = targets.shape[1]
+        for offset, stage in enumerate(self.stages, 1):
+            if offset >= seq_len:
+                break
+            step_tokens = targets[:, offset - 1 : seq_len - 1]
+            valid_tok = step_tokens.ne(-100)
+            safe_tok = torch.where(valid_tok, step_tokens, 0)
+            tok_emb = token_embedding(safe_tok).to(h.dtype) * valid_tok.unsqueeze(-1).to(h.dtype)
+            h = stage(h[:, :-1], tok_emb)
+            future = targets[:, offset:]
+            logits = apply_softcap(
+                lm_head(final_norm(h)),
+                self.config.logit_softcap,
+                self.config.softcap_mode,
+            ).float()
+            loss = compute_lm_loss(
+                logits.reshape(-1, self.config.vocab_size),
+                future.reshape(-1),
+                mode=self.config.lm_loss_mode,
+                alpha=self.config.lm_loss_alpha,
+                reduction="sum",
+            ) / future.ne(-100).sum().clamp_min(1)
+            losses.append(loss)
+        return losses
 
 
 class ModularLM(nn.Module):
@@ -203,8 +281,16 @@ class ModularLM(nn.Module):
         self.copy_head = CopyPasteLMHead(config.d_model, config.vocab_size) if config.use_cplm_head else None
         if self.copy_head is not None:
             self.copy_head.lm_head = self.lm_head
-        self.mtp_heads = nn.ModuleList(nn.Linear(config.d_model, config.vocab_size, bias=False)
-                                       for _ in range(config.use_mtp_heads))
+        n_mtp = int(config.use_mtp_heads)
+        if n_mtp > 0 and getattr(config, "mtp_mode", "parallel_linear") == "sequential_block":
+            self.mtp_heads = nn.ModuleList()
+            self.mtp_module = SequentialMTPModule(config)
+        else:
+            self.mtp_heads = nn.ModuleList(
+                nn.Linear(config.d_model, config.vocab_size, bias=False)
+                for _ in range(n_mtp)
+            )
+            self.mtp_module = None
         self.smear_gate = nn.Parameter(torch.zeros(config.d_model)) if config.use_smear else None
         self.backout = nn.Parameter(torch.zeros(config.d_model)) if config.use_backout else None
         self.sps_token = nn.Parameter(torch.zeros(config.d_model)) if config.use_sps_stream else None
@@ -213,12 +299,20 @@ class ModularLM(nn.Module):
                 for name, module in block.named_modules():
                     if isinstance(module, nn.Linear) and name.rsplit(".", 1)[-1] in ("out_proj", "o_proj", "w_down", "down_proj"):
                         nn.init.zeros_(module.weight)
-        if config.weight_sparsity_2_4:
+        use_sparse_2_4 = bool(config.weight_sparsity_2_4)
+        use_bitnet = bool(getattr(config, "bitnet_ternary", False))
+        if use_sparse_2_4 or use_bitnet:
             from torch.nn.utils import parametrize
             matrix_ids = {id(p) for p in self.parameter_groups_by_role()["matrix_muon"]}
-            for module in list(self.modules()):
-                if isinstance(module, nn.Linear) and id(module.weight) in matrix_ids:
+            target_linears = [
+                module for module in self.modules()
+                if isinstance(module, nn.Linear) and id(module.weight) in matrix_ids
+            ]
+            for module in target_linears:
+                if use_sparse_2_4:
                     parametrize.register_parametrization(module, "weight", _Sparse24())
+                if use_bitnet:
+                    parametrize.register_parametrization(module, "weight", _BitNet158Weight())
 
     def set_step(self, step: int) -> None:
         for module in self.modules():
@@ -235,7 +329,7 @@ class ModularLM(nn.Module):
             x = x.unsqueeze(-2).expand(*x.shape[:-1], self.config.hc_streams, x.shape[-1])
         sources = [embedded]
         aux = embedded.new_zeros((), dtype=torch.float32)
-        shared_kv = v0 = None
+        shared_kv = v0 = cla_kv = ced_kv = tail_kv = None
         index_cache = mirror_h = None
         layer_bridges: dict[int, Tensor] = dict(initial_bridges or {})
         loop_kv: dict[int, Any] = {}
@@ -286,6 +380,7 @@ class ModularLM(nn.Module):
                             return type(value)(detach(v) for v in value)
                         return value
                     loop_kv, shared_kv, v0 = detach(loop_kv), detach(shared_kv), detach(v0)
+                    cla_kv, ced_kv, tail_kv = detach(cla_kv), detach(ced_kv), detach(tail_kv)
                     index_cache, layer_bridges = detach(index_cache), detach(layer_bridges)
                     mirror_h, midpoint, cumulative = detach(mirror_h), detach(midpoint), detach(cumulative)
                     active = active.detach()
@@ -322,9 +417,12 @@ class ModularLM(nn.Module):
                     prediction = prediction + (pred_delta.unsqueeze(-2) if hc else pred_delta)
                     if block.attnres:
                         prediction_sources = [source + pred_delta for source in prediction_sources]
-                if (not self.config.loop_share_global_kv or block.mixer_type == "swa") and not (
-                    block.mixer_type in ("yoco", "yoco_pp") and layer_idx >= self.config.n_layers // 2):
-                    shared_kv = None
+                if self.config.loop_mode != "none":
+                    if (not self.config.loop_share_global_kv or block.mixer_type in ("swa", "chunk_attn")) and not (
+                        block.mixer_type in ("yoco", "yoco_pp") and layer_idx >= max(1, self.config.n_layers // 2)):
+                        shared_kv = None
+                    if not (self.config.loop_mode == "plt" or self.config.loop_share_global_kv):
+                        loop_kv.clear()
                 previous_step = step
             cross = block.mixer_type in ("yoco", "yoco_pp") and layer_idx >= self.config.n_layers // 2
             active_mask = active.squeeze(-1) if self.config.loop_mode == "mor" else None
@@ -350,10 +448,18 @@ class ModularLM(nn.Module):
                     if block.attnres:
                         prediction_sources = [source + pred_addition for source in prediction_sources]
             cache = shared_kv if cross or block.mixer_type == "hysparse2" else None
-            if (self.config.loop_mode == "plt" or self.config.loop_share_global_kv) and step > 0 and block.mixer_type not in ("swa", "yoco", "yoco_pp"):
+            if (self.config.loop_mode == "plt" or self.config.loop_share_global_kv) and step > 0 and block.mixer_type not in ("swa", "chunk_attn", "yoco", "yoco_pp"):
                 cache = loop_kv.get(layer_idx, cache)
             if block.mixer_type == "kv_mirror" and mirror_h is not None:
                 cache = {"kv_mirror_h": mirror_h}
+            tail_layers = getattr(self.config, "kv_share_tail_layers", 0)
+            if cache is None and getattr(block.mixer, "is_shared_kv_consumer", False):
+                if self.config.kv_share_mode == "cla" and layer_idx % 2 == 1 and layer_idx > 0:
+                    cache = cla_kv
+                elif self.config.kv_share_mode == "ced" and layer_idx >= max(1, len(self.blocks) // 2):
+                    cache = ced_kv
+                elif tail_layers > 0 and layer_idx >= max(1, len(self.blocks) - tail_layers):
+                    cache = tail_kv
             bridge = layer_bridges.get(self.config.n_layers - 1 - layer_idx)
             x, loss, extra = block(x, token_ids=ids, shared_kv=cache,
                                   v0=v0, v_aug=v_aug, exec_mode=exec_mode, step=step,
@@ -371,7 +477,7 @@ class ModularLM(nn.Module):
                 mirror_h = extra.get("kv_mirror_h", extra.get("mirror_h", before_block.mean(-2) if hc else before_block))
             if "full_kv" in extra:
                 shared_kv = {"full_kv": extra["full_kv"]}
-            if block.mixer_type != "swa":
+            if block.mixer_type not in ("swa", "chunk_attn"):
                 loop_kv[layer_idx] = {"full_kv": extra["full_kv"]} if "full_kv" in extra else extra.get("kv")
             if prediction is not None:
                 # Prediction branches only consume owned snapshots; their cache is discarded.
@@ -383,8 +489,9 @@ class ModularLM(nn.Module):
                     if isinstance(value, tuple):
                         return tuple(snapshot(v) for v in value)
                     return value
+                pred_kv = loop_kv.get(layer_idx)
                 prediction, pred_loss, _ = block(prediction, token_ids=ids,
-                    shared_kv=snapshot(loop_kv.get(layer_idx)), v0=v0, v_aug=v_aug,
+                    shared_kv=snapshot(cache if pred_kv is None else pred_kv), v0=v0, v_aug=v_aug,
                     exec_mode=exec_mode, sources=prediction_sources, step=step, embedded=embedded, active_mask=active_mask)
                 if active_mask is not None:
                     pred_mask = active_mask.unsqueeze(-1).unsqueeze(-1) if hc else active_mask.unsqueeze(-1)
@@ -399,6 +506,12 @@ class ModularLM(nn.Module):
             aux = aux + loss
             if block.mixer_type in ("yoco", "yoco_pp") and not cross and "kv" in extra:
                 shared_kv = extra["kv"]
+            if self.config.kv_share_mode == "cla" and layer_idx % 2 == 0:
+                cla_kv = extra.get("kv")
+            if self.config.kv_share_mode == "ced" and layer_idx == max(1, len(self.blocks) // 2) - 1:
+                ced_kv = extra.get("kv")
+            if tail_layers > 0 and layer_idx == max(1, len(self.blocks) - tail_layers) - 1:
+                tail_kv = extra.get("kv")
             if v0 is None and self.config.residual == "value_residual":
                 v0 = extra.get("v")
             if isinstance(extra.get("final_state"), Tensor):
@@ -517,11 +630,8 @@ class ModularLM(nn.Module):
             result["hidden_absmax_to_rms"] = max(output["hidden_absmax_to_rms"] for output in outputs)
         return result
 
-    def forward(self, input_ids: Tensor, targets: Tensor | None = None, *,
-                exec_mode: str | None = None, collect_telemetry: bool = False,
-                cu_seqlens: Tensor | None = None) -> dict[str, Any]:
-        if cu_seqlens is not None:
-            return self._packed_forward(input_ids, targets, cu_seqlens, exec_mode, collect_telemetry)
+    def _encode(self, input_ids: Tensor, exec_mode: str | None = None,
+                collect_telemetry: bool = False) -> tuple[Tensor, dict[str, Any]]:
         embedded = self.token_embedding(input_ids)
         if self.smear_gate is not None:
             shifted = F.pad(embedded[:, :-1], (0, 0, 1, 0))
@@ -556,6 +666,62 @@ class ModularLM(nn.Module):
         else:
             result = self._stack(embedded, input_ids, v_aug, exec_mode, collect_telemetry)
             hidden = result["hidden"]
+        return hidden, result
+
+    @torch.no_grad()
+    def draft_mtp(self, input_ids: Tensor, num_drafts: int | None = None) -> tuple[Tensor, Tensor]:
+        """Draft greedy speculative tokens and logits using parallel or sequential MTP."""
+        if input_ids.ndim != 2 or input_ids.shape[1] < 1:
+            raise ValueError("draft_mtp requires nonempty [batch, seq_len] input_ids")
+        max_heads = int(self.config.use_mtp_heads)
+        if max_heads < 1:
+            raise ValueError("draft_mtp requires use_mtp_heads > 0")
+        n_drafts = max_heads if num_drafts is None else int(num_drafts)
+        if not 1 <= n_drafts <= max_heads:
+            raise ValueError(f"num_drafts must lie in [1, {max_heads}]")
+        was_training = self.training
+        self.eval()
+        try:
+            hidden, result = self._encode(input_ids)
+            last_hidden = result["exits"][-1] if self.config.loop_mode == "ouro" else hidden
+            main_logits = self._logits(last_hidden, input_ids)
+            h = last_hidden[:, -1:]
+            next_tok = main_logits[:, -1].argmax(dim=-1)
+            tokens: list[Tensor] = []
+            logits_list: list[Tensor] = []
+            if self.mtp_module is not None:
+                for stage in self.mtp_module.stages[:n_drafts]:
+                    tok_emb = self.token_embedding(next_tok.unsqueeze(1)).to(h.dtype)
+                    h = stage(h, tok_emb)
+                    logits_i = apply_softcap(
+                        self.lm_head(self.final_norm(h[:, 0])),
+                        self.config.logit_softcap,
+                        self.config.softcap_mode,
+                    )
+                    next_tok = logits_i.argmax(dim=-1)
+                    tokens.append(next_tok)
+                    logits_list.append(logits_i)
+            else:
+                normed_h = self.final_norm(h[:, 0])
+                for head in list(self.mtp_heads)[:n_drafts]:
+                    logits_i = apply_softcap(
+                        head(normed_h),
+                        self.config.logit_softcap,
+                        self.config.softcap_mode,
+                    )
+                    next_tok = logits_i.argmax(dim=-1)
+                    tokens.append(next_tok)
+                    logits_list.append(logits_i)
+            return torch.stack(tokens, dim=1), torch.stack(logits_list, dim=1)
+        finally:
+            self.train(was_training)
+
+    def forward(self, input_ids: Tensor, targets: Tensor | None = None, *,
+                exec_mode: str | None = None, collect_telemetry: bool = False,
+                cu_seqlens: Tensor | None = None) -> dict[str, Any]:
+        if cu_seqlens is not None:
+            return self._packed_forward(input_ids, targets, cu_seqlens, exec_mode, collect_telemetry)
+        hidden, result = self._encode(input_ids, exec_mode=exec_mode, collect_telemetry=collect_telemetry)
         exit_logits = [self._logits(h, input_ids) for h in result["exits"]] if self.config.loop_mode == "ouro" else []
         logits = exit_logits[-1] if exit_logits else self._logits(hidden, input_ids)
         ce_loss = None
@@ -578,12 +744,20 @@ class ModularLM(nn.Module):
                 losses = compute_lm_loss(logits.float().reshape(-1, self.config.vocab_size),
                                          targets.reshape(-1), mode=self.config.lm_loss_mode, alpha=self.config.lm_loss_alpha, reduction="sum")
                 ce_loss = losses / targets.ne(-100).sum().clamp_min(1)
-            for offset, head in enumerate(self.mtp_heads, 1):
-                if offset < hidden.shape[1]:
-                    future = targets[:, offset:]
-                    mtp_logits = head(self.final_norm(hidden[:, :-offset])).float()
-                    aux = aux + (self.config.mtp_loss_weight / len(self.mtp_heads)) * compute_lm_loss(mtp_logits.reshape(-1, self.config.vocab_size),
-                        future.reshape(-1), mode=self.config.lm_loss_mode, alpha=self.config.lm_loss_alpha, reduction="sum") / future.ne(-100).sum().clamp_min(1)
+            if self.mtp_module is not None:
+                mtp_losses = self.mtp_module(hidden, targets, self.token_embedding, self.final_norm, self.lm_head)
+                if mtp_losses:
+                    aux = aux + (self.config.mtp_loss_weight / len(mtp_losses)) * sum(mtp_losses)
+            else:
+                for offset, head in enumerate(self.mtp_heads, 1):
+                    if offset < hidden.shape[1]:
+                        future = targets[:, offset:]
+                        mtp_logits = head(self.final_norm(hidden[:, :-offset])).float()
+                        aux = aux + (self.config.mtp_loss_weight / len(self.mtp_heads)) * compute_lm_loss(mtp_logits.reshape(-1, self.config.vocab_size),
+                            future.reshape(-1), mode=self.config.lm_loss_mode, alpha=self.config.lm_loss_alpha, reduction="sum") / future.ne(-100).sum().clamp_min(1)
+            z_coef = float(getattr(self.config, "lm_z_loss_coef", 0.0))
+            if z_coef > 0:
+                aux = aux + z_coef * output_z_loss(logits, targets)
         output = {"logits": logits, "loss": ce_loss + aux if ce_loss is not None else None,
                   "ce_loss": ce_loss, "token_ce_loss": token_ce_loss,
                   "aux_loss": aux, "telemetry": result["telemetry"],

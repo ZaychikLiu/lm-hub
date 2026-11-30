@@ -1,6 +1,8 @@
 """Internal health diagnostics; unavailable observations are reported as None."""
 from __future__ import annotations
+from collections import deque
 import math
+import statistics
 from typing import Any
 import torch
 from torch import Tensor
@@ -356,3 +358,285 @@ def stable_distill_ce_loss(student_logits: Tensor, teacher_logits: Tensor) -> Te
     if student_logits.device != teacher_logits.device:
         raise ValueError("Student and teacher must share a device")
     return _StableDistillCE.apply(student_logits, teacher_logits)
+
+
+def _mad_zscore(history: deque[float], value: float) -> float | None:
+    if len(history) < 3 or not math.isfinite(value):
+        return None
+    med = statistics.median(history)
+    mad = statistics.median(abs(x - med) for x in history)
+    scale = max(1.4826 * mad, abs(med) * 1e-4, 1e-8)
+    return (value - med) / scale
+
+
+def _role_groups(model) -> dict[str, list[Tensor]]:
+    if hasattr(model, "parameter_groups_by_role"):
+        return {k: list(v) for k, v in model.parameter_groups_by_role().items() if v}
+    groups: dict[str, list[Tensor]] = {}
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        if "lm_head" in name:
+            role = "lm_head"
+        elif "embed" in name:
+            role = "embedding"
+        elif "norm" in name:
+            role = "norm_1d"
+        elif "router" in name or "gate" in name:
+            role = "router" if p.ndim == 2 else "gate_1d"
+        elif p.ndim == 2:
+            role = "matrix_muon"
+        else:
+            role = "norm_1d"
+        groups.setdefault(role, []).append(p)
+    return groups
+
+
+class SpikeForensicsTracker:
+    """Rolling EMA/MAD spike detector and per-role root-cause classifier.
+
+    Tracks per-role ``w_rms``, ``g_rms``, and ``gw_prod = mean(w * g)`` to distinguish
+    ``nonfinite_corruption``, ``attention_logit_explosion``,
+    ``activation_outlier_cascade``, ``benign_wd_end_of_training_grad_rise``,
+    and ``bad_batch_data_outlier``.
+    """
+
+    def __init__(
+        self,
+        *,
+        window_size: int = 50,
+        ema_beta: float = 0.9,
+        mad_z_thresh: float = 5.0,
+        min_history: int = 5,
+        attn_logit_thresh: float = 80.0,
+        absmax_thresh: float = 50.0,
+    ):
+        if isinstance(window_size, bool) or window_size < 3:
+            raise ValueError("window_size must be an integer >= 3")
+        if isinstance(min_history, bool) or min_history < 3:
+            raise ValueError("min_history must be an integer >= 3")
+        if not math.isfinite(ema_beta) or not 0.0 <= ema_beta < 1.0:
+            raise ValueError("ema_beta must lie in [0, 1)")
+        if not math.isfinite(mad_z_thresh) or mad_z_thresh <= 0:
+            raise ValueError("mad_z_thresh must be positive")
+        self.window_size = window_size
+        self.ema_beta = ema_beta
+        self.mad_z_thresh = mad_z_thresh
+        self.min_history = min_history
+        self.attn_logit_thresh = attn_logit_thresh
+        self.absmax_thresh = absmax_thresh
+        self._loss_hist: deque[float] = deque(maxlen=window_size)
+        self._grad_hist: deque[float] = deque(maxlen=window_size)
+        self._attn_hist: deque[float] = deque(maxlen=window_size)
+        self._absmax_hist: deque[float] = deque(maxlen=window_size)
+        self._loss_ema: float | None = None
+        self._grad_ema: float | None = None
+        self._max_lr_seen: float | None = None
+        self._initial_role_w_rms: dict[str, float] = {}
+
+    @torch.no_grad()
+    def observe_step(
+        self,
+        model,
+        step: int,
+        loss: float | Tensor,
+        *,
+        outputs: dict[str, Any] | None = None,
+        lr: float | None = None,
+        max_lr: float | None = None,
+        max_attn_logit: float | None = None,
+        absmax_to_rms: float | None = None,
+    ) -> dict[str, Any]:
+        loss_val = float(loss.detach()) if isinstance(loss, Tensor) else float(loss)
+        observations = _observations(outputs) if outputs is not None else {}
+        if max_attn_logit is None:
+            max_attn_logit = _reduce(observations, ("max_attn_logit", "max_attn_logits", "attn_logit_max", "max_logit"))
+        if absmax_to_rms is None:
+            absmax_to_rms = _reduce(observations, ("absmax_to_rms", "hidden_absmax_to_rms"))
+        if absmax_to_rms is None and outputs is not None:
+            hidden = _values(observations, "hidden_states", "hidden", "last_hidden_state", "logits")
+            if hidden is not None:
+                rms = float(hidden.square().mean().sqrt())
+                absmax_to_rms = float(hidden.abs().max()) / max(rms, 1e-30)
+
+        nonfinite = not math.isfinite(loss_val)
+        if max_attn_logit is not None and not math.isfinite(max_attn_logit):
+            nonfinite = True
+        if absmax_to_rms is not None and not math.isfinite(absmax_to_rms):
+            nonfinite = True
+
+        roles = _role_groups(model)
+        per_role: dict[str, dict[str, float | int | None]] = {}
+        total_grad_sq = 0.0
+        for role, params in roles.items():
+            w_sq = 0.0
+            g_sq = 0.0
+            gw_sum = 0.0
+            numel = 0
+            has_grad = False
+            for p in params:
+                pf = p.detach().float()
+                if not bool(torch.isfinite(pf).all()):
+                    nonfinite = True
+                w_sq += float(pf.square().sum())
+                numel += pf.numel()
+                if p.grad is not None:
+                    has_grad = True
+                    g = p.grad.detach()
+                    if g.is_sparse:
+                        g = g.coalesce().values()
+                        gf = g.float()
+                        if not bool(torch.isfinite(gf).all()):
+                            nonfinite = True
+                        g_sq += float(gf.square().sum())
+                    else:
+                        gf = g.float()
+                        if not bool(torch.isfinite(gf).all()):
+                            nonfinite = True
+                        g_sq += float(gf.square().sum())
+                        gw_sum += float((pf * gf).sum())
+            total_grad_sq += g_sq
+            w_rms = math.sqrt(w_sq / max(1, numel)) if numel else 0.0
+            g_rms = math.sqrt(g_sq / max(1, numel)) if (has_grad and numel) else None
+            gw_prod = (gw_sum / max(1, numel)) if has_grad and numel else None
+            if role not in self._initial_role_w_rms and math.isfinite(w_rms):
+                self._initial_role_w_rms[role] = w_rms
+            per_role[role] = {
+                "w_rms": w_rms,
+                "g_rms": g_rms,
+                "gw_prod": gw_prod,
+                "numel": numel,
+            }
+
+        grad_norm = math.sqrt(total_grad_sq) if math.isfinite(total_grad_sq) else float("nan")
+        if not math.isfinite(grad_norm):
+            nonfinite = True
+
+        if lr is not None and math.isfinite(lr) and lr > 0:
+            self._max_lr_seen = lr if self._max_lr_seen is None else max(self._max_lr_seen, lr)
+        ref_max_lr = max_lr if max_lr is not None else self._max_lr_seen
+
+        loss_z = _mad_zscore(self._loss_hist, loss_val) if len(self._loss_hist) >= self.min_history else None
+        grad_z = _mad_zscore(self._grad_hist, grad_norm) if len(self._grad_hist) >= self.min_history else None
+        attn_z = (
+            _mad_zscore(self._attn_hist, max_attn_logit)
+            if max_attn_logit is not None and len(self._attn_hist) >= self.min_history
+            else None
+        )
+        absmax_z = (
+            _mad_zscore(self._absmax_hist, absmax_to_rms)
+            if absmax_to_rms is not None and len(self._absmax_hist) >= self.min_history
+            else None
+        )
+
+        loss_spike = (
+            (loss_z is not None and loss_z >= self.mad_z_thresh)
+            or (self._loss_ema is not None and math.isfinite(loss_val) and loss_val > max(1.5 * self._loss_ema, self._loss_ema + 0.5))
+        )
+        grad_spike = (
+            (grad_z is not None and grad_z >= self.mad_z_thresh)
+            or (self._grad_ema is not None and math.isfinite(grad_norm) and grad_norm > 1.8 * self._grad_ema)
+        )
+        grad_rise = grad_spike or (
+            (grad_z is not None and grad_z >= 2.5)
+            or (self._grad_ema is not None and math.isfinite(grad_norm) and grad_norm > 1.25 * self._grad_ema)
+        )
+        attn_exploded = (
+            max_attn_logit is not None
+            and math.isfinite(max_attn_logit)
+            and (
+                max_attn_logit > self.attn_logit_thresh
+                or (attn_z is not None and attn_z >= self.mad_z_thresh and max_attn_logit > 25.0)
+            )
+        )
+        activation_exploded = (
+            absmax_to_rms is not None
+            and math.isfinite(absmax_to_rms)
+            and (
+                absmax_to_rms > self.absmax_thresh
+                or (absmax_z is not None and absmax_z >= self.mad_z_thresh and absmax_to_rms > 15.0)
+            )
+        )
+        lr_decayed = (
+            lr is not None
+            and ref_max_lr is not None
+            and ref_max_lr > 0
+            and (lr / ref_max_lr) <= 0.4
+        )
+        matrix_shrunk = any(
+            role in self._initial_role_w_rms
+            and per_role[role]["w_rms"] < self._initial_role_w_rms[role] * 0.98
+            for role in ("matrix_muon",)
+            if role in per_role
+        )
+        benign_wd_rise = (
+            not nonfinite
+            and not attn_exploded
+            and not activation_exploded
+            and not loss_spike
+            and grad_rise
+            and (lr_decayed or matrix_shrunk)
+        )
+
+        candidates: list[str] = []
+        if nonfinite:
+            candidates.append("nonfinite_corruption")
+        if attn_exploded:
+            candidates.append("attention_logit_explosion")
+        if activation_exploded:
+            candidates.append("activation_outlier_cascade")
+        if benign_wd_rise:
+            candidates.append("benign_wd_end_of_training_grad_rise")
+        if (loss_spike or grad_spike) and not (nonfinite or attn_exploded or activation_exploded or benign_wd_rise):
+            candidates.append("bad_batch_data_outlier")
+
+        root_cause = candidates[0] if candidates else "healthy"
+        spike_detected = root_cause in {
+            "nonfinite_corruption",
+            "attention_logit_explosion",
+            "activation_outlier_cascade",
+            "bad_batch_data_outlier",
+        }
+        benign = root_cause == "benign_wd_end_of_training_grad_rise"
+
+        recommendations: list[str] = []
+        if root_cause == "nonfinite_corruption":
+            recommendations.append("Rollback to last finite checkpoint; inspect precision/overflow.")
+        elif root_cause == "attention_logit_explosion":
+            recommendations.append("Enable QK-Norm, MuonClip/QK-Clip, or logit softcapping.")
+        elif root_cause == "activation_outlier_cascade":
+            recommendations.append("Inspect pre-norm residuals, SwiGLU clamp, or RHT/quantization scale.")
+        elif root_cause == "benign_wd_end_of_training_grad_rise":
+            recommendations.append("No action needed: expected grad-norm rise under LR decay + weight decay without loss spike.")
+        elif root_cause == "bad_batch_data_outlier":
+            recommendations.append("Skip or replay batch; inspect token NLL tail for corrupted document.")
+
+        # Update rolling baselines only when state is finite and not a catastrophic loss spike.
+        if not nonfinite and not spike_detected:
+            self._loss_hist.append(loss_val)
+            self._grad_hist.append(grad_norm)
+            self._loss_ema = loss_val if self._loss_ema is None else self.ema_beta * self._loss_ema + (1.0 - self.ema_beta) * loss_val
+            self._grad_ema = grad_norm if self._grad_ema is None else self.ema_beta * self._grad_ema + (1.0 - self.ema_beta) * grad_norm
+            if max_attn_logit is not None:
+                self._attn_hist.append(max_attn_logit)
+            if absmax_to_rms is not None:
+                self._absmax_hist.append(absmax_to_rms)
+
+        return {
+            "step": int(step),
+            "loss": loss_val,
+            "grad_norm": grad_norm,
+            "lr": lr,
+            "loss_ema": self._loss_ema,
+            "grad_ema": self._grad_ema,
+            "loss_mad_z": loss_z,
+            "grad_mad_z": grad_z,
+            "max_attn_logit": max_attn_logit,
+            "absmax_to_rms": absmax_to_rms,
+            "per_role": per_role,
+            "spike_detected": spike_detected,
+            "benign": benign,
+            "root_cause": root_cause,
+            "candidates": candidates,
+            "recommendations": recommendations,
+        }

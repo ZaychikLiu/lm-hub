@@ -80,6 +80,27 @@ export interface ConfigSummary {
   use_backout?: boolean;
   tie_embeddings?: boolean;
   attnres_separate_sublayers?: boolean;
+  kv_share_mode?: 'none' | 'cla' | 'ced';
+  kv_share_tail_layers?: number;
+  kv_equal_global_only?: boolean;
+  talking_heads?: boolean;
+  bitnet_ternary?: boolean;
+  gka_ridge_ratio?: number;
+  gka_cheb_iters?: number;
+  twilight_top_p?: number;
+  powlu_degree?: number;
+  attn_temp_mode?: 'none' | 'irope' | 'ssmax' | 'yarn_mscale';
+  attn_temp_scale?: number;
+  attn_temp_floor?: number;
+  hybrid_global_rope_base?: number;
+  attn_logit_softcap?: number | null;
+  use_layer_scalar?: boolean;
+  lm_z_loss_coef?: number;
+  mtp_mode?: 'parallel_linear' | 'sequential_block';
+  precond_squash_x?: number;
+  kv_equal?: boolean;
+  swiglu_clamp?: number;
+  use_mtp_heads?: number | boolean;
   d_model: number;
   n_layers: number;
   n_heads: number;
@@ -395,8 +416,57 @@ export interface KvWallBlock {
   assumptions: string;
 }
 
+export interface KernelCapabilities {
+  schema?: string;
+  torch?: boolean;
+  cuda?: boolean;
+  mps?: boolean;
+  flash_attn?: boolean;
+  linear_triton?: boolean;
+  torch_xla?: boolean;
+  jax?: boolean;
+  linear_triton_mixers?: number;
+  sparse_flex_mixers?: number;
+  [k: string]: unknown;
+}
+
+export interface T2WeightsCell {
+  id: string;
+  preset?: string;
+  status: string;
+  core_score?: number | null;
+  val_bpb?: number | null;
+  hf_weights?: string | null;
+}
+
+export interface T2WeightsManifest {
+  schema?: string;
+  tier?: string;
+  protocol?: string;
+  tokens?: number;
+  status?: string;
+  dataset?: { name?: string; revision?: string; [k: string]: unknown };
+  evaluation?: string;
+  weights_registry?: { status?: string; entries?: unknown[]; [k: string]: unknown };
+  cells?: T2WeightsCell[];
+}
+
+export interface MultimodalDemo {
+  schema?: string;
+  tier?: string;
+  status: string;
+  preset: string;
+  pe?: string;
+  vision_tokens: number;
+  text_tokens: number;
+  loss: number;
+  grads_finite: boolean;
+  note: string;
+}
+
 export interface SystemsData {
   hardware?: Array<Record<string, unknown>>;
+  kernel_capabilities?: KernelCapabilities;
   kv_wall: KvWallBlock;
   kv_wall_7b_h100?: KvWallBlock;
   prefill_crossover: Record<string, PrefillCrossoverRow[]>;
@@ -488,6 +558,8 @@ export interface VerticalTracks {
     budget_before: Record<string, unknown>;
     budget_after: Record<string, unknown>;
   };
+  multimodal_demo?: MultimodalDemo;
+  kernel_capabilities?: KernelCapabilities;
 }
 
 export interface BenchmarkData {
@@ -496,6 +568,12 @@ export interface BenchmarkData {
   protocol?: Record<string, unknown>;
   protocol_fingerprint?: string;
   protocol_scope?: string;
+  hardware?: Array<Record<string, unknown>>;
+  hardware_count?: number;
+  t2_50b?: T2WeightsManifest;
+  kernel_capabilities?: KernelCapabilities;
+  axes?: Record<string, unknown>;
+  tiers?: Record<string, unknown> | Array<Record<string, unknown>>;
   isoflop: {
     tier?: string;
     anchor?: string;
@@ -540,6 +618,7 @@ export interface BenchmarkData {
 
 export interface PresetRecord {
   public_url?: string;
+  tier?: string;
   name: string;
   family: string;
   title: string;
@@ -618,8 +697,18 @@ export interface ResearchAtlas {
     conjecture_lab_count: number;
     rule_count: number;
     domain_count: number;
+    hardware_count?: number;
+    axes?: Record<string, unknown>;
+    tiers?: Record<string, unknown> | Array<Record<string, unknown>>;
     domains: DomainInfo[];
   };
+  hardware?: Array<Record<string, unknown>>;
+  hardware_count?: number;
+  t2_50b?: T2WeightsManifest;
+  kernel_capabilities?: KernelCapabilities;
+  axes?: Record<string, unknown>;
+  optimizers?: Array<string | Record<string, unknown>>;
+  tiers?: Record<string, unknown> | Array<Record<string, unknown>>;
   design_timeline: DesignMilestone[];
   engineering_rules: EngineeringRule[];
 }

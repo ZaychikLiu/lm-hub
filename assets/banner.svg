@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 340" width="1280" height="340" role="img" aria-label="LM Hub — Full-Stack Modular LLM Architecture, Ablation, Scaling &amp; Systems Observatory">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 340" width="1280" height="340" role="img" aria-label="LM Hub — The Zero-Committee Architecture Observatory">
   <defs>
     <linearGradient id="skyWash" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#EDF3F9"/>
@@ -22,15 +22,15 @@
   <circle cx="960" cy="195" r="120" fill="#965C66" opacity="0.05"/>
 
   <g transform="translate(56, 52)">
-    <rect x="0" y="0" width="330" height="26" rx="13" fill="#FFFEFD" stroke="#DFE6EC" stroke-width="1"/>
+    <rect x="0" y="0" width="424" height="26" rx="13" fill="#FFFEFD" stroke="#DFE6EC" stroke-width="1"/>
     <circle cx="14" cy="13" r="4" fill="#965C66"/>
-    <text x="26" y="17" fill="#526B85" font-family="'Avenir Next', -apple-system, sans-serif" font-size="11.5" font-weight="600" letter-spacing="1.2">THE FULL-STACK LLM OBSERVATORY</text>
+    <text x="26" y="17" fill="#526B85" font-family="'Avenir Next', -apple-system, sans-serif" font-size="11.5" font-weight="600" letter-spacing="1.2">THE ZERO-COMMITTEE ARCHITECTURE OBSERVATORY</text>
 
     <text x="0" y="90" fill="#353D43" font-family="'Avenir Next', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="52" font-weight="700" letter-spacing="-1.4">LM Hub</text>
     <rect x="2" y="104" width="160" height="3.5" rx="1.8" fill="url(#accentBar)"/>
 
-    <text x="0" y="140" fill="#4E5860" font-family="Georgia, 'Times New Roman', serif" font-style="italic" font-size="20">Toward Fair, Composable Language Models &amp; Systems.</text>
-    <text x="0" y="168" fill="#616B78" font-family="'Avenir Next', -apple-system, sans-serif" font-size="13.5">129 audited presets · 8 plugins · 10 ablation suites · 24 verification labs · Roofline &amp; 3D+ parallelism</text>
+    <text x="0" y="140" fill="#4E5860" font-family="Georgia, 'Times New Roman', serif" font-style="italic" font-size="20">1 human. 0 committees. Compute-matched models &amp; systems.</text>
+    <text x="0" y="168" fill="#616B78" font-family="'Avenir Next', -apple-system, sans-serif" font-size="13.5">244 audited presets · 8 plugins · 28 optimizers · 42 labs · 16 hardware targets</text>
 
     <g transform="translate(0, 198)" font-family="'Avenir Next', -apple-system, sans-serif" font-size="11.5" font-weight="600">
       <rect x="0" y="0" width="118" height="28" rx="14" fill="#EEF4F9" stroke="#C5D4E2"/>
