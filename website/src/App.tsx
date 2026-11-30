@@ -201,7 +201,10 @@ export const App: React.FC = () => {
       return `${t(lang, 'showingCount')} ${n} ${t(lang, 'ofTotal')} ${atlas.presets.length} ${t(lang, 'presetsWord')}`;
     }
     if (tab === 'ablations') {
-      return `10 suites · ${benchmark.conjectures.lab_count} labs`;
+      const suiteCount = Array.isArray(benchmark.ablations?.suites)
+        ? benchmark.ablations.suites.length
+        : Object.keys(benchmark.ablations?.suites ?? {}).length;
+      return `${suiteCount} suites · ${benchmark.conjectures.lab_count} labs`;
     }
     if (tab === 'arena') {
       return `${arenaCards.length} entries · 6 MCP tools`;

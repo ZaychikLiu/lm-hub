@@ -3,7 +3,10 @@ import starlight from '@astrojs/starlight';
 
 const REPO = 'https://github.com/ZaychikLiu/lm-hub';
 const base = process.env.DOCS_BASE ?? '/lm-hub/docs/';
-const observatory = process.env.OBSERVATORY_URL ?? '/lm-hub/';
+const observatory = process.env.OBSERVATORY_URL ?? 'https://zaychikliu.github.io/lm-hub/';
+const observatoryLink = observatory.startsWith('http')
+  ? observatory
+  : `https://zaychikliu.github.io${observatory.startsWith('/') ? '' : '/'}${observatory}`;
 
 const group = (label, zh, items, extra = {}) => ({
   label,
@@ -35,7 +38,7 @@ export default defineConfig({
         {
           label: 'Observatory ↗',
           translations: { 'zh-CN': '观测台 ↗' },
-          link: observatory,
+          link: observatoryLink,
           attrs: { target: '_self' },
         },
         group('Start Here', '开始使用', [
