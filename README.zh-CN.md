@@ -10,7 +10,7 @@
 <a href="https://zaychikliu.github.io/lm-hub/"><img alt="观测台" src="https://img.shields.io/badge/%E8%A7%82%E6%B5%8B%E5%8F%B0-%E5%9C%A8%E7%BA%BF-526B85?style=flat&amp;labelColor=EEF4F9" height="20"></a>&thinsp;
 <a href="docs/README.md"><img alt="文档" src="https://img.shields.io/badge/%E6%96%87%E6%A1%A3-11%20%E7%AF%87-74638C?style=flat&amp;labelColor=F4F1F8" height="20"></a>&thinsp;
 <a href="#快速开始"><img alt="快速开始" src="https://img.shields.io/badge/%E5%BF%AB%E9%80%9F%E5%BC%80%E5%A7%8B-CLI-965C66?style=flat&amp;labelColor=FBF2F3" height="20"></a>&thinsp;
-<img alt="预设 125" src="https://img.shields.io/badge/%E9%A2%84%E8%AE%BE-125-4D7C72?style=flat&amp;labelColor=EFF6F4" height="20">&thinsp;
+<img alt="预设 129" src="https://img.shields.io/badge/%E9%A2%84%E8%AE%BE-129-4D7C72?style=flat&amp;labelColor=EFF6F4" height="20">&thinsp;
 <img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-526B85?style=flat&amp;labelColor=EEF4F9" height="20">&thinsp;
 <a href="LICENSE"><img alt="MIT 许可" src="https://img.shields.io/badge/License-MIT-74638C?style=flat&amp;labelColor=F4F1F8" height="20"></a>&thinsp;
 <a href="CITATION.cff"><img alt="引用格式" src="https://img.shields.io/badge/Cite-CITATION.cff-926F23?style=flat&amp;labelColor=F6F3ED" height="20"></a>&thinsp;
@@ -19,13 +19,13 @@
 
 </div>
 
-**当训练预算、数据顺序与优化器参数角色全部固定时，语言模型应该把算力花在何处？** LM Hub 将序列混合器、位置编码、残差通道、归一化与 FFN/MoE 拆解为正交五轴（覆盖 `125` 个标准架构预设与 `8` 个基于 `method.json` 清单协议的即插即用插件），通过 PyTorch 算子级 dispatch hook 校准理论 FLOPs/token（IsoFLOP 预检 `<= 1%`、消融套件预检 `<= 1.5%`、累计 `<= 2%`），并在同一套可复现协议下统一审计训练-推理一致性、缩放律迁移与部署推理边界。
+**当训练预算、数据顺序与优化器参数角色全部固定时，语言模型应该把算力花在何处？** LM Hub 将序列混合器、位置编码、残差通道、归一化与 FFN/MoE 拆解为正交五轴（覆盖 `129` 个标准架构预设与 `8` 个基于 `method.json` 清单协议的即插即用插件），通过 PyTorch 算子级 dispatch hook 校准理论 FLOPs/token（IsoFLOP 预检 `<= 1%`、消融套件预检 `<= 1.5%`、累计 `<= 2%`），并在同一套可复现协议下统一审计训练-推理一致性、缩放律迁移与部署推理边界。
 
 ## 核心亮点
 
-- **10 大家族共 125 个规范预设**：涵盖稠密基线（`dense_gqa`、`dense_mha`）、线性递归与快权重（`deltanet`、`gdn`、`gdn2`、`kda`、`gla`、`gsa`、`retnet`、`hgrn2`、`mamba2`、`mamba3`、`rwkv7`、`titans`、`ttt_mlp`、`lact`、`comba`）、稀疏注意力（`dsa`、`nsa`、`moba`、`qsa`、`seer`）、混合架构（`hybrid_kda_mla_3_1`、`t3_hybrid_kda_dsa_moe`）、KV 压缩（`mla`、`yoco`、`gva`）、循环深度（`loop_ouro`、`loop_prc`、`loop_deeploop`、`loop_circle`）、残差通道（`attnres`、`attnres_canon_abcd`、`mhc`、`msar`、`simplehc`）、MoE 路由策略（`moe_aux_free`、`moe_quantile`、`moe_mqb`、`moe_shared_pool`）与外部记忆（`engram_gqa`、`ple_stem_gqa`、`pkm_gqa`）。
+- **10 大家族共 129 个规范预设**：涵盖稠密基线（`dense_gqa`、`dense_mha`）、线性递归与快权重（`deltanet`、`gdn`、`gdn2`、`stable_gdn2`、`kda`、`gla`、`gsa`、`retnet`、`hgrn2`、`mamba2`、`mamba3`、`rwkv7`、`titans`、`ttt_mlp`、`lact`、`comba`）、稀疏注意力（`dsa`、`nsa`、`moba`、`qsa`、`seer`）、混合架构（`hybrid_kda_mla_3_1`、`t3_hybrid_kda_dsa_moe`）、KV 压缩（`mla`、`yoco`、`gva`）、循环深度（`loop_ouro`、`loop_urm`、`loop_prc`、`loop_deeploop`、`loop_circle`）、残差通道（`attnres`、`model_carving`、`model_carving_attnres`、`attnres_canon_abcd`、`mhc`、`msar`、`simplehc`）、MoE 路由策略（`moe_aux_free`、`moe_quantile`、`moe_mqb`、`moe_shared_pool`）与外部记忆（`engram_gqa`、`ple_stem_gqa`、`pkm_gqa`）。
 - **8 个即插即用方法插件**：基于 `method.json` 清单协议，位于 [`lmhub/methods/`](lmhub/methods)（`attnres_canon_abcd`、`attnres_full_canon_abcd`、`gated_attention`、`gated_attention_headwise`、`inkling_rel`、`msar`、`simplehc`、`xsa`）。
-- **10 组受控消融、20 项验证实验与垂直赛道**：包含短卷积位置、混布比例、残差机制、`AttnRes 2x2x2` 全因子、MoE 均衡策略、循环深度对齐与 12 种优化器消融矩阵，并配套 20 项 CPU 可直接复现的确定性验证实验以及扩散语言模型（DLM）/ RLVR / Signed Gym 赛道。
+- **10 组受控消融、24 项验证实验与垂直赛道**：包含短卷积位置、混布比例、残差机制、`AttnRes 2x2x2` 全因子、MoE 均衡策略、循环深度对齐与 12 种优化器消融矩阵，并配套 24 项 CPU 可直接复现的确定性验证实验以及扩散语言模型（DLM）/ RLVR / Signed Gym 赛道。
 - **面向真实推理的系统边界建模**：最高 `1024K` 上下文 KV 显存墙、`H100 SXM` / `B200 SXM` / `H20 96GB` / `Apple M4 Max` 预填充/解码拐点、120 组（10 硬件 × 12 架构）Roofline 扫描、MoE 投机解码并集膨胀、P/D 分离与 3D+ 并行显存切分模型。
 
 ## 交互式观测台
@@ -101,10 +101,10 @@ cd website && npm install && npm run typecheck && npm run build && npm run previ
 - [文档总览](docs/README.md)
 - [快速开始](docs/getting-started/quick-start.md)
 - [公平评测协议](docs/protocol/overview.md) 与 [算力审计与校准](docs/protocol/compute.md)
-- [模型图谱（125 预设）](docs/methods/zoo.md) 与 [即插即用插件（8 个）](docs/methods/plugins.md)
-- [受控消融（10 组）](docs/experiments/ablations.md) 与 [验证实验室（20 项）](docs/experiments/verification-labs.md)
+- [模型图谱（129 预设）](docs/methods/zoo.md) 与 [即插即用插件（8 个）](docs/methods/plugins.md)
+- [受控消融（10 组）](docs/experiments/ablations.md) 与 [验证实验室（24 项）](docs/experiments/verification-labs.md)
 - [Roofline、KV 墙与 3D+ 并行](docs/systems/roofline-and-parallelism.md)
-- [工程实践手册（7 原则与 28 规范）](docs/guides/engineering-playbook.md)
+- [工程实践手册（7 原则与 31 规范）](docs/guides/engineering-playbook.md)
 - [签名研究 Gym](docs/arena/gym.md)
 - [贡献指南](CONTRIBUTING.md) · [行为准则](CODE_OF_CONDUCT.md) · [安全策略](SECURITY.md)
 

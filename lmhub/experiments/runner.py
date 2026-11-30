@@ -127,7 +127,7 @@ def _train(config, data, optimizer_name, steps, batch_size, seed, *, state_track
     torch.manual_seed(seed)
     model = build_model(config)
     parity = None
-    linear = {"fox", "retnet", "gla", "deltanet", "gdn", "kda", "gdn2", "mamba2", "mamba3",
+    linear = {"fox", "retnet", "gla", "deltanet", "gdn", "kda", "gdn2", "stable_gdn2", "mamba2", "mamba3",
               "rwkv7", "hgrn2", "deltaproduct", "mom", "comba", "gsa", "gsa2", "elu_qknorm",
               "ttt_linear", "ttt_mlp", "titans", "lact"}
     if linear.intersection(config.resolved_layer_mixers()):

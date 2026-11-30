@@ -461,6 +461,142 @@ def _householder(fast, seed):
             'correct_bound':'For 0 <= beta <= 2, off-diagonal |T_ij| <= beta_i; |T_ij|/beta_i <= 1.'}, 'mixed'
 
 
+def _stable_gdn2(fast, seed):
+    from lmhub.models.mixers.linear import LinearAttentionMixer
+    steps = 256 if fast else 1024
+    x = torch.randn(1, steps, 16)
+    rows = {}
+    for kind in ('gdn2', 'stable_gdn2'):
+        torch.manual_seed(seed)
+        mixer = LinearAttentionMixer(_config(chunk_size=16), 0, kind).eval()
+        prepared = mixer._prepare(x)
+        recurrent, state = mixer._recurrent(*prepared)
+        chunkwise, chunk_state = mixer._chunkwise(*prepared)
+        sweep = []
+        for length in (steps // 8, steps // 4, steps // 2, steps):
+            _, terminal = mixer._recurrent(*(z[:, :, :length] for z in prepared))
+            sweep.append({'steps':length, 'state_norm':terminal.norm(),
+                          'norm_over_sqrt_t':terminal.norm() / length**.5})
+        rows[kind] = {'growth':sweep, 'max_abs_diff':(chunkwise-recurrent).abs().max(),
+                      'state_max_abs_diff':(chunk_state-state).abs().max()}
+    # With unit erase keys, scalar decay a, and ||write_t|| <= sqrt(1-a²) M,
+    # Cauchy-Schwarz and telescoping products give ||S_T|| <= M sqrt(T).
+    values = prepared[2]
+    write_bound = values.norm(dim=-1).amax()
+    bound = write_bound * (steps * mixer.n_heads)**.5
+    rows['stable_gdn2']['sqrt_t_bound'] = bound
+    rows['stable_gdn2']['bound_ratio'] = state.norm() / bound.clamp_min(1e-12)
+    for row in rows['stable_gdn2']['growth']:
+        row['bound_ratio'] = row['state_norm'] / (write_bound * (row['steps'] * mixer.n_heads)**.5).clamp_min(1e-12)
+    stable = rows['stable_gdn2']
+    ok = all(row['bound_ratio'] <= 1.00001 for row in stable['growth']) and stable['max_abs_diff'] < 1e-4 and stable['state_max_abs_diff'] < 1e-4
+    return {'steps':steps, 'comparisons':rows,
+            'bound_assumptions':'Zero initial state, unit erase keys, scalar decay, bounded projected values; Frobenius bound sums head energies.'}, 'verified' if ok else 'falsified'
+
+
+def _carving_utilization(fast, seed):
+    depths = torch.tensor([2., 4., 8.], dtype=torch.float64)
+    probabilities = torch.tensor([.5, .3, .2], dtype=torch.float64)
+    mean_depth = (depths * probabilities).sum()
+    rows = []
+    for batch in (1, 4, 16, 64):
+        cdf = probabilities.cumsum(0).pow(batch)
+        maximum_probabilities = cdf - F.pad(cdf[:-1], (1, 0))
+        expected_max = (depths * maximum_probabilities).sum()
+        rows.append({'batch_size':batch, 'expected_max_depth':expected_max,
+                     'expected_useful_depth':mean_depth,
+                     'padded_batch_flops':batch * expected_max,
+                     'ideal_compacted_flops':batch * mean_depth,
+                     'early_exit_utilization':mean_depth / expected_max,
+                     'static_carving_flops':batch * 4.,
+                     'static_carving_savings_fraction':.5,
+                     'static_carving_utilization':1.})
+    ok = rows[-1]['early_exit_utilization'] < rows[0]['early_exit_utilization']
+    return {'difficulty_depths':depths, 'probabilities':probabilities,
+            'dense_depth':8, 'retained_static_sublayers':4, 'batch_sweep':rows,
+            'cost_unit':'One equal-cost sublayer per sample; static zero gates must be physically omitted for savings.'}, 'mechanism_demonstrated' if ok else 'falsified'
+
+
+def _procrustes(fast, seed):
+    width = 8
+    source_rotation, _ = torch.linalg.qr(torch.randn(width, width, dtype=torch.float64))
+    target_rotation, _ = torch.linalg.qr(torch.randn(width, width, dtype=torch.float64))
+    latent = torch.randn(256 if fast else 1024, width, dtype=torch.float64)
+    source = latent @ source_rotation
+    target = 1.7 * latent @ target_rotation
+    split = latent.shape[0] // 2
+    u, _, vh = torch.linalg.svd(target[:split].T @ source[:split])
+    rotation = u @ vh
+    rotated = target @ rotation
+    alpha = (rotated[:split] * source[:split]).sum() / rotated[:split].square().sum()
+    teacher = torch.randn(width, dtype=torch.float64)
+    labels = latent @ teacher
+    probe = torch.linalg.lstsq(source[:split], labels[:split]).solution
+    truth = labels[split:] > 0
+    accuracy = lambda features: ((features[split:] @ probe > 0) == truth).double().mean()
+    baseline, unaligned, aligned = accuracy(source), accuracy(target), accuracy(alpha * rotated)
+    residual = (alpha * rotated[split:] - source[split:]).norm() / source[split:].norm()
+    return {'source_probe_accuracy':baseline, 'unaligned_transfer_accuracy':unaligned,
+            'aligned_transfer_accuracy':aligned, 'transfer_retention':aligned / baseline,
+            'unaligned_retention':unaligned / baseline, 'alpha':alpha,
+            'orthogonality_error':(rotation.T @ rotation-torch.eye(width)).abs().max(),
+            'held_out_relative_residual':residual, 'gradient_steps':0,
+            'paired_fit_samples':split, 'held_out_samples':len(latent)-split}, 'verified' if residual < 1e-10 and aligned >= unaligned else 'falsified'
+
+
+def _tokenizer_lp(fast, seed):
+    from collections import Counter
+    import unicodedata
+
+    def measure(chunks):
+        sequences = [list(chunk) for chunk in chunks]
+        vocabulary = set(''.join(chunks))
+        for _ in range(3):
+            counts = Counter((a,b) for seq in sequences for a,b in zip(seq,seq[1:]) if len(a+b) <= 4)
+            if not counts:
+                break
+            pair = min(counts, key=lambda item: (-counts[item], item))
+            vocabulary.add(''.join(pair))
+            merged = []
+            for seq in sequences:
+                result, i = [], 0
+                while i < len(seq):
+                    if i+1 < len(seq) and (seq[i],seq[i+1]) == pair:
+                        result.append(seq[i]+seq[i+1]); i += 2
+                    else:
+                        result.append(seq[i]); i += 1
+                merged.append(result)
+            sequences = merged
+        # Unit flow from position 0 to n minimizes token count. All substring
+        # edges of length <= 4 relax the learned-vocabulary restriction. The
+        # DAG incidence matrix is totally unimodular, so this LP is exact.
+        lower_bound = 0
+        for chunk in chunks:
+            costs = [0] + [len(chunk)+1] * len(chunk)
+            for end in range(1, len(chunk)+1):
+                costs[end] = min(costs[start]+1 for start in range(max(0,end-4),end))
+            lower_bound += costs[-1]
+        return {'greedy_token_count':sum(map(len,sequences)), 'lp_lower_bound':lower_bound,
+                'greedy_minus_bound':sum(map(len,sequences))-lower_bound,
+                'vocabulary_size':len(vocabulary), 'chunk_count':len(chunks),
+                'character_count':sum(map(len,chunks))}
+
+    raw = ['ＡＢＡＢ', 'abab', 'ABAB', 'a  b', 'ababab', 'ＡＢＡＢ'] * 4
+    normalized = [piece for text in raw for piece in unicodedata.normalize('NFKC',text).casefold().split()]
+    raw_result, normalized_result = measure(raw), measure(normalized)
+    pair_counts = torch.tensor([2**30, 2**30, 17], dtype=torch.int64)
+    count64 = pair_counts.sum(dtype=torch.int64)
+    count32 = pair_counts.to(torch.int32).sum(dtype=torch.int32)
+    overflow = count64 > torch.iinfo(torch.int32).max and count32 < 0
+    ok = overflow and all(row['greedy_minus_bound'] >= 0 for row in (raw_result,normalized_result))
+    return {'raw_pretokenization':raw_result, 'normalized_pretokenization':normalized_result,
+            'normalization':'NFKC, casefold, whitespace split; token counts have different character denominators.',
+            'lp_formulation':'Minimize sum of substring-edge flows subject to unit source-sink flow conservation and nonnegative flows; maximum token length four.',
+            'int32_max':2**31-1, 'pair_counts':pair_counts,
+            'int32_accumulation':count32, 'int64_accumulation':count64,
+            'overflow_verified':bool(overflow)}, 'verified' if ok else 'falsified'
+
+
 # The controls/caveats are part of each record so exported results cannot be
 # mistaken for a full-scale confirmation of the source's empirical claims.
 _SPECS = [
@@ -484,6 +620,10 @@ _SPECS = [
  ('swa_expert_collapse_sink_rescue','Window and sink routing factorial','routing','Windowed attention and sink routing factorial','Windowing and a sink alter expert load distributions.',_sink,'Full/SWA crossed with sink/no-sink; shared inputs and router.','Untrained routing factorial can falsify a universal rescue claim; no collapse is forced.'),
  ('hybrid_competing_learning','Competing local/global learning','hybrid','Hybrid local/global learning competition probe','Boosting the global branch changes competition with local branches.',_hybrid,'Three local branches, one global branch; shared data and budget.','Tiny calibrated 3:1 GDN/Full training probe; few updates do not establish a winner.'),
  ('asymmetric_householder_2n_blowup','Asymmetric recurrence blowup','numerics','Asymmetric rank-1 state amplification analysis','Unaligned rank-one updates can grow exponentially despite bounded keys.',_householder,'Unit keys, beta 1.95; strict-lower WY matrices, FP64.','The requested unscaled inverse bound is false: two identical unit keys at beta=1.95 give T21=-1.95. State growth is 2^n, inverse growth is 2^(n-2).'),
+ ('stable_gdn2_sqrt_t_bound','Stable GDN-2 state growth','numerics','Stable Gated DeltaNet-2; arXiv:2611.34051','Symmetric erase and decay-constrained writes bound state growth and preserve chunk parity.',_stable_gdn2,'Shared seeded inputs, FP32 states, multiple prefix lengths.','Finite synthetic growth checks illustrate a bound with bounded writes; they do not establish superiority over asymmetric recurrence.'),
+ ('model_carving_vs_batch_early_exit','Static carving and batch utilization','depth','Model Carving; arXiv:2611.27962','A heterogeneous batch executes to its maximum exit depth unless samples are compacted.',_carving_utilization,'Exact maximum-depth expectation for a fixed discrete difficulty distribution.','Analytical equal-cost FLOPs model, not measured GPU throughput; multiplying by zero alone does not skip compute.'),
+ ('platos_key_procrustes_transfer','Orthogonal feature-space transfer','representation','Orthogonal Procrustes feature alignment','A closed-form rotation and scale recover probe transfer between independent orthogonal feature maps.',_procrustes,'Independent encoder initializations, paired fit split, disjoint held-out evaluation, no gradients.','Synthetic spaces are related by a scaled isometry; arbitrary independently trained encoders need not satisfy this assumption.'),
+ ('convextok_lp_bound_and_i32_audit','Vocabulary compression and counter width','tokenization','Convex tokenization bounds and integer accumulation','A token-flow LP lower-bounds greedy compression; normalization and counter width change the benchmark.',_tokenizer_lp,'Same corpus before and after explicit normalization; fixed greedy merge budget and maximum token length.','The LP permits every bounded-length substring and relaxes learned-vocabulary restrictions; it is an optimistic oracle, not a full tokenizer trainer.'),
 ]
 CONJECTURE_LABS: dict[str, dict] = {
     key: {'id':key,'title':title,'category':category,'source_provenance':source,

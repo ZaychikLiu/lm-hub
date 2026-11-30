@@ -111,12 +111,12 @@ const DICT = {
 
     ablEyebrow: '03 / CONTROLLED ABLATIONS & LABS',
     ablTitlePrefix: 'Isolated Mechanisms, ',
-    ablTitleEm: '20 Labs & Vertical Tracks',
+    ablTitleEm: '24 Labs & Vertical Tracks',
     ablDesc:
-      'Ten controlled ablation matrices with triple-alignment reporting, twenty deterministic verification labs, and diffusion / RLVR / signed-gym tracks.',
+      'Ten controlled ablation matrices with triple-alignment reporting, twenty-four deterministic verification labs, and diffusion / RLVR / signed-gym tracks.',
     suitesHeading: 'Ablation Suites (10 Matrices)',
     contrastsHeading: 'Single-Factor Contrasts',
-    labsHeading: 'Verification Labs (20 Hypotheses)',
+    labsHeading: 'Verification Labs (24 Hypotheses)',
     tracksHeading: 'Vertical Execution Tracks (DLM · RLVR · Signed Gym)',
     categoryAll: 'All categories',
     anchorWord: 'Anchor arm',
@@ -166,7 +166,7 @@ const DICT = {
     atlasTitlePrefix: 'Canonical Presets, ',
     atlasTitleEm: 'Plugins & Mechanism Studio',
     atlasDesc:
-      'Browse all 125 registered architectures across 10 families, 8 drop-in method.json plugins, and 4 interactive mechanism simulators.',
+      'Browse all 129 registered architectures across 10 families, 8 drop-in method.json plugins, and 4 interactive mechanism simulators.',
     searchPlaceholder: 'Search preset, mechanism, or arxiv ID...',
     pluginsHeading: 'Drop-in Method Plugins',
     studioHeading: 'Interactive Mechanism Studio',
@@ -175,9 +175,9 @@ const DICT = {
 
     docsEyebrow: '06 / DOCUMENTATION & PLAYBOOK',
     docsTitlePrefix: 'Protocol Reference, ',
-    docsTitleEm: '12 Domains & 28 Engineering Rules',
+    docsTitleEm: '12 Domains & 31 Engineering Rules',
     docsDesc:
-      'Public architecture guide covering installation, compute calibration, 12-domain taxonomy, 7 design principles, and 28 training stability rules.',
+      'Public architecture guide covering installation, compute calibration, 12-domain taxonomy, 7 design principles, and 31 training stability rules.',
     domainWord: 'Domain',
     failureModeWord: 'Failure Mode',
     verifRuleWord: 'Verification Rule',
@@ -272,12 +272,12 @@ const DICT = {
 
     ablEyebrow: '03 / 受控消融与验证实验室',
     ablTitlePrefix: '单变量消融、',
-    ablTitleEm: '20 个假设验证与垂直赛道',
+    ablTitleEm: '24 个假设验证与垂直赛道',
     ablDesc:
-      '包含 10 套附带三指标对齐汇报的受控消融矩阵、20 项确定性验证实验以及扩散语言模型 / RLVR / 签名 Gym 赛道。',
+      '包含 10 套附带三指标对齐汇报的受控消融矩阵、24 项确定性验证实验以及扩散语言模型 / RLVR / 签名 Gym 赛道。',
     suitesHeading: '受控消融矩阵（10 组）',
     contrastsHeading: '单因子主效应对比',
-    labsHeading: '假设验证实验室（20 项）',
+    labsHeading: '假设验证实验室（24 项）',
     tracksHeading: '垂直执行赛道（DLM · RLVR · Signed Gym）',
     categoryAll: '全部分类',
     anchorWord: '基准对照臂',
@@ -327,7 +327,7 @@ const DICT = {
     atlasTitlePrefix: '规范架构预设、',
     atlasTitleEm: '方法插件与机理动画实验室',
     atlasDesc:
-      '检索全部 10 大家族共 125 个预设、8 个基于 method.json 的扩展插件以及 4 个核心机制交互演示器。',
+      '检索全部 10 大家族共 129 个预设、8 个基于 method.json 的扩展插件以及 4 个核心机制交互演示器。',
     searchPlaceholder: '搜索预设名称、核心机制或 arXiv 编号...',
     pluginsHeading: '即插即用方法插件',
     studioHeading: '核心机理交互演示室',
@@ -336,8 +336,8 @@ const DICT = {
 
     docsEyebrow: '06 / 文档与工程规范手册',
     docsTitlePrefix: '协议规范、',
-    docsTitleEm: '12 个研究域与 28 条工程规范',
-    docsDesc: '涵盖快速上手、算力校准协议、12 域知识地图、7 项设计准则与 28 条稳定训练工程规范。',
+    docsTitleEm: '12 个研究域与 31 条工程规范',
+    docsDesc: '涵盖快速上手、算力校准协议、12 域知识地图、7 项设计准则与 31 条稳定训练工程规范。',
     domainWord: '研究域',
     failureModeWord: '失效模式',
     verifRuleWord: '验证规范',

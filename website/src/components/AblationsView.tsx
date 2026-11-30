@@ -267,7 +267,7 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
         )}
       </div>
 
-      {/* 2. Verification Labs (20 Labs) */}
+      {/* 2. Verification Labs (24 Labs) */}
       <div style={{ marginBottom: 24 }}>
         <div className="section-head" style={{ marginBottom: 12 }}>
           <h2 style={{ margin: 0, fontSize: 17, fontWeight: 600, color: 'var(--ink-strong)' }}>

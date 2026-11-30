@@ -236,6 +236,24 @@ _study("smear_backout_gqa", "memory", "Causal input smear and learned output bac
 _study("sps_gqa", "memory", "Separate prediction stream with grouped-query attention.", use_sps_stream=True)
 
 
+_register("stable_gdn2", "linear", "Stable Gated DeltaNet-2", "Symmetric erase with decay-constrained recurrent writes.",
+          "1.1", "Normalized symmetric erase and bounded writes control recurrent state growth.",
+          "The square-root growth bound assumes bounded input writes; verify FP32 chunk/recurrent parity.",
+          "2611.34051", mixer="stable_gdn2", pe="nope")
+_register("model_carving", "residual", "Model Carving", "Learn static sublayer gates with a sparsity penalty.",
+          "2.4", "Clamped mixer and FFN gates expose removable sublayers during training.",
+          "Soft gates alone do not save runtime FLOPs; prune selected sublayers before deployment.",
+          "2611.27962", carving_gates=True)
+_register("model_carving_attnres", "residual", "Model Carving + Block AttnRes", "Static sublayer gates with grouped depth attention.",
+          "2.4", "Combine clamped sublayer gates with attention over grouped depth sources.",
+          "Measure quality after pruning and retain the depth-source semantics.",
+          "2611.27962", residual="block_attnres", carving_gates=True)
+_register("loop_urm", "looped", "Universal Reasoning Model", "Causal ConvSwiGLU with truncated loop backpropagation.",
+          "2.2", "Repeat a tied core four times and backpropagate through the final two iterations.",
+          "Truncation reduces gradient history, not the number of forward loop executions.",
+          "2512.14693", ffn="conv_swiglu", loop_mode="fixed_recursive", loop_repeats=4, loop_truncate_bptt=2)
+
+
 def get_preset(name: str, **overrides: Any) -> LMConfig:
     """Return a frozen configuration with validated caller overrides."""
     if name not in PRESETS:

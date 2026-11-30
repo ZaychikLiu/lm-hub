@@ -48,6 +48,7 @@ MixerType = Literal[
     "gdn",
     "kda",
     "gdn2",
+    "stable_gdn2",
     "mamba2",
     "mamba3",
     "rwkv7",
@@ -100,7 +101,7 @@ ResidualType = Literal[
     "post_ln_revival",
     "unet_skip", "mhar", "lr_attnres", "whitematter", "sandwich", "ddl",
 ]
-FFNType = Literal["swiglu", "relu2", "moe", "latent_moe"]
+FFNType = Literal["swiglu", "conv_swiglu", "relu2", "moe", "latent_moe"]
 RouterBalanceType = Literal[
     "aux_loss",
     "aux_free",
@@ -208,6 +209,8 @@ class LMConfig:
     norm: str = "rmsnorm"
     norm_eps: float = 1e-6
     residual: str = "prenorm"
+    carving_gates: bool = False
+    carving_l1_coef: float = 1e-3
     hc_streams: int = 4  # N streams for HC / mHC / mHC-lite / go-mHC / iHC / SimpleHC / xHC
     xhc_active_streams: int = 2  # Active streams updated per layer in xHC
     mhc_sinkhorn_iters: int = 10
@@ -233,6 +236,7 @@ class LMConfig:
     # Axis 2C: Depth Recurrence / Looped Transformer
     loop_mode: str = "none"
     loop_repeats: int = 1
+    loop_truncate_bptt: int = 0
     loop_prelude_layers: int = 1
     loop_coda_layers: int = 1
     loop_input_injection: bool = True

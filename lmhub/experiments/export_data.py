@@ -88,6 +88,12 @@ _RULE_ROWS = [
      '线性注意力与状态空间', '混合架构各层竞争优化局部损失', '在控制全注意力层学习率和线性层更新强度的条件下，报告全局检索表现与局部语言损失。'),
     ('Protocol', 'Evaluation-driven compute matching', 'Calibrate costs before evaluation; enforce 1% preflight and 2% cumulative FLOPs tolerances.',
      '实验协议', '根据评估结果调整计算量匹配', '在评估前校准成本；严格执行预检 1% 和累计 FLOPs 2% 的容差。'),
+    ('Linear / SSM', 'Asymmetric erase and unconstrained writes can amplify state norms', 'Use normalized symmetric erase with beta below 2 and decay-constrained writes; check the O(sqrt(T)) bound for bounded inputs and FP32 chunk/recurrent parity.',
+     '线性注意力与状态空间', '非对称擦除和无约束写入可能放大状态范数', '对归一化键使用 beta 小于 2 的对称擦除，并按衰减约束写入；在输入有界时检查 O(sqrt(T)) 范数界及 FP32 分块与递归一致性。'),
+    ('Depth & Serving', 'Token-level early exits do not guarantee batched GPU savings', 'Compare static training-time carving followed by pruning against the batch bottleneck E[max_i tau_i]; report useful-token utilization and measured throughput.',
+     '深度与推理服务', '逐 token 提前退出不保证批量 GPU 计算节省', '比较训练期静态门控后裁剪与批量提前退出的 E[max_i tau_i] 瓶颈；报告有效 token 利用率和实测吞吐。'),
+    ('Tokenizer Benchmarks', 'Pretokenization mismatch and int32 pair-count overflow distort comparisons', 'Align normalization and pretokenization before comparing compression; use int64 pair counters and verify counts above 2**31 - 1.',
+     '分词器基准', '预分词不一致和 int32 词对计数溢出会扭曲比较', '比较压缩效果前对齐归一化与预分词；词对计数使用 int64，并验证超过 2**31 - 1 的计数。'),
 ]
 ENGINEERING_RULES = [
     {"rank": index, "domain": chapter, "chapter": chapter, "pitfall": pitfall, "rule": rule,

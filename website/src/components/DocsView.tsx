@@ -57,7 +57,7 @@ export const DocsView: React.FC<DocsViewProps> = ({ atlas, lang }) => {
             ['quickstart', lang === 'zh' ? '1. 快速安装与命令' : '1. Quick Start & CLI'],
             ['protocol', lang === 'zh' ? '2. 七项核心设计准则' : '2. Seven Design Principles'],
             ['domains', lang === 'zh' ? '3. 12 个研究域分类图谱' : '3. 12 Research Domains'],
-            ['rules', lang === 'zh' ? '4. 28 条稳定训练工程规范' : '4. 28 Engineering Rules'],
+            ['rules', lang === 'zh' ? '4. 31 条稳定训练工程规范' : '4. 31 Engineering Rules'],
           ] as Array<[DocSection, string]>).map(([id, label]) => (
             <button
               key={id}
@@ -143,7 +143,7 @@ python3 -m lmhub export-site --out-dir website/src/data`}</pre>
             <>
               <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: 10, marginBottom: 14 }}>
                 <h2 style={{ margin: 0, fontSize: 18, color: 'var(--ink-strong)' }}>
-                  {lang === 'zh' ? '28 条架构与训练工程规范' : '28 Architecture & Training Stability Rules'}
+                  {lang === 'zh' ? '31 条架构与训练工程规范' : '31 Architecture & Training Stability Rules'}
                 </h2>
                 <input
                   type="search"

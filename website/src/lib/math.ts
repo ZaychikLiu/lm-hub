@@ -257,6 +257,7 @@ const LINEAR_MIXERS = new Set([
   'deltaproduct',
   'gdn',
   'gdn2',
+  'stable_gdn2',
   'kda',
   'gla',
   'gsa',
@@ -316,7 +317,8 @@ export function estimateArchitectureCost(
 
   // FFN projections per layer
   const ffnMult = ffn === 'gelu' || ffn === 'relu2' ? 2 : 3;
-  const singleExpertFfn = ffnMult * d * dff;
+  const convExtra = ffn === 'conv_swiglu' ? 4 * dff : 0;
+  const singleExpertFfn = ffnMult * d * dff + convExtra;
   const isMoe = ffn === 'moe' || ffn === 'latent_moe';
   const ffnParamsTotalLayer = isMoe ? E * singleExpertFfn + d * E : singleExpertFfn;
   const ffnParamsActiveLayer = isMoe ? K * singleExpertFfn + d * E : singleExpertFfn;

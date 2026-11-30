@@ -63,6 +63,23 @@ def test_all_ten_ablation_suites_have_distinct_arms_and_declared_anchors():
         assert spec['axis'] and spec['description'] and spec['source_provenance']
 
 
+def test_public_mechanism_ablation_arms_and_bilingual_rules():
+    from lmhub.experiments.ablations import ABLATION_SUITES
+    from lmhub.experiments.export_data import ENGINEERING_RULES
+
+    assert ABLATION_SUITES['linear_families_isoflop']['arms']['Stable GDN-2'] == dict(mixer='stable_gdn2')
+    assert ABLATION_SUITES['residual_highways']['arms']['Model Carving'] == dict(carving_gates=True)
+    assert ABLATION_SUITES['loop_depth_triple_aligned']['arms']['URM (ConvSwiGLU+TBPTL)'] == dict(
+        ffn='conv_swiglu', loop_mode='fixed_recursive', loop_repeats=4, loop_truncate_bptt=2)
+    assert [rule['rank'] for rule in ENGINEERING_RULES] == list(range(1, 32))
+    for rule in ENGINEERING_RULES[-3:]:
+        for field in ('domain', 'pitfall', 'rule', 'zh_domain', 'zh_pitfall', 'zh_rule'):
+            assert rule[field]
+    assert 'O(sqrt(T))' in ENGINEERING_RULES[28]['rule']
+    assert 'E[max_i tau_i]' in ENGINEERING_RULES[29]['rule']
+    assert 'int64' in ENGINEERING_RULES[30]['rule']
+
+
 @pytest.mark.parametrize('name', [
     'short_conv_placement', 'hybrid_ratio', 'attention_modifiers',
     'residual_highways', 'attnres_2x2x2_factorial', 'moe_balancing',
@@ -109,7 +126,7 @@ def test_fast_ablation_admission_and_independently_recomputed_deltas(name):
     _assert_portable_finite(report)
 
 
-def test_all_twenty_conjecture_labs_return_finite_portable_evidence():
+def test_all_twenty_four_conjecture_labs_return_finite_portable_evidence():
     from lmhub.experiments.conjectures import CONJECTURE_LABS, run_all_conjectures
 
     expected = {
@@ -123,12 +140,14 @@ def test_all_twenty_conjecture_labs_return_finite_portable_evidence():
         'neumann_flashbias_stochastic_spec_oracles', 'engram_wd_phonebook_and_nc1_tracking',
         'fp4_tail_exposure_cdf_odo_and_cancellation', 'swa_expert_collapse_sink_rescue',
         'hybrid_competing_learning', 'asymmetric_householder_2n_blowup',
+        'stable_gdn2_sqrt_t_bound', 'model_carving_vs_batch_early_exit',
+        'platos_key_procrustes_transfer', 'convextok_lp_bound_and_i32_audit',
     }
-    assert len(expected) == 20
+    assert len(expected) == 24
     assert set(CONJECTURE_LABS) == expected
     report = run_all_conjectures(fast=True)
-    assert report['lab_count'] == 20
-    assert len(report['labs']) == 20
+    assert report['lab_count'] == 24
+    assert len(report['labs']) == 24
     assert {lab['id'] for lab in report['labs']} == expected
     for lab in report['labs']:
         assert isinstance(lab['metrics'], dict) and lab['metrics'], lab['id']
@@ -265,7 +284,7 @@ def test_observatory_export_wiring_atlas_counts_and_strict_json(monkeypatch, tmp
     monkeypatch.setattr(ablations, 'run_all_ablation_suites', lambda *, fast: {
         'suites': {name: {'suite': name} for name in ablations.ABLATION_SUITES}})
     monkeypatch.setattr(conjectures, 'run_all_conjectures', lambda *, fast: {
-        'labs': [{'id': name} for name in conjectures.CONJECTURE_LABS], 'lab_count': 20})
+        'labs': [{'id': name} for name in conjectures.CONJECTURE_LABS], 'lab_count': 24})
     vertical = {name: {'completed': True} for name in ('dlm_multiepoch', 'rlvr_compare', 'gym_demo')}
     monkeypatch.setattr(module, 'run_vertical_tracks', lambda *, fast: vertical)
     paths = module.export_observatory_data(tmp_path, fast=True)
@@ -277,17 +296,17 @@ def test_observatory_export_wiring_atlas_counts_and_strict_json(monkeypatch, tmp
     assert set(exported['ablations']['suites']) == set(ablations.ABLATION_SUITES)
     assert len(exported['ablations']['suites']) == 10
     assert {lab['id'] for lab in exported['conjectures']['labs']} == set(conjectures.CONJECTURE_LABS)
-    assert exported['conjectures']['lab_count'] == len(exported['conjectures']['labs']) == 20
+    assert exported['conjectures']['lab_count'] == len(exported['conjectures']['labs']) == 24
     assert exported['vertical_tracks'] == vertical
-    assert atlas['preset_count'] == len(atlas['presets']) == len(audited) == 125
+    assert atlas['preset_count'] == len(atlas['presets']) == len(audited) == 129
     assert atlas['plugin_count'] == len(atlas['plugins']) == 8
-    assert len(atlas['engineering_rules']) == 28
+    assert len(atlas['engineering_rules']) == 31
     assert atlas['schema'] == 'lmhub-research-atlas-v1'
     assert len(atlas['design_timeline']) == 7
-    assert atlas['landscape']['preset_count'] == 125
+    assert atlas['landscape']['preset_count'] == 129
     assert atlas['landscape']['plugin_count'] == 8
     assert atlas['landscape']['domain_count'] == len(atlas['landscape']['domains']) == 12
-    assert atlas['landscape']['rule_count'] == 28
+    assert atlas['landscape']['rule_count'] == 31
     for path in paths:
         assert not any(term in path.read_text() for term in
                        ('fla_' + 'atlas', 'raw ' + 'chat', 'modules_' + 'meta', '\u4fee\u5185\u79d1', '/Users/'))
@@ -335,3 +354,65 @@ def test_compact_export_preserves_measurements_and_top_level_protocol():
     assert result['calibration'] == {key: value for key, value in row['calibration'].items()
                                      if key != 'audit'}
     assert 'health_curve' in row and 'audit' in row['calibration']
+
+
+@pytest.mark.parametrize('lab_id', [
+    'stable_gdn2_sqrt_t_bound', 'model_carving_vs_batch_early_exit',
+    'platos_key_procrustes_transfer', 'convextok_lp_bound_and_i32_audit',
+])
+def test_public_mechanism_labs_repeatable_metrics_and_contracts(lab_id):
+    from lmhub.experiments.conjectures import run_conjecture
+
+    first = run_conjecture(lab_id, fast=True, seed=42)
+    second = run_conjecture(lab_id, fast=True, seed=42)
+    assert {k:v for k,v in first.items() if k != 'elapsed_seconds'} == {
+        k:v for k,v in second.items() if k != 'elapsed_seconds'}
+    _assert_portable_finite(first)
+    assert first['verdict'] in {'verified', 'mechanism_demonstrated'}
+    metrics = first['metrics']
+    if lab_id == 'stable_gdn2_sqrt_t_bound':
+        assert set(metrics['comparisons']) == {'gdn2', 'stable_gdn2'}
+        stable = metrics['comparisons']['stable_gdn2']
+        assert stable['max_abs_diff'] < 1e-4
+        assert stable['state_max_abs_diff'] < 1e-4
+        assert 0 < stable['bound_ratio'] <= 1
+        assert stable['growth'][-1]['steps'] == metrics['steps'] >= 256
+        assert stable['growth'][-1]['state_norm'] <= stable['sqrt_t_bound']
+        for row in stable['growth']:
+            assert row['norm_over_sqrt_t'] == pytest.approx(row['state_norm'] / math.sqrt(row['steps']))
+            assert 0 < row['bound_ratio'] <= 1
+    elif lab_id == 'model_carving_vs_batch_early_exit':
+        rows = metrics['batch_sweep']
+        assert rows[0]['early_exit_utilization'] == pytest.approx(1)
+        assert rows[-1]['expected_max_depth'] == pytest.approx(metrics['dense_depth'], abs=1e-5)
+        for before, after in zip(rows, rows[1:]):
+            assert after['expected_max_depth'] > before['expected_max_depth']
+            assert after['early_exit_utilization'] < before['early_exit_utilization']
+        for row in rows:
+            assert row['static_carving_savings_fraction'] == .5
+            assert row['static_carving_flops'] == row['batch_size'] * metrics['retained_static_sublayers']
+            assert row['early_exit_utilization'] == pytest.approx(
+                row['ideal_compacted_flops'] / row['padded_batch_flops'])
+    elif lab_id == 'platos_key_procrustes_transfer':
+        assert metrics['gradient_steps'] == 0
+        assert metrics['paired_fit_samples'] > 8
+        assert metrics['held_out_samples'] > 8
+        assert metrics['orthogonality_error'] < 1e-10
+        assert metrics['held_out_relative_residual'] < 1e-10
+        assert metrics['alpha'] == pytest.approx(1 / 1.7)
+        assert metrics['transfer_retention'] == pytest.approx(1)
+        assert metrics['aligned_transfer_accuracy'] > metrics['unaligned_transfer_accuracy']
+    else:
+        raw, normalized = metrics['raw_pretokenization'], metrics['normalized_pretokenization']
+        # Unit-flow LP permits all substrings of length <= 4: each chunk
+        # needs ceil(length/4) tokens, attainable by a feasible path.
+        assert raw['lp_lower_bound'] == 4 * (1 + 1 + 1 + 1 + 2 + 1)
+        assert normalized['lp_lower_bound'] == 4 * (1 + 1 + 1 + 1 + 1 + 2 + 1)
+        for row in (raw, normalized):
+            assert row['greedy_token_count'] >= row['lp_lower_bound']
+            assert row['greedy_minus_bound'] == row['greedy_token_count'] - row['lp_lower_bound']
+        assert raw['greedy_token_count'] > normalized['greedy_token_count']
+        assert raw['character_count'] != normalized['character_count']
+        assert metrics['int64_accumulation'] == sum(metrics['pair_counts']) > metrics['int32_max']
+        assert metrics['int32_accumulation'] == metrics['int64_accumulation'] - 2**32 < 0
+        assert metrics['overflow_verified'] is True

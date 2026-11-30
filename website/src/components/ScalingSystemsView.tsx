@@ -146,7 +146,13 @@ export const ScalingSystemsView: React.FC<ScalingSystemsViewProps> = ({
         : name.includes('hybrid')
           ? 'hybrid_3_1'
           : found.config_summary.mixer;
-      setCfg((prev) => ({ ...prev, ...found.config_summary, mixer: effectiveMixer }));
+      const defaultRepeats = name === 'loop_urm' ? 4 : 2;
+      setCfg((prev) => ({
+        ...prev,
+        ...found.config_summary,
+        mixer: effectiveMixer,
+        loop_repeats: defaultRepeats,
+      }));
     }
   };
 
@@ -414,7 +420,7 @@ export const ScalingSystemsView: React.FC<ScalingSystemsViewProps> = ({
                   onChange={(e) => setCfg({ ...cfg, mixer: e.target.value })}
                   style={{ width: '100%', marginTop: 4, background: 'transparent', border: 0, color: 'var(--ink-strong)', fontWeight: 600 }}
                 >
-                  {['gqa', 'mha', 'mla', 'swa', 'gdn', 'kda', 'deltanet', 'gla', 'gsa', 'dsa', 'moba', 'hybrid_3_1', 'hybrid_kda_mla', 'yoco'].map((m) => (
+                  {['gqa', 'mha', 'mla', 'swa', 'gdn', 'gdn2', 'stable_gdn2', 'kda', 'deltanet', 'gla', 'gsa', 'dsa', 'moba', 'hybrid_3_1', 'hybrid_kda_mla', 'yoco'].map((m) => (
                     <option key={m} value={m}>{m}</option>
                   ))}
                 </select>
@@ -444,9 +450,11 @@ export const ScalingSystemsView: React.FC<ScalingSystemsViewProps> = ({
                   style={{ width: '100%', marginTop: 4, background: 'transparent', border: 0, color: 'var(--ink-strong)', fontWeight: 600 }}
                 >
                   <option value="swiglu|none">Dense SwiGLU (1×)</option>
+                  <option value="conv_swiglu|none">ConvSwiGLU (1×)</option>
                   <option value="relu2|none">Dense ReLU² (1×)</option>
                   <option value="moe|none">MoE 8e/2a (1×)</option>
                   <option value="latent_moe|none">Latent MoE (1×)</option>
+                  <option value="conv_swiglu|fixed_recursive">URM ConvSwiGLU + TBPTL (4×)</option>
                   <option value="swiglu|ouro">Ouro Multi-Exit (2× Loop)</option>
                   <option value="swiglu|prc">Huginn P-R-C (2× Loop)</option>
                   <option value="swiglu|deeploop">DeepLoop (2× Loop)</option>

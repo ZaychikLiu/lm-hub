@@ -10,7 +10,7 @@
 <a href="https://zaychikliu.github.io/lm-hub/"><img alt="Observatory" src="https://img.shields.io/badge/Observatory-live-526B85?style=flat&amp;labelColor=EEF4F9" height="20"></a>&thinsp;
 <a href="docs/README.md"><img alt="Docs" src="https://img.shields.io/badge/Docs-11%20guides-74638C?style=flat&amp;labelColor=F4F1F8" height="20"></a>&thinsp;
 <a href="#quick-start"><img alt="Quick Start" src="https://img.shields.io/badge/Quick%20Start-CLI-965C66?style=flat&amp;labelColor=FBF2F3" height="20"></a>&thinsp;
-<img alt="Presets 125" src="https://img.shields.io/badge/Presets-125-4D7C72?style=flat&amp;labelColor=EFF6F4" height="20">&thinsp;
+<img alt="Presets 129" src="https://img.shields.io/badge/Presets-129-4D7C72?style=flat&amp;labelColor=EFF6F4" height="20">&thinsp;
 <img alt="Python 3.10+" src="https://img.shields.io/badge/Python-3.10%2B-526B85?style=flat&amp;labelColor=EEF4F9" height="20">&thinsp;
 <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-74638C?style=flat&amp;labelColor=F4F1F8" height="20"></a>&thinsp;
 <a href="CITATION.cff"><img alt="Cite LM Hub" src="https://img.shields.io/badge/Cite-CITATION.cff-926F23?style=flat&amp;labelColor=F6F3ED" height="20"></a>&thinsp;
@@ -19,11 +19,11 @@
 
 </div>
 
-**When training compute, data order, and optimizer routing are held fixed, how should a language model spend its budget?** LM Hub composes sequence mixers, positional encodings, residual highways, normalization layers, and FFN/MoE blocks along five orthogonal axes (`125` canonical presets + `8` drop-in `method.json` plugins), calibrates theoretical FLOPs/token via PyTorch dispatch hooks (`<= 1%` IsoFLOP preflight, `<= 1.5%` ablation preflight, `<= 2%` cumulative), and audits train–infer parity, scaling laws, and deployment rooflines under one reproducible protocol.
+**When training compute, data order, and optimizer routing are held fixed, how should a language model spend its budget?** LM Hub composes sequence mixers, positional encodings, residual highways, normalization layers, and FFN/MoE blocks along five orthogonal axes (`129` canonical presets + `8` drop-in `method.json` plugins), calibrates theoretical FLOPs/token via PyTorch dispatch hooks (`<= 1%` IsoFLOP preflight, `<= 1.5%` ablation preflight, `<= 2%` cumulative), and audits train–infer parity, scaling laws, and deployment rooflines under one reproducible protocol.
 
 ## Highlights
 
-- **125 Presets Across 10 Architectural Families**: Dense baselines (`dense_gqa`, `dense_mha`), linear/fast-weight mixers (`deltanet`, `gdn`, `gdn2`, `kda`, `gla`, `gsa`, `retnet`, `hgrn2`, `mamba2`, `mamba3`, `rwkv7`, `titans`, `ttt_mlp`, `lact`, `comba`), sparse attention (`dsa`, `nsa`, `moba`, `qsa`, `seer`), hybrids (`hybrid_kda_mla_3_1`, `t3_hybrid_kda_dsa_moe`), KV-friendly designs (`mla`, `yoco`, `gva`), looped depth (`loop_ouro`, `loop_prc`, `loop_deeploop`, `loop_circle`), residual highways (`attnres`, `attnres_canon_abcd`, `mhc`, `msar`, `simplehc`), MoE routing policies (`moe_aux_free`, `moe_quantile`, `moe_mqb`, `moe_shared_pool`), and decoupled parametric memory (`engram_gqa`, `ple_stem_gqa`, `pkm_gqa`).
+- **129 Presets Across 10 Architectural Families**: Dense baselines (`dense_gqa`, `dense_mha`), linear/fast-weight mixers (`deltanet`, `gdn`, `gdn2`, `stable_gdn2`, `kda`, `gla`, `gsa`, `retnet`, `hgrn2`, `mamba2`, `mamba3`, `rwkv7`, `titans`, `ttt_mlp`, `lact`, `comba`), sparse attention (`dsa`, `nsa`, `moba`, `qsa`, `seer`), hybrids (`hybrid_kda_mla_3_1`, `t3_hybrid_kda_dsa_moe`), KV-friendly designs (`mla`, `yoco`, `gva`), looped depth (`loop_ouro`, `loop_urm`, `loop_prc`, `loop_deeploop`, `loop_circle`), residual highways (`attnres`, `model_carving`, `model_carving_attnres`, `attnres_canon_abcd`, `mhc`, `msar`, `simplehc`), MoE routing policies (`moe_aux_free`, `moe_quantile`, `moe_mqb`, `moe_shared_pool`), and decoupled parametric memory (`engram_gqa`, `ple_stem_gqa`, `pkm_gqa`).
 - **8 Drop-in Method Plugins**: Standalone `method.json` manifest plugins in [`lmhub/methods/`](lmhub/methods) (`attnres_canon_abcd`, `attnres_full_canon_abcd`, `gated_attention`, `gated_attention_headwise`, `inkling_rel`, `msar`, `simplehc`, `xsa`).
 - **10 Controlled Ablations & 20 Verification Labs**: Controlled ablation matrices reporting parameter/cache/FLOPs alignment diagnostics (short-conv placement, hybrid ratios, attention modifiers, residuals, `AttnRes 2x2x2` factorial, MoE balancing, looped depth, 12-optimizer ablation sweep, linear & sparse families) paired with 20 deterministic CPU verification labs and Diffusion LM / RLVR / Signed Gym tracks.
 - **Systems-First Deployment Models**: Context KV Wall (up to `1024K` tokens), prefill/decode crossover curves (`H100 SXM`, `B200 SXM`, `H20 96GB`, `Apple M4 Max`), 120 `(hardware, architecture)` roofline sweeps, MoE speculative-decoding union inflation, P/D disaggregation, and 3D+ parallelism sharding plans.
@@ -101,10 +101,10 @@ cd website && npm install && npm run typecheck && npm run build && npm run previ
 - [Documentation Home](docs/README.md)
 - [Quick Start](docs/getting-started/quick-start.md)
 - [Protocol Overview](docs/protocol/overview.md) & [Compute Calibration](docs/protocol/compute.md)
-- [Model Zoo (125 Presets)](docs/methods/zoo.md) & [Drop-in Plugins](docs/methods/plugins.md)
-- [Controlled Ablations (10 Suites)](docs/experiments/ablations.md) & [Verification Labs (20 Labs)](docs/experiments/verification-labs.md)
+- [Model Zoo (129 Presets)](docs/methods/zoo.md) & [Drop-in Plugins](docs/methods/plugins.md)
+- [Controlled Ablations (10 Suites)](docs/experiments/ablations.md) & [Verification Labs (24 Labs)](docs/experiments/verification-labs.md)
 - [Roofline, KV Wall & Parallelism](docs/systems/roofline-and-parallelism.md)
-- [Engineering Playbook (7 Principles & 28 Rules)](docs/guides/engineering-playbook.md)
+- [Engineering Playbook (7 Principles & 31 Rules)](docs/guides/engineering-playbook.md)
 - [Signed Research Gym](docs/arena/gym.md)
 - [Contributing](CONTRIBUTING.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Security](SECURITY.md)
 

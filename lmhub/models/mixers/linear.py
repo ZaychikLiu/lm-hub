@@ -36,14 +36,14 @@ def neumann_triangular_inverse(A: Tensor) -> Tensor:
 
 class LinearAttentionMixer(nn.Module):
     TYPES = {
-        "retnet", "gla", "deltanet", "gdn", "kda", "gdn2", "mamba2",
+        "retnet", "gla", "deltanet", "gdn", "kda", "gdn2", "stable_gdn2", "mamba2",
         "mamba3", "rwkv7", "hgrn2", "deltaproduct", "path", "mesanet",
         "log_linear", "elu_linear", "elu_norm", "elu_qknorm", "gsa",
         "ttt_linear", "ttt_mlp", "titans", "lact",
         "mom", "comba", "rodimus", "ham", "cyfa", "gsa2", "kla",
         "eda", "lightning", "deltaformer", "mlstm",
     }
-    _SPECIAL = TYPES - {"retnet", "gla", "deltanet", "gdn", "kda", "gdn2",
+    _SPECIAL = TYPES - {"retnet", "gla", "deltanet", "gdn", "kda", "gdn2", "stable_gdn2",
                         "mamba2", "hgrn2", "ttt_linear", "titans", "lightning"}
 
     def __init__(self, config: LMConfig, layer_idx: int, mixer_type: str):
@@ -70,7 +70,7 @@ class LinearAttentionMixer(nn.Module):
         channels = config.head_dim if mixer_type in {"gla", "kda", "rwkv7", "hgrn2"} else 1
         self.decay_proj = nn.Linear(config.d_model, config.n_heads * channels)
         self.A_log = nn.Parameter(torch.zeros(config.n_heads, channels, dtype=torch.float32))
-        self.j_proj = nn.Linear(config.d_model, width, bias=False) if mixer_type == "gdn2" else None
+        self.j_proj = nn.Linear(config.d_model, width, bias=False) if mixer_type in {"gdn2", "stable_gdn2"} else None
         if mixer_type == "rwkv7":
             self.rate_proj = nn.Linear(config.d_model, width)
             self.replace_proj = nn.Linear(config.d_model, width, bias=False)
@@ -571,12 +571,15 @@ class LinearAttentionMixer(nn.Module):
             delta = delta / delta.norm(dim=-1, keepdim=True).clamp_min(1.0)
             j = k + delta
             beta = beta / self.config.beta_max
+        if kind == "stable_gdn2":
+            j = F.normalize(project("j"), p=2, dim=-1)
+            beta = beta.clamp_max(1.95)
         if kind == "ttt_linear":
             beta = torch.full_like(beta, self.config.ttt_lr)
         if self.qkvo_rope is not None:
             cos, sin = self.qkvo_rope(t, device=x.device, dtype=torch.float32)
             q, k, v = apply_qkvo_rotary(q, k, v, cos, sin)
-            if kind not in {"gdn2", "hgrn2"}:
+            if kind not in {"gdn2", "stable_gdn2", "hgrn2"}:
                 j = k
             else:
                 from ..pe import apply_rotary_emb
@@ -588,7 +591,7 @@ class LinearAttentionMixer(nn.Module):
         state = q.new_zeros(b, h, d, v.shape[-1]) if initial_state is None else initial_state.float()
         momentum = torch.zeros_like(state)
         outputs = []
-        delta_rule = self.mixer_type in {"deltanet", "gdn", "kda", "gdn2", "ttt_linear"}
+        delta_rule = self.mixer_type in {"deltanet", "gdn", "kda", "gdn2", "stable_gdn2", "ttt_linear"}
         for i in range(t):
             if self.mixer_type == "titans":
                 error = v[:, :, i] - torch.einsum("bhd,bhdv->bhv", k[:, :, i], state)
@@ -598,7 +601,14 @@ class LinearAttentionMixer(nn.Module):
             else:
                 state = log_a[:, :, i].exp().unsqueeze(-1) * state
                 value = v[:, :, i]
-                if delta_rule:
+                if self.mixer_type == "stable_gdn2":
+                    # Symmetric erase is non-expansive; independent writes consume
+                    # the decay budget. For bounded values, ||S_T|| <= M sqrt(T).
+                    erase = beta[:, :, i] * torch.einsum("bhd,bhdv->bhv", k[:, :, i], state)
+                    state = state - k[:, :, i, :, None] * erase[:, :, None, :]
+                    scale = (-torch.expm1(2 * log_a[:, :, i])).clamp_min(0).sqrt()
+                    value = value * scale * (beta[:, :, i] / self.config.beta_max)
+                elif delta_rule:
                     value = beta[:, :, i] * (value - torch.einsum("bhd,bhdv->bhv", k[:, :, i], state))
                 state = state + j[:, :, i, :, None] * value[:, :, None, :]
             outputs.append(torch.einsum("bhd,bhdv->bhv", q[:, :, i], state))
@@ -614,7 +624,7 @@ class LinearAttentionMixer(nn.Module):
         state = q.new_zeros(b, h, d, v.shape[-1]) if initial_state is None else initial_state.float()
         outputs = []
         chunk = min(self.config.chunk_size, 32) if self.mixer_type == "kda" else self.config.chunk_size
-        delta_rule = self.mixer_type in {"deltanet", "gdn", "kda", "gdn2", "ttt_linear"}
+        delta_rule = self.mixer_type in {"deltanet", "gdn", "kda", "gdn2", "stable_gdn2", "ttt_linear"}
         for start in range(0, t, chunk):
             stop = min(start + chunk, t)
             qc, kc, vc, jc = (z[:, :, start:stop] for z in (q, k, v, j))
@@ -627,11 +637,23 @@ class LinearAttentionMixer(nn.Module):
             weights = diff.masked_fill(~causal[None, None, :, :, None], 0).exp()
             weights = weights * causal[None, None, :, :, None]
             propagated = prefix.exp().unsqueeze(-1) * state.unsqueeze(2)
+            stable = self.mixer_type == "stable_gdn2"
+            if stable:
+                scale = (-torch.expm1(2 * log_a[:, :, start:stop])).clamp_min(0).sqrt()
+                external = vc * scale * (bc / self.config.beta_max)
+                # Known j-writes form the forcing term; only symmetric k-erases
+                # participate in the SAME unit-lower-triangular WY solve.
+                write_keys = jc
+                jc = kc
             if delta_rule:
                 interaction = torch.einsum("bhid,bhijd,bhjd->bhij", kc, weights, jc)
                 lower = (interaction * bc).tril(diagonal=-1)
                 identity = torch.eye(n, device=q.device, dtype=torch.float32)
                 rhs = bc * (vc - torch.einsum("bhid,bhidv->bhiv", kc, propagated))
+                if stable:
+                    cross = torch.einsum("bhid,bhijd,bhjd->bhij", kc, weights, write_keys)
+                    rhs = -bc * (torch.einsum("bhid,bhidv->bhiv", kc, propagated)
+                                 + cross.tril(diagonal=-1) @ external)
                 # WY/UT representation: residual writes satisfy (I+L) r = rhs.
                 if q.device.type == "mps":
                     # Some PyTorch MPS versions lack solve_triangular. Native
@@ -648,8 +670,13 @@ class LinearAttentionMixer(nn.Module):
                 writes = vc
             attention = torch.einsum("bhid,bhijd,bhjd->bhij", qc, weights, jc)
             outputs.append(torch.einsum("bhid,bhidv->bhiv", qc, propagated) + attention @ writes)
+            if stable:
+                direct = torch.einsum("bhid,bhijd,bhjd->bhij", qc, weights, write_keys)
+                outputs[-1] = outputs[-1] + direct @ external
             terminal_keys = weights[:, :, -1] * jc
             state = propagated[:, :, -1] + torch.einsum("bhjd,bhjv->bhdv", terminal_keys, writes)
+            if stable:
+                state = state + torch.einsum("bhjd,bhjv->bhdv", weights[:, :, -1] * write_keys, external)
         return (torch.cat(outputs, dim=2) if outputs else v.new_empty(b, h, 0, v.shape[-1])), state
 
     def _forward_mode(self, x, mode, *, shared_kv=None, v0=None, v_aug=None):

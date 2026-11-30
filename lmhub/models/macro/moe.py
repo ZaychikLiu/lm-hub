@@ -17,6 +17,8 @@ class DenseFFN(nn.Module):
         self.w_up = nn.Linear(config.d_model, config.d_ff, bias=False)
         self.w_gate = nn.Linear(config.d_model, config.d_ff, bias=False) if self.kind == 'swiglu' else None
         self.w_down = nn.Linear(config.d_ff, config.d_model, bias=False)
+        self.conv = nn.Conv1d(config.d_ff, config.d_ff, config.conv_kernel_size,
+                              groups=config.d_ff, bias=False) if config.ffn == 'conv_swiglu' else None
 
     def forward(self, x: Tensor, token_ids: Tensor | None = None) -> tuple[Tensor, Tensor]:
         up = self.w_up(x)
@@ -26,6 +28,8 @@ class DenseFFN(nn.Module):
             h = F.silu(self.w_gate(x)) * up
             if self.clamp > 0:
                 h = h.clamp(-self.clamp, self.clamp)
+        if self.conv is not None:
+            h = self.conv(F.pad(h.transpose(-1, -2), (self.conv.kernel_size[0] - 1, 0))).transpose(-1, -2)
         return self.w_down(h), x.new_zeros((), dtype=torch.float32)
 
 
@@ -184,7 +188,7 @@ class LatentMoE(MoEFFN):
 
 def build_ffn(config: LMConfig, layer_idx: int,
               shared_experts_pool: nn.ModuleList | None = None) -> nn.Module:
-    if config.ffn in ('swiglu', 'relu2') or layer_idx < config.moe_dense_prefix_layers:
+    if config.ffn in ('swiglu', 'relu2', 'conv_swiglu') or layer_idx < config.moe_dense_prefix_layers:
         return DenseFFN(config)
     cls = LatentMoE if config.ffn == 'latent_moe' else MoEFFN
     return cls(config, layer_idx, shared_experts_pool)

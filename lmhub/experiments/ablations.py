@@ -56,10 +56,11 @@ ABLATION_SUITES: dict[str, dict[str, Any]] = {
          "+Smear+Backout": dict(use_smear=True, use_backout=True)}, 'Composable attention modifier mechanisms'),
     "residual_highways": _suite(
         "Residual highways", "residual", "Fixed dense shell and normalization; vary the depth-routing mechanism.", {},
-        {title: dict(residual=value) for title, value in (
+        {**{title: dict(residual=value) for title, value in (
             ("PreNorm", "prenorm"), ("PeriNorm", "perinorm"), ("HC", "hc"), ("mHC", "mhc"),
             ("mHC-lite", "mhc_lite"), ("SimpleHC", "simple_hc"), ("AttnRes", "attnres"),
             ("Block-AttnRes", "block_attnres"), ("MHAR", "mhar"), ("nGPT", "ngpt"))},
+         "Model Carving": dict(carving_gates=True)},
         'Residual highway mechanisms across depth'),
     "attnres_2x2x2_factorial": _suite(
         "AttnRes 2 × 2 × 2 factorial", "attnres_factorial",
@@ -77,12 +78,14 @@ ABLATION_SUITES: dict[str, dict[str, Any]] = {
          "Hash": dict(moe_balance="hash"), "Zero-Expert Top-P": dict(moe_balance="zero_expert_top_p"),
          "Shared-Pool": dict(moe_shared_pool=True)}, 'MoE routing and load-balancing policies'),
     "loop_depth_triple_aligned": _suite(
-        "Loop depth and SMELT gaps", "loop_mode", "Two repeats configured for every arm; loop_mode=none executes once. Report parameter/cache gaps.",
+        "Loop depth and SMELT gaps", "loop_mode", "Two repeats per arm except URM (four, final two differentiated); loop_mode=none executes once. URM is a bundled intervention. Report parameter/cache gaps.",
         dict(loop_repeats=2, huginn_mean=2.0, huginn_sigma=0.0),
-        {title: dict(loop_mode=value) for title, value in (
+        {**{title: dict(loop_mode=value) for title, value in (
             ("Dense (1x)", "none"), ("ABCABC (2x)", "abcabc"), ("Huginn P-R-C (2x)", "prc"),
             ("Ouro Multi-Exit", "ouro"), ("DeepLoop", "deeploop"), ("UT-ACT", "ut_act"),
-            ("PLT", "plt"), ("DiscoLoop", "discoloop"))}, 'Looped-depth mechanism and SMELT alignment study'),
+            ("PLT", "plt"), ("DiscoLoop", "discoloop"))},
+         "URM (ConvSwiGLU+TBPTL)": dict(ffn="conv_swiglu", loop_mode="fixed_recursive",
+                                        loop_repeats=4, loop_truncate_bptt=2)}, 'Looped-depth mechanism and SMELT alignment study'),
     "optimizer_comparison": _suite(
         "Optimizer comparison", "optimizer", "Identical Dense GQA architecture, seed, initialization, batches and token budget.", {},
         {title: dict(optimizer=value) for title, value in (
@@ -94,7 +97,7 @@ ABLATION_SUITES: dict[str, dict[str, Any]] = {
     "linear_families_isoflop": _suite(
         "Linear mixer families", "mixer_mechanism", "Common NoPE shell; QKVO-RoPE is an explicit DeltaNet variant.", dict(pe="nope"),
         {title: dict(mixer=mixer, **options) for title, mixer, options in (
-            ("GDN", "gdn", {}), ("KDA", "kda", {}), ("DeltaNet", "deltanet", {}),
+            ("GDN", "gdn", {}), ("Stable GDN-2", "stable_gdn2", {}), ("KDA", "kda", {}), ("DeltaNet", "deltanet", {}),
             ("DeltaNet+QKVO-RoPE", "deltanet", dict(use_qkvo_rope=True)), ("GLA", "gla", {}),
             ("Mamba-2", "mamba2", {}), ("Mamba-3", "mamba3", {}), ("RWKV-7", "rwkv7", {}),
             ("HGRN2", "hgrn2", {}), ("DeltaProduct", "deltaproduct", {}), ("MoM/SSE", "mom", {}),

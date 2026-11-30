@@ -1,6 +1,6 @@
-# Engineering Playbook (7 Principles & 28 Rules)
+# Engineering Playbook (7 Principles & 31 Rules)
 
-LM Hub encodes seven design principles and twenty-eight empirical stability rules into both automated tests and the Observatory's `#docs` reader (`lmhub/experiments/export_data.py`).
+LM Hub encodes seven design principles and thirty-one empirical stability rules into both automated tests and the Observatory's `#docs` reader (`lmhub/experiments/export_data.py`).
 
 ## Seven Design Principles
 
@@ -12,4 +12,4 @@ LM Hub encodes seven design principles and twenty-eight empirical stability rule
 6. **Serving-Aware Architecture Choices**: Weigh HBM bandwidth, TP/EP communication, prefill/decode intensity, and prefix caching early.
 7. **Reproducible Evidence**: Freeze protocols, fingerprint configs/sources, enforce compute tolerances, and state failure boundaries candidly.
 
-See the interactive searchable rule table inside **Observatory -> 06 Docs & Playbook -> 28 Engineering Rules** for all 28 domain-tagged failure modes and verification rules.
+See the interactive searchable rule table inside **Observatory -> 06 Docs & Playbook -> 31 Engineering Rules** for all 31 domain-tagged failure modes and verification rules (including symmetric erase & decay-constrained writes for $O(\sqrt{T})$ linear state bounds, static carving vs batched early-exit utilization, and pretokenization normalization + `int64` pair counting in tokenizers).

@@ -26,7 +26,7 @@ def tiny_preset(name):
 
 
 def test_registry_has_all_28_presets():
-    assert len(PRESETS) >= 125
+    assert len(PRESETS) == 129
     original = {
         'dense_gqa', 'dense_mha', 'gdn', 'kda', 'deltanet', 'gla', 'mamba2',
         'dsa', 'nsa', 'moba', 'mla', 'yoco', 'yoco_pp',
@@ -36,6 +36,28 @@ def test_registry_has_all_28_presets():
     }
     assert len(original) == 28
     assert original <= PRESETS.keys()
+
+
+@pytest.mark.parametrize('name,family,domain,arxiv,options', [
+    ('stable_gdn2', 'linear', '1.1', '2611.34051',
+     dict(mixer='stable_gdn2', pe='nope')),
+    ('model_carving', 'residual', '2.4', '2611.27962', dict(carving_gates=True)),
+    ('model_carving_attnres', 'residual', '2.4', '2611.27962',
+     dict(residual='block_attnres', carving_gates=True)),
+    ('loop_urm', 'looped', '2.2', '2512.14693',
+     dict(ffn='conv_swiglu', loop_mode='fixed_recursive', loop_repeats=4, loop_truncate_bptt=2)),
+])
+def test_public_mechanism_preset_metadata_and_json(name, family, domain, arxiv, options):
+    from lmhub.models.registry import PRESET_META
+
+    config = get_preset(name)
+    assert config.family == family
+    assert PRESET_META[name]['domain_code'] == domain
+    assert PRESET_META[name]['arxiv_id'] == arxiv
+    for key, value in options.items():
+        assert getattr(config, key) == value
+    path = Path(__file__).resolve().parents[1] / 'configs' / family / f'{name}.json'
+    assert LMConfig.from_dict(json.loads(path.read_text())) == config
 
 
 @pytest.mark.parametrize('name', sorted(PRESETS))
@@ -96,7 +118,7 @@ CONFIG_PATHS = sorted((Path(__file__).resolve().parents[1] / 'configs').glob('*/
 
 
 def test_fourteen_config_files_present():
-    assert len(CONFIG_PATHS) >= 125
+    assert len(CONFIG_PATHS) >= 129
 
 
 @pytest.mark.parametrize('path', CONFIG_PATHS, ids=lambda p: f'{p.parent.name}/{p.name}')

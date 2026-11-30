@@ -1,6 +1,6 @@
-# Verification Labs (20 Hypotheses)
+# Verification Labs (24 Hypotheses)
 
-Beyond aggregate benchmark losses, LM Hub ships **20 deterministic CPU-verifiable hypothesis labs** (`lmhub/experiments/conjectures.py`) designed to expose subtle failure modes, invariance breaks, and precision hazards directly in code.
+Beyond aggregate benchmark losses, LM Hub ships **24 deterministic CPU-verifiable hypothesis labs** (`lmhub/experiments/conjectures.py`) designed to expose subtle failure modes, invariance breaks, and precision hazards directly in code.
 
 ## Coverage by Category
 
@@ -17,6 +17,7 @@ Beyond aggregate benchmark losses, LM Hub ships **20 deterministic CPU-verifiabl
   - Two-layer `TTT-MLP` adaptation vs linear `TTT` and `LaCT` inner losses
   - Neumann inverse & FlashBias oracle comparisons
   - Asymmetric rank-1 recurrent state amplification probe
+  - `stable_gdn2_sqrt_t_bound`: symmetric erase & decay-constrained write bounding state growth at $O(\sqrt{T})$ with chunk/recurrent parity $< 10^{-4}$
   - Windowed attention & learnable sink routing factorial
   - Hybrid local/global learning competition under LR throttling
 - **Architecture, Optimization & Alignment**:
@@ -25,6 +26,9 @@ Beyond aggregate benchmark losses, LM Hub ships **20 deterministic CPU-verifiabl
   - RLVR rollout-policy distribution mismatch (`TIS` & sequence-level correction)
   - Hyperball vs Muon angular step matching and momentum warmup
   - Engram weight-decay exclusion & parity state-tracking diagnostics
+  - `model_carving_vs_batch_early_exit`: static sublayer carving FLOPs savings vs batched early-exit utilization bottleneck
+  - `platos_key_procrustes_transfer`: gradient-free orthogonal Procrustes alignment ($R^* = U V^\top$) across frozen representations
+  - `convextok_lp_bound_and_i32_audit`: greedy merge vs convex LP compression bound, pretokenization normalization, and int32 pair-counter overflow audit
 
 Inspect every lab interactively in the Observatory under `#ablations`, or run them locally from the CLI:
 

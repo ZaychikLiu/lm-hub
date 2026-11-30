@@ -152,7 +152,7 @@ def run_coordinate_check(
                             if group.get("role") in {"norm_1d", "gate_1d", "memory_no_wd"}:
                                 group["weight_decay"] = 0.0
                     linear_mixers = {"fox", "retnet", "gla", "deltanet", "gdn", "kda",
-                                     "gdn2", "mamba2", "ttt_linear", "titans"}
+                                     "gdn2", "stable_gdn2", "mamba2", "ttt_linear", "titans"}
                     applicable = (bool(linear_mixers.intersection(config.resolved_layer_mixers()))
                                   or config.family in {"linear", "hybrid"})
                     parity = {"skipped": True, "reason": "No linear/recurrent mixer configured"}

@@ -105,7 +105,7 @@ def check_batch_invariance(model, input_ids) -> dict[str, Any]:
 def run_parity_suite(model, input_ids) -> dict[str, Any]:
     from .precision import measure_precision_distortion
     config = getattr(model, "config", getattr(model, "cfg", None))
-    linear = {"fox", "retnet", "gla", "deltanet", "gdn", "kda", "gdn2", "mamba2", "ttt_linear", "titans"}
+    linear = {"fox", "retnet", "gla", "deltanet", "gdn", "kda", "gdn2", "stable_gdn2", "mamba2", "ttt_linear", "titans"}
     mixers = config.resolved_layer_mixers() if config is not None and hasattr(config, "resolved_layer_mixers") else ()
     applicable = bool(linear.intersection(mixers)) or getattr(config, "family", "") in ("linear", "hybrid")
     return {"chunk_vs_recurrent": check_chunk_vs_recurrent_parity(model, input_ids) if applicable else

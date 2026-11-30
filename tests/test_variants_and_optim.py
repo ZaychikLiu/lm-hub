@@ -258,3 +258,213 @@ def test_flashbias_absorption_preserves_scores_and_gradients():
         torch.testing.assert_close(lhs, rhs)
     with pytest.raises(ValueError):
         flashbias_absorb(q, k, u, v, scale=-1)
+
+
+@pytest.mark.parametrize('feature', [
+    {'mixer': 'stable_gdn2', 'pe': 'nope'},
+    {'ffn': 'conv_swiglu'},
+    {'carving_gates': True},
+    {'carving_gates': True, 'residual': 'block_attnres'},
+    {'ffn': 'conv_swiglu', 'loop_mode': 'fixed_recursive', 'loop_repeats': 4,
+     'loop_truncate_bptt': 2, 'loop_prelude_layers': 0, 'loop_coda_layers': 0},
+])
+def test_new_public_mechanisms_cost_causality_and_gradients(feature):
+    torch.manual_seed(107)
+    config = tiny(**feature)
+    report = audit_model_cost(config)
+    assert report['zero_real_weight_allocation'] is True
+    assert report['unknown_ops'] == {}
+    assert report['forward_flops'] > 0 and report['backward_flops'] > 0
+    model = ModularLM(config)
+    ids = torch.arange(14).reshape(2, 7)
+    assert_causal(model, ids)
+    model.train()
+    result = model(ids, ids.roll(-1, -1))
+    result['loss'].backward()
+    assert all(torch.isfinite(p.grad).all() for p in model.parameters() if p.grad is not None)
+    assert model.blocks[-1].ffn.w_down.weight.grad.abs().sum() > 0
+
+
+@pytest.mark.parametrize('kernel', [1, 4, 9])
+def test_conv_swiglu_matches_left_padded_depthwise_reference(kernel):
+    from lmhub.models.macro.moe import DenseFFN
+    torch.manual_seed(109)
+    layer = DenseFFN(tiny(ffn='conv_swiglu', conv_kernel_size=kernel))
+    x = torch.randn(2, 7, 16, requires_grad=True)
+    h = torch.nn.functional.silu(layer.w_gate(x)) * layer.w_up(x)
+    expected = torch.zeros_like(h)
+    for offset in range(kernel):
+        lag = kernel - 1 - offset
+        if lag < h.shape[1]:
+            expected[:, lag:] += h[:, :h.shape[1] - lag] * layer.conv.weight[:, 0, offset]
+    output, aux = layer(x)
+    torch.testing.assert_close(output, layer.w_down(expected), atol=2e-7, rtol=2e-5)
+    assert aux.item() == 0
+    assert layer.conv.groups == layer.conv.in_channels == layer.conv.out_channels == 24
+    output.square().sum().backward()
+    assert layer.conv.weight.grad.abs().sum() > 0
+
+
+@pytest.mark.parametrize('residual', ['prenorm', 'block_attnres'])
+def test_model_carving_gate_and_l1_gradients(residual):
+    torch.manual_seed(113)
+    model = ModularLM(tiny(carving_gates=True, carving_l1_coef=.03, residual=residual))
+    ids = torch.arange(14).reshape(2, 7)
+    for block in model.blocks:
+        torch.testing.assert_close(block.carving_weights, torch.ones(2))
+        with torch.no_grad():
+            block.carving_weights.copy_(torch.tensor([.25, .75]))
+    result = model(ids, ids.roll(-1, -1))
+    torch.testing.assert_close(result['aux_loss'], torch.tensor(.03))
+    result['aux_loss'].backward(retain_graph=True)
+    for block in model.blocks:
+        torch.testing.assert_close(block.carving_weights.grad, torch.full((2,), .015))
+    model.zero_grad(set_to_none=True)
+    result['ce_loss'].backward()
+    for block in model.blocks:
+        assert (block.carving_weights.grad.abs() > 0).all()
+        assert torch.isfinite(block.carving_weights.grad).all()
+
+
+def test_model_carving_clamped_zero_gates_remove_both_branches():
+    from lmhub.models.lm import ModularBlock
+    block = ModularBlock(tiny(carving_gates=True), 0, 'mha', 'nope')
+    x = torch.randn(2, 7, 16, requires_grad=True)
+    with torch.no_grad():
+        block.carving_weights.fill_(-1)
+    output, aux, _ = block(x)
+    torch.testing.assert_close(output, x, atol=0, rtol=0)
+    assert aux.item() == 0
+    (output.square().sum() + aux).backward()
+    torch.testing.assert_close(block.carving_weights.grad, torch.zeros(2))
+    assert block.ffn.w_down.weight.grad.count_nonzero() == 0
+
+
+@pytest.mark.parametrize('residual', ['prenorm', 'block_attnres'])
+@pytest.mark.parametrize('truncate', [0, 1, 2, 4, 6])
+def test_tbptl_keeps_only_final_loop_gradients(residual, truncate):
+    torch.manual_seed(127)
+    config = tiny(loop_mode='fixed_recursive', loop_repeats=4,
+                  loop_truncate_bptt=truncate, loop_prelude_layers=0,
+                  loop_coda_layers=0, residual=residual, tie_embeddings=False)
+    model = ModularLM(config)
+    activations = []
+    def capture(module, args, output):
+        output[0].retain_grad()
+        activations.append(output[0])
+    handles = [block.ffn.register_forward_hook(capture) for block in model.blocks]
+    ids = torch.arange(14).reshape(2, 7)
+    result = model(ids, ids.roll(-1, -1))
+    result['loss'].backward()
+    for handle in handles:
+        handle.remove()
+    assert len(activations) == 8
+    cutoff = (4 - truncate) * 2 if 0 < truncate < 4 else 0
+    for index, activation in enumerate(activations):
+        if index < cutoff:
+            assert activation.grad is None
+        else:
+            assert activation.grad is not None and activation.grad.abs().sum() > 0
+    with torch.no_grad():
+        reference = ModularLM(config.with_updates(loop_truncate_bptt=0))
+        reference.load_state_dict(model.state_dict())
+        torch.testing.assert_close(result['logits'], reference(ids)['logits'], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize('chunk_size', [1, 3, 16])
+@pytest.mark.parametrize('beta_max', [.5, 1.95])
+@pytest.mark.parametrize('qk_norm', [False, True])
+def test_stable_gdn2_fp32_chunk_recurrent_parity(chunk_size, beta_max, qk_norm):
+    from lmhub.models.mixers.linear import LinearAttentionMixer
+    torch.manual_seed(131)
+    config = tiny(mixer='stable_gdn2', pe='nope', chunk_size=chunk_size,
+                  beta_max=beta_max, qk_norm=qk_norm)
+    mixer = LinearAttentionMixer(config, 0, 'stable_gdn2')
+    assert 'stable_gdn2' not in mixer._SPECIAL
+    x = torch.randn(2, 37, 16, requires_grad=True)
+    prepared = mixer._prepare(x)
+    initial = torch.randn(2, 2, 8, 8)
+    recurrent, recurrent_state = mixer._recurrent(*prepared, initial_state=initial)
+    chunkwise, chunkwise_state = mixer._chunkwise(*prepared, initial_state=initial)
+    assert recurrent.dtype == chunkwise.dtype == torch.float32
+    assert (chunkwise - recurrent).abs().max().item() < 1e-4
+    assert (chunkwise_state - recurrent_state).abs().max().item() < 1e-4
+    chunk_grad = torch.autograd.grad(chunkwise.square().sum(), x, retain_graph=True)[0]
+    recurrent_grad = torch.autograd.grad(recurrent.square().sum(), x, retain_graph=True)[0]
+    torch.testing.assert_close(chunk_grad, recurrent_grad, atol=2e-5, rtol=2e-4)
+    output_chunk = mixer(x, exec_mode='chunkwise')[0]
+    output_recurrent = mixer(x, exec_mode='recurrent')[0]
+    assert (output_chunk - output_recurrent).abs().max().item() < 1e-4
+    q, k, _, _, beta, _ = prepared
+    assert beta.min() >= 0 and beta.max() <= beta_max
+    torch.testing.assert_close(q.norm(dim=-1), torch.ones_like(q[..., 0]))
+    torch.testing.assert_close(k.norm(dim=-1), torch.ones_like(k[..., 0]))
+
+
+@pytest.mark.parametrize('residual', ['prenorm', 'block_attnres'])
+def test_tbptl_recursive_prelude_and_coda_follow_actual_plan(residual):
+    torch.manual_seed(137)
+    model = ModularLM(tiny(n_layers=4, ffn='conv_swiglu', loop_mode='fixed_recursive',
+                           loop_repeats=4, loop_truncate_bptt=2, residual=residual))
+    plan = model.loop.execution_plan()
+    assert plan == [(0, 0), (1, 0), (2, 0), (1, 1), (2, 1),
+                    (1, 2), (2, 2), (1, 3), (2, 3), (3, 3)]
+    activations = []
+    def capture(module, args, output):
+        output[0].retain_grad()
+        activations.append(output[0])
+    handles = [block.ffn.register_forward_hook(capture) for block in model.blocks]
+    ids = torch.arange(14).reshape(2, 7)
+    model(ids, ids.roll(-1, -1))['loss'].backward()
+    for handle in handles:
+        handle.remove()
+    assert len(activations) == len(plan)
+    for (_, step), activation in zip(plan, activations):
+        if step < 2:
+            assert activation.grad is None
+        else:
+            assert activation.grad is not None and activation.grad.abs().sum() > 0
+
+
+def test_stable_gdn2_symmetric_erase_and_coherent_write_bound():
+    from lmhub.models.mixers.linear import LinearAttentionMixer
+    torch.manual_seed(139)
+    mixer = LinearAttentionMixer(tiny(mixer='stable_gdn2', beta_max=1.95), 0, 'stable_gdn2')
+    k = torch.nn.functional.normalize(torch.randn(2, 2, 32, 8), dim=-1)
+    j = torch.nn.functional.normalize(torch.randn_like(k), dim=-1)
+    k[:, :, 0] = 0
+    k[:, :, 0, 0] = 1
+    j[:, :, 0] = 0
+    j[:, :, 0, 1] = 1
+    state = torch.zeros(2, 2, 8, 8)
+    state[..., 0, 0] = 1
+    values = torch.zeros_like(k)
+    beta = torch.full((2, 2, 32, 1), 1.95)
+    log_a = torch.full_like(beta, -1e-7)
+    # Every actual recurrent transition must contract, even with independent j.
+    for step in range(32):
+        previous_norm = state.norm(dim=(-2, -1))
+        sl = slice(step, step + 1)
+        _, state = mixer._recurrent(k[:, :, sl], k[:, :, sl], values[:, :, sl],
+                                    log_a[:, :, sl], beta[:, :, sl], j[:, :, sl], state)
+        assert (state.norm(dim=(-2, -1)) <= previous_norm + 1e-6).all()
+
+    length = 1024
+    k = torch.zeros(1, 1, length, 8)
+    k[..., 0] = 1
+    j = torch.zeros_like(k)
+    j[..., 1] = 1
+    values = k.clone()
+    beta = torch.full((1, 1, length, 1), 1.95)
+    prefix_bound = torch.arange(1, length + 1, dtype=torch.float32).sqrt()
+    # All writes align with the same state direction, including the zero-decay
+    # limit; q=j reads its entire norm without duplicating the recurrence.
+    for decay in (-1e-4, -1e-8, 0.0):
+        output, state = mixer._recurrent(j, k, values, torch.full_like(beta, decay), beta, j)
+        norms = output.norm(dim=-1).flatten()
+        assert (norms <= prefix_bound + 2e-5).all()
+        torch.testing.assert_close(norms[-1], state.norm(), atol=1e-6, rtol=1e-6)
+        if decay == 0:
+            assert state.count_nonzero() == 0
+        else:
+            assert norms[-1] > norms[0] > 0

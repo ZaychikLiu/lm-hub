@@ -47,6 +47,7 @@ class ModularBlock(nn.Module):
         self.post1 = build_norm(config.norm, config.d_model, config.norm_eps) if config.residual == "perinorm" else nn.Identity()
         self.post2 = build_norm(config.norm, config.d_model, config.norm_eps) if config.residual == "perinorm" else nn.Identity()
         self.dropout = nn.Dropout(config.dropout)
+        self.carving_weights = nn.Parameter(torch.ones(2)) if config.carving_gates else None
         self.alpha = (2 * config.n_layers) ** 0.25 if config.residual == "deepnorm" else 1.0
         self.hc = config.residual in HC_MODES
         self.attnres = config.residual in DEPTH_MODES
@@ -96,6 +97,8 @@ class ModularBlock(nn.Module):
             v_aug = v_aug.reshape(b, t, self.config.n_kv_heads, self.config.head_dim).transpose(1, 2)
             v_aug = v_aug.repeat_interleave(self.config.n_heads // self.config.n_kv_heads, dim=1)
         aux = x.new_zeros((), dtype=torch.float32)
+        if self.carving_weights is not None:
+            aux = aux + self.config.carving_l1_coef * self.carving_weights.clamp(0.0, 1.0).mean()
         extras: dict[str, Any] = {}
         gate_src = x.mean(dim=-2) if self.hc else x
         for idx, norm in enumerate((self.norm1, self.norm2)):
@@ -128,6 +131,8 @@ class ModularBlock(nn.Module):
                 out = out + self.x0_lambdas[idx].to(out.dtype) * embedded
             if self.config.residual == "perinorm":
                 out = (self.post1 if idx == 0 else self.post2)(out)
+            if self.carving_weights is not None:
+                out = out * self.carving_weights[idx].clamp(0.0, 1.0)
             out = self.dropout(out) * residual_scale
             if self.hc:
                 x = self.routes[idx].write(x, out, ctx)
@@ -229,12 +234,20 @@ class ModularLM(nn.Module):
         active = torch.ones_like(ids, dtype=embedded.dtype).unsqueeze(-1)
         previous_exit = x
         plan = [(i, 0) for i in range(len(self.blocks))] if single_pass else self.loop.execution_plan()
+        total_steps = max(step for _, step in plan) + 1
+        truncate = self.config.loop_truncate_bptt
         for pos, (layer_idx, step) in enumerate(plan):
             block = self.blocks[layer_idx]
             if step != previous_step:
                 if cumulative is not None and "recurrence" in cumulative:
                     recurrence = cumulative["recurrence"]
                     x = x + (recurrence - x.mean(-2)).unsqueeze(-2) if hc else recurrence
+                if 0 < truncate < total_steps and step == total_steps - truncate:
+                    x = x.detach()
+                    sources = [source.detach() for source in sources]
+                    prediction_sources = [source.detach() for source in prediction_sources]
+                    prediction = prediction.detach() if prediction is not None else None
+                    aux = aux.detach()
                 step_start = x
                 flat = x.mean(-2) if hc else x
                 loop_input = self.loop.reembed(flat, self.token_embedding.weight) if self.config.loop_mode == "discoloop" and step > 0 else flat
