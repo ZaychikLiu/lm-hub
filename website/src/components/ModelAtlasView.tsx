@@ -1,46 +1,63 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import type { Lang, PluginRecord, PresetRecord, Theme } from '../lib/types';
+import type { IsoFlopRow, Lang, PluginRecord, PresetRecord, T3ScalingManifest, Theme } from '../lib/types';
 import { familyLabel, t } from '../lib/i18n';
 import { toneForFamily } from '../lib/palette';
-import { fmtBytes, fmtCount, fmtFlops } from '../lib/math';
+import { fmtBytes, fmtCount, fmtFlops, fmtNum } from '../lib/math';
+import { ArchDiagram } from './ArchDiagram';
+import { MechanismStudio } from './MechanismStudio';
 
 interface ModelAtlasViewProps {
   presets: PresetRecord[];
   pluginsInput: Record<string, PluginRecord> | PluginRecord[];
+  runs: IsoFlopRow[];
+  t3: T3ScalingManifest;
   activeFamily: string;
+  initialSection?: string | null;
+  initialCellId?: string | null;
   lang: Lang;
   theme: Theme;
   onSelectPreset: (presetName: string) => void;
+  onCompareRun: (presetName: string) => void;
+  onResetFamily: () => void;
 }
 
 const PAGE_SIZE = 9;
-type SimMode = 'linear_vs_attn' | 'deltanet' | 'mla' | 'looped';
+const REPO = 'https://github.com/ZaychikLiu/lm-hub';
 
 export const ModelAtlasView: React.FC<ModelAtlasViewProps> = ({
   presets,
   pluginsInput,
+  runs,
+  t3,
   activeFamily,
+  initialSection,
+  initialCellId,
   lang,
   theme,
   onSelectPreset,
+  onCompareRun,
+  onResetFamily,
 }) => {
   const plugins = useMemo(
     () => (Array.isArray(pluginsInput) ? pluginsInput : Object.values(pluginsInput ?? {})),
     [pluginsInput],
   );
+  const measuredMap = useMemo(() => new Map(runs.map((r) => [r.preset, r])), [runs]);
   const [query, setQuery] = useState('');
   const [page, setPage] = useState(0);
-  const [sim, setSim] = useState<SimMode>('linear_vs_attn');
-  const [step, setStep] = useState(3);
-  const [playing, setPlaying] = useState(false);
+  const [selectedT3Cell, setSelectedT3Cell] = useState(initialCellId ?? t3.cells[0]?.id ?? 'dense_L16');
+  const [copiedCmd, setCopiedCmd] = useState(false);
 
   useEffect(() => {
-    if (!playing) return;
-    const timer = window.setInterval(() => {
-      setStep((s) => (s + 1) % 8);
-    }, 650);
-    return () => window.clearInterval(timer);
-  }, [playing]);
+    if (initialCellId) setSelectedT3Cell(initialCellId);
+  }, [initialCellId]);
+
+  useEffect(() => {
+    if (initialSection === 'contribute') {
+      const el = document.getElementById('contribute-section');
+      el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }, [initialSection, initialCellId]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -60,6 +77,21 @@ export const ModelAtlasView: React.FC<ModelAtlasViewProps> = ({
   const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const safePage = Math.min(page, pageCount - 1);
   const pageItems = filtered.slice(safePage * PAGE_SIZE, (safePage + 1) * PAGE_SIZE);
+
+  const visiblePages = useMemo(() => {
+    if (pageCount <= 7) return Array.from({ length: pageCount }, (_, i) => i);
+    const out = new Set<number>([0, pageCount - 1, safePage, Math.max(0, safePage - 1), Math.min(pageCount - 1, safePage + 1)]);
+    return Array.from(out).sort((a, b) => a - b);
+  }, [pageCount, safePage]);
+
+  const cliSnippet = `python3 -m lmhub train --preset dense_gqa --steps 60 --out runs/${selectedT3Cell}\npython3 -m lmhub audit-run runs/${selectedT3Cell} --output audit.json\npython3 -m lmhub export-run --run-dir runs/${selectedT3Cell} --run-id ${selectedT3Cell} --title "${selectedT3Cell}" --method-id ${selectedT3Cell.split('_')[0]} --audit-path audit.json`;
+
+  const handleCopyCli = () => {
+    navigator.clipboard?.writeText(cliSnippet).then(() => {
+      setCopiedCmd(true);
+      window.setTimeout(() => setCopiedCmd(false), 1800);
+    });
+  };
 
   return (
     <section className="section-block">
@@ -86,83 +118,138 @@ export const ModelAtlasView: React.FC<ModelAtlasViewProps> = ({
         />
       </div>
 
-      <div className="three-col">
-        {pageItems.map((p) => {
-          const tone = toneForFamily(p.family, theme);
-          return (
-            <article
-              key={p.name}
-              className="card card-interactive"
-              role="button"
-              tabIndex={0}
-              onClick={() => onSelectPreset(p.name)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  onSelectPreset(p.name);
-                }
-              }}
-            >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 8 }}>
-                <span className="family-tag" style={{ background: tone.soft, color: tone.ink }}>
-                  {familyLabel(p.family, lang)}
-                </span>
-                <span className="mono" style={{ fontSize: 12, color: 'var(--muted)' }}>
-                  {p.domain_code}
-                </span>
-              </div>
-              <h2 style={{ margin: '0 0 2px', fontSize: 15.5, color: 'var(--ink-strong)' }}>
-                {p.title}
-              </h2>
-              <div className="mono" style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 8 }}>
-                {p.name} {p.arxiv_id ? `· ${p.arxiv_id}` : ''}
-              </div>
-              <p style={{ margin: '0 0 12px', fontSize: 13, color: 'var(--ink-soft)', minHeight: 40 }}>
-                {p.tagline}
-              </p>
-              <div className="multiple-kpis">
-                <div className="kpi-cell">
-                  <span>{t(lang, 'paramsActive')}</span>
-                  <strong>{fmtCount(p.cost_audit.params_active)}</strong>
-                </div>
-                <div className="kpi-cell">
-                  <span>{t(lang, 'flopsPerTok')}</span>
-                  <strong>{fmtFlops(p.cost_audit.flops_per_token)}</strong>
-                </div>
-                <div className="kpi-cell">
-                  <span>{t(lang, 'kvPerTok')}</span>
-                  <strong>{fmtBytes(p.cost_audit.kv_or_state_bytes_per_token)}</strong>
-                </div>
-              </div>
-            </article>
-          );
-        })}
-      </div>
-
-      <div className="pagination-bar" style={{ marginBottom: 24 }}>
-        <span>
-          {t(lang, 'pageWord')} {safePage + 1} / {pageCount} · {filtered.length} {t(lang, 'presetsWord')}
-        </span>
-        <div style={{ display: 'flex', gap: 8 }}>
+      {pageItems.length === 0 ? (
+        <div className="empty-state" style={{ marginBottom: 24 }}>
+          <p>{t(lang, 'noResults')}</p>
           <button
             type="button"
             className="btn-secondary"
-            disabled={safePage === 0}
-            onClick={() => setPage((x) => Math.max(0, x - 1))}
+            onClick={() => {
+              setQuery('');
+              setPage(0);
+              onResetFamily();
+            }}
           >
-            {t(lang, 'prevPage')}
-          </button>
-          <button
-            type="button"
-            className="btn-secondary"
-            disabled={safePage >= pageCount - 1}
-            onClick={() => setPage((x) => Math.min(pageCount - 1, x + 1))}
-          >
-            {t(lang, 'nextPage')}
+            {t(lang, 'resetFilter')}
           </button>
         </div>
-      </div>
+      ) : (
+        <>
+          <div className="three-col">
+            {pageItems.map((p) => {
+              const tone = toneForFamily(p.family, theme);
+              const measured = measuredMap.get(p.name);
+              return (
+                <article
+                  key={p.name}
+                  className="card card-interactive"
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => onSelectPreset(p.name)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      onSelectPreset(p.name);
+                    }
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, marginBottom: 8, flexWrap: 'wrap' }}>
+                    <span className="family-tag" style={{ background: tone.soft, color: tone.ink }}>
+                      {familyLabel(p.family, lang)}
+                    </span>
+                    <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                      <span className={`status-badge ${measured ? 'ok' : 'info'}`}>
+                        {measured ? t(lang, 'measuredT0') : t(lang, 'catalogOnly')}
+                      </span>
+                    </div>
+                  </div>
 
+                  <h2 style={{ margin: '0 0 2px', fontSize: 15.5, color: 'var(--ink-strong)' }}>
+                    {p.title}
+                  </h2>
+                  <div className="mono" style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 8 }}>
+                    {p.name} {p.arxiv_id ? `· ${p.arxiv_id}` : ''}
+                  </div>
+
+                  <div style={{ marginBottom: 8, padding: '6px 8px', borderRadius: 10, background: 'var(--surface-tint)', border: '1px solid var(--line)' }}>
+                    <ArchDiagram config={p.config_summary} family={p.family} accent={tone.ink} compact />
+                  </div>
+
+                  <p style={{ margin: '0 0 10px', fontSize: 12.5, color: 'var(--ink-soft)', minHeight: 38 }}>
+                    {p.tagline}
+                  </p>
+
+                  <div className="multiple-kpis">
+                    <div className="kpi-cell">
+                      <span>{measured ? t(lang, 'valBpb') : t(lang, 'paramsActive')}</span>
+                      <strong>
+                        {measured ? fmtNum(measured.val_bpb, 3) : fmtCount(p.cost_audit.params_active)}
+                      </strong>
+                    </div>
+                    <div className="kpi-cell">
+                      <span>{t(lang, 'flopsPerTok')}</span>
+                      <strong>{fmtFlops(p.cost_audit.flops_per_token)}</strong>
+                    </div>
+                    <div className="kpi-cell">
+                      <span>{t(lang, 'kvPerTok')}</span>
+                      <strong>{fmtBytes(p.cost_audit.kv_or_state_bytes_per_token)}</strong>
+                    </div>
+                  </div>
+
+                  {measured && (
+                    <div style={{ marginTop: 10, display: 'flex', justifyContent: 'flex-end' }} onClick={(e) => e.stopPropagation()}>
+                      <button
+                        type="button"
+                        className="btn-secondary"
+                        style={{ padding: '4px 10px', fontSize: 12 }}
+                        onClick={() => onCompareRun(p.name)}
+                      >
+                        {t(lang, 'compareAction')} ↗
+                      </button>
+                    </div>
+                  )}
+                </article>
+              );
+            })}
+          </div>
+
+          <div className="pagination-bar" style={{ marginBottom: 24 }}>
+            <span>
+              {t(lang, 'pageWord')} {safePage + 1} / {pageCount} · {filtered.length} {t(lang, 'presetsWord')}
+            </span>
+            <div className="page-nums">
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={safePage === 0}
+                onClick={() => setPage((x) => Math.max(0, x - 1))}
+              >
+                {t(lang, 'prevPage')}
+              </button>
+              {visiblePages.map((pIdx) => (
+                <button
+                  key={pIdx}
+                  type="button"
+                  className={`page-num-btn ${safePage === pIdx ? 'active' : ''}`}
+                  onClick={() => setPage(pIdx)}
+                >
+                  {pIdx + 1}
+                </button>
+              ))}
+              <button
+                type="button"
+                className="btn-secondary"
+                disabled={safePage >= pageCount - 1}
+                onClick={() => setPage((x) => Math.min(pageCount - 1, x + 1))}
+              >
+                {t(lang, 'nextPage')}
+              </button>
+            </div>
+          </div>
+        </>
+      )}
+
+      {/* Plugins Directory */}
       <details className="disclosure" open>
         <summary>
           <span>{t(lang, 'pluginsHeading')} ({plugins.length})</span>
@@ -189,90 +276,92 @@ export const ModelAtlasView: React.FC<ModelAtlasViewProps> = ({
         </div>
       </details>
 
-      <details className="disclosure">
+      {/* Real 4-Mode Interactive Mechanism Studio */}
+      <details className="disclosure" open>
         <summary>
           <span>{t(lang, 'studioHeading')}</span>
           <span style={{ fontSize: 12.5, fontWeight: 400, color: 'var(--muted)' }}>
-            {lang === 'zh' ? '4 组步进式机理可视化' : '4 step-by-step architecture visualizers'}
+            {lang === 'zh' ? '4 组步进式机理可视化' : '4 interactive mechanism visualizers'}
           </span>
         </summary>
         <div className="disclosure-body">
-          <div className="sub-toolbar" style={{ marginTop: 12 }}>
-            <div className="seg-group" role="tablist" aria-label="Mechanism simulation">
-              {([
-                ['linear_vs_attn', 'KV vs Recurrent State'],
-                ['deltanet', 'Householder Delta Rule'],
-                ['mla', 'MLA Absorption'],
-                ['looped', 'Looped Recurrence'],
-              ] as Array<[SimMode, string]>).map(([id, label]) => (
-                <button
-                  key={id}
-                  type="button"
-                  role="tab"
-                  aria-selected={sim === id}
-                  className={`seg-btn ${sim === id ? 'active' : ''}`}
-                  onClick={() => setSim(id)}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-              <button type="button" className="btn-secondary" onClick={() => setPlaying((v) => !v)}>
-                {playing ? (lang === 'zh' ? '暂停' : 'Pause') : (lang === 'zh' ? '播放' : 'Play')}
-              </button>
-              <input
-                type="range"
-                min={0}
-                max={7}
-                value={step}
-                onChange={(e) => setStep(Number(e.target.value))}
-                style={{ width: 130, accentColor: 'var(--blue)' }}
-                aria-label="Mechanism simulation step"
-              />
-            </div>
-          </div>
-
-          <div className="card" style={{ padding: 14 }}>
-            <svg viewBox="0 0 680 150" style={{ width: '100%', height: 'auto', display: 'block' }}>
-              {Array.from({ length: 8 }, (_, i) => {
-                const x = 24 + i * 80;
-                const active = i === step;
-                const past = i < step;
-                const opacity = active ? 1 : past ? 0.65 : 0.25;
-                return (
-                  <g key={i} opacity={opacity}>
-                    <rect
-                      x={x}
-                      y={28}
-                      width={62}
-                      height={50}
-                      rx={10}
-                      fill={active ? 'var(--blue-soft)' : 'var(--surface-tint)'}
-                      stroke={active ? 'var(--blue)' : 'var(--line)'}
-                      strokeWidth={active ? 2 : 1}
-                    />
-                    <text x={x + 31} y={58} textAnchor="middle" fontSize={12.5} fontWeight={600} fill="var(--ink-strong)">
-                      {sim === 'looped' ? `L(${i + 1})` : `t=${i + 1}`}
-                    </text>
-                  </g>
-                );
-              })}
-              <text x={340} y={118} textAnchor="middle" fontSize={13} fill="var(--ink-soft)">
-                {sim === 'linear_vs_attn' &&
-                  `Token step ${step + 1}: Softmax attends over ${step + 1} KV slots; recurrent mixer folds into 1 fixed S matrix.`}
-                {sim === 'deltanet' &&
-                  `Step ${step + 1}: S_t = (I - β k k^T) S_{t-1} + β k v^T erases stale collision before writing.`}
-                {sim === 'mla' &&
-                  `Step ${step + 1}: Compress KV into latent c_t (rank r), then absorb W_UK into W_Q during decode.`}
-                {sim === 'looped' &&
-                  `Iteration ${step + 1}: Shared weights refine hidden state with sqrt(1/r) residual scaling.`}
-              </text>
-            </svg>
-          </div>
+          <MechanismStudio lang={lang} />
         </div>
       </details>
+
+      {/* Contribute & Claim-a-Cell Section */}
+      <div id="contribute-section" className="card" style={{ marginTop: 20 }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 12, marginBottom: 12 }}>
+          <div>
+            <h2 style={{ margin: '0 0 4px', fontSize: 18, color: 'var(--ink-strong)' }}>
+              {t(lang, 'contributeHeading')}
+            </h2>
+            <div style={{ fontSize: 13, color: 'var(--ink-soft)' }}>
+              {lang === 'zh'
+                ? '提交 drop-in 插件、验证实验或认领 10²⁰ FLOPs T3 扩展格子。'
+                : 'Propose a drop-in method plugin, submit an audited T0/T3 run, or claim an open 10²⁰ FLOPs cell.'}
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+            <a className="btn-primary" href={`${REPO}/issues/new/choose`} target="_blank" rel="noreferrer">
+              Open GitHub Issue ↗
+            </a>
+            <a className="btn-secondary" href="./docs/guides/submit-a-result/">
+              {t(lang, 'ctaDocs')}
+            </a>
+          </div>
+        </div>
+
+        <div className="two-col" style={{ alignItems: 'start' }}>
+          <div>
+            <label style={{ display: 'block', fontSize: 12.5, color: 'var(--muted)', marginBottom: 6 }}>
+              Target cell / method slot:
+              <select
+                value={selectedT3Cell}
+                onChange={(e) => setSelectedT3Cell(e.target.value)}
+                style={{ marginLeft: 8, padding: '5px 10px', borderRadius: 10, border: '1px solid var(--line)', background: 'var(--surface)', color: 'var(--ink-strong)' }}
+              >
+                {t3.cells.map((c) => (
+                  <option key={c.id} value={c.id}>{c.id} ({c.status})</option>
+                ))}
+              </select>
+            </label>
+            <pre className="code-block">{cliSnippet}</pre>
+            <div style={{ marginTop: 10, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button type="button" className="btn-secondary" onClick={handleCopyCli}>
+                {copiedCmd ? 'Copied!' : 'Copy audit & export CLI'}
+              </button>
+              <a
+                className="btn-secondary"
+                href="./docs/arena/card.template.json"
+                download="card.template.json"
+              >
+                Download card.template.json
+              </a>
+            </div>
+          </div>
+
+          <div className="kv-grid">
+            <a className="kv-item" href={`${REPO}/issues/new?template=new_method.yml`} target="_blank" rel="noreferrer">
+              <span>Issue Form 01</span>
+              <strong>Propose New Method / Plugin ↗</strong>
+            </a>
+            <a className="kv-item" href={`${REPO}/issues/new?template=scaling_cell.yml&title=${encodeURIComponent(`[T3 Claim] ${selectedT3Cell}`)}`} target="_blank" rel="noreferrer">
+              <span>Issue Form 02</span>
+              <strong>Claim T3 Cell ({selectedT3Cell}) ↗</strong>
+            </a>
+            <a className="kv-item" href={`${REPO}/issues/new?template=new_lab_or_ablation.yml`} target="_blank" rel="noreferrer">
+              <span>Issue Form 03</span>
+              <strong>Add Verification Lab / Ablation ↗</strong>
+            </a>
+            <a className="kv-item" href="./docs/guides/changing-shared-code/">
+              <span>Guide</span>
+              <strong>Shared Code & Protocol Hash Rules ↗</strong>
+            </a>
+          </div>
+        </div>
+      </div>
     </section>
   );
 };

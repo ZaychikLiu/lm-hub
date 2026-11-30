@@ -188,6 +188,12 @@ class InternalHealthMonitor:
                 result["hidden_rms_max"] = rms
             if result["absmax_to_rms"] is None:
                 result["absmax_to_rms"] = float(hidden.abs().max()) / max(rms, 1e-30)
+        if result["absmax_to_rms"] is None:
+            logits = _values(observations, "logits")
+            if logits is not None:
+                rms = logits.square().mean().sqrt().clamp_min(1e-30)
+                result["absmax_to_rms"] = float(logits.abs().max() / rms)
+                result["absmax_to_rms_source"] = "logits"
         loads = _values(observations, "expert_load", "expert_loads", "moe_load", "moe_loads", "expert_counts")
         if loads is not None:
             mean = float(loads.mean())

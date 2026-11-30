@@ -1,36 +1,62 @@
 import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type {
+  ArenaCard,
   BenchmarkData,
   IsoFlopRow,
   Lang,
   PresetRecord,
   ResearchAtlas,
+  T3ScalingManifest,
   TabId,
   Theme,
 } from './lib/types';
+import {
+  parseArenaCards,
+  parseBenchmarkData,
+  parseResearchAtlas,
+  parseT3Scaling,
+} from './lib/schemas';
 import { familyLabel, TAB_META, t } from './lib/i18n';
 import { FAMILY_ORDER, toneForFamily } from './lib/palette';
 import { Constellation } from './components/Constellation';
 import { ResultsWorkbench } from './components/ResultsWorkbench';
 import { LeaderboardView } from './components/LeaderboardView';
 import { AblationsView } from './components/AblationsView';
+import { ArenaGymView } from './components/ArenaGymView';
 import { ScalingSystemsView } from './components/ScalingSystemsView';
 import { ModelAtlasView } from './components/ModelAtlasView';
-import { DocsView } from './components/DocsView';
-import { ExperimentModal, ModelDrawer, ProtocolModal } from './components/Modals';
+import {
+  DisclosureModal,
+  ExperimentModal,
+  ModelDrawer,
+  ProtocolModal,
+} from './components/Modals';
 
 const VALID_TABS = new Set<TabId>([
   'results',
   'leaderboard',
   'ablations',
+  'arena',
   'scaling',
   'atlas',
-  'docs',
 ]);
 
-function readHashTab(): TabId {
-  const raw = window.location.hash.replace('#', '').toLowerCase() as TabId;
-  return VALID_TABS.has(raw) ? raw : 'results';
+interface ParsedHash {
+  tab: TabId;
+  params: URLSearchParams;
+}
+
+function readHash(): ParsedHash {
+  const raw = window.location.hash.replace(/^#/, '');
+  const [tabPart, queryPart = ''] = raw.split('?');
+  const cand = tabPart.toLowerCase();
+  const alias = cand === 'contribute' ? 'atlas' : cand;
+  const tab = VALID_TABS.has(alias as TabId) ? (alias as TabId) : 'results';
+  const params = new URLSearchParams(queryPart);
+  if (cand === 'contribute' && !params.has('section')) {
+    params.set('section', 'contribute');
+  }
+  return { tab, params };
 }
 
 function subscribeHash(cb: () => void) {
@@ -43,7 +69,13 @@ function subscribeHash(cb: () => void) {
 }
 
 export const App: React.FC = () => {
-  const tab = useSyncExternalStore(subscribeHash, readHashTab, () => 'results');
+  const hashStr = useSyncExternalStore(
+    subscribeHash,
+    () => window.location.hash,
+    () => '#results',
+  );
+  const { tab, params: hashParams } = useMemo(() => readHash(), [hashStr]);
+
   const [lang, setLang] = useState<Lang>(() => {
     const saved = window.localStorage.getItem('lmhub_lang');
     return saved === 'zh' ? 'zh' : 'en';
@@ -56,10 +88,13 @@ export const App: React.FC = () => {
 
   const [benchmark, setBenchmark] = useState<BenchmarkData | null>(null);
   const [atlas, setAtlas] = useState<ResearchAtlas | null>(null);
+  const [t3, setT3] = useState<T3ScalingManifest | null>(null);
+  const [arenaCards, setArenaCards] = useState<ArenaCard[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   const [drawerPreset, setDrawerPreset] = useState<PresetRecord | null>(null);
   const [selectedRun, setSelectedRun] = useState<IsoFlopRow | null>(null);
+  const [selectedCard, setSelectedCard] = useState<ArenaCard | null>(null);
   const [protocolOpen, setProtocolOpen] = useState(false);
   const [composerPreset, setComposerPreset] = useState<PresetRecord | null>(null);
 
@@ -87,11 +122,15 @@ export const App: React.FC = () => {
     Promise.all([
       import('./data/benchmark_data.json'),
       import('./data/research_atlas.json'),
+      import('./data/t3_scaling.json'),
+      import('./data/arena_cards.json'),
     ])
-      .then(([bMod, aMod]) => {
+      .then(([bMod, aMod, t3Mod, arMod]) => {
         if (!active) return;
-        setBenchmark(bMod.default as unknown as BenchmarkData);
-        setAtlas(aMod.default as unknown as ResearchAtlas);
+        setBenchmark(parseBenchmarkData(bMod.default));
+        setAtlas(parseResearchAtlas(aMod.default));
+        setT3(parseT3Scaling(t3Mod.default));
+        setArenaCards(parseArenaCards(arMod.default));
       })
       .catch((err) => {
         if (!active) return;
@@ -102,9 +141,10 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  const navigateTab = (next: TabId) => {
-    if (window.location.hash !== `#${next}`) {
-      window.location.hash = `#${next}`;
+  const navigateTab = (next: TabId, query = '') => {
+    const targetHash = query ? `#${next}?${query}` : `#${next}`;
+    if (window.location.hash !== targetHash) {
+      window.location.hash = targetHash;
     }
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
@@ -119,6 +159,16 @@ export const App: React.FC = () => {
 
   const runs = benchmark?.isoflop?.results ?? [];
   const baseline = runs.find((r) => r.preset === 'dense_gqa');
+  const protocolFingerprint =
+    benchmark?.protocol_fingerprint ??
+    runs[0]?.protocol_fingerprint ??
+    t3?.protocol_fingerprint ??
+    '00000000';
+  const protocolScope =
+    benchmark?.protocol_scope ??
+    benchmark?.isoflop?.cost_scope ??
+    'Compute-matched T0 Micro-CPU reference suite.';
+  const schemaLabel = benchmark?.schema ?? `isoflop-${benchmark?.isoflop?.tier ?? 'T0'}`;
 
   const presentFamilies = useMemo(() => {
     const src =
@@ -150,12 +200,23 @@ export const App: React.FC = () => {
           : atlas.presets.filter((p) => p.family === family).length;
       return `${t(lang, 'showingCount')} ${n} ${t(lang, 'ofTotal')} ${atlas.presets.length} ${t(lang, 'presetsWord')}`;
     }
+    if (tab === 'ablations') {
+      return `10 suites · ${benchmark.conjectures.lab_count} labs`;
+    }
+    if (tab === 'arena') {
+      return `${arenaCards.length} entries · 6 MCP tools`;
+    }
+    if (tab === 'scaling') {
+      return `16 T3 open cells · ${benchmark.systems.roofline.length ? '10 GPUs' : ''}`;
+    }
     const n =
       family === 'all'
         ? runs.length
         : runs.filter((r) => (presetMap.get(r.preset)?.family ?? 'others') === family).length;
     return `${t(lang, 'showingCount')} ${n} ${t(lang, 'ofTotal')} ${runs.length} ${t(lang, 'runsWord')}`;
-  }, [benchmark, atlas, tab, family, runs, presetMap, lang]);
+  }, [benchmark, atlas, tab, family, runs, presetMap, lang, arenaCards.length]);
+
+  const docsHref = lang === 'zh' ? './docs/zh-cn/' : './docs/';
 
   return (
     <div className="dream-sky">
@@ -168,9 +229,9 @@ export const App: React.FC = () => {
           </button>
 
           <nav className="topbar-links" aria-label="Primary actions">
-            <button type="button" className="nav-link" onClick={() => navigateTab('docs')}>
+            <a className="nav-link" href={docsHref}>
               {t(lang, 'navDocs')}
-            </button>
+            </a>
             <button type="button" className="nav-link" onClick={() => setProtocolOpen(true)}>
               {t(lang, 'navProtocol')}
             </button>
@@ -182,6 +243,13 @@ export const App: React.FC = () => {
             >
               {t(lang, 'navGitHub')} ↗
             </a>
+            <button
+              type="button"
+              className="nav-cta-rose"
+              onClick={() => navigateTab('atlas', 'section=contribute')}
+            >
+              {t(lang, 'navContribute')}
+            </button>
             <button
               type="button"
               className="nav-pill-btn"
@@ -201,21 +269,21 @@ export const App: React.FC = () => {
         </header>
 
         {loadError && (
-          <div className="card" style={{ color: 'var(--rose)' }}>
+          <div className="card" style={{ color: 'var(--rose)', marginBottom: 16 }}>
             Failed to load observatory data: {loadError}
           </div>
         )}
 
         <main>
-          {!benchmark || !atlas ? (
+          {!benchmark || !atlas || !t3 ? (
             <div className="card" style={{ padding: 36, textAlign: 'center', color: 'var(--muted)' }}>
               {lang === 'zh' ? '正在加载观测台数据...' : 'Loading observatory telemetry...'}
             </div>
           ) : (
             <>
-              {/* Hero rendered ONLY on Results view */}
               {tab === 'results' && (
                 <section className="observatory-hero">
+                  <img src="./brand/observatory-hero.svg" alt="" className="hero-backdrop" aria-hidden="true" />
                   <div>
                     <div className="hero-eyebrow">{t(lang, 'heroEyebrow')}</div>
                     <h1>
@@ -258,6 +326,9 @@ export const App: React.FC = () => {
                       >
                         {t(lang, 'ctaLeaderboard')}
                       </button>
+                      <a className="btn-secondary" href={docsHref}>
+                        {t(lang, 'ctaDocs')}
+                      </a>
                     </div>
                   </div>
 
@@ -271,7 +342,6 @@ export const App: React.FC = () => {
                 </section>
               )}
 
-              {/* Sticky Workspace Navigation */}
               <nav className="workspace-navigation" aria-label="Observatory navigation">
                 <div className="workspace-nav-inner">
                   <div ref={tabsRef} className="tabs" role="tablist" aria-label="Observatory workspaces">
@@ -292,6 +362,29 @@ export const App: React.FC = () => {
                   </div>
 
                   <div className="workspace-count">{countText}</div>
+                </div>
+
+                {/* Persistent Honest Tier & Scope Bar */}
+                <div className="tier-scope-bar">
+                  <div className="tier-pills">
+                    <button
+                      type="button"
+                      className={`tier-pill ${tab !== 'scaling' ? 'active' : ''}`}
+                      onClick={() => navigateTab('results')}
+                    >
+                      {t(lang, 'tierT0')}
+                    </button>
+                    <button
+                      type="button"
+                      className={`tier-pill open-cell ${tab === 'scaling' ? 'active' : ''}`}
+                      onClick={() => navigateTab('scaling', 'sub=t3')}
+                    >
+                      {t(lang, 'tierT3')}
+                    </button>
+                  </div>
+                  <span style={{ color: 'var(--muted)' }}>
+                    {t(lang, 'tierNote')}
+                  </span>
                 </div>
 
                 {(tab === 'results' || tab === 'leaderboard' || tab === 'atlas') && (
@@ -338,10 +431,13 @@ export const App: React.FC = () => {
                     optimizers={benchmark.optimizers?.results ?? []}
                     parity={benchmark.parity?.results ?? []}
                     activeFamily={family}
+                    costScope={benchmark.isoflop?.cost_scope}
+                    initialRunId={hashParams.get('run')}
                     lang={lang}
                     theme={theme}
                     onSelectRun={setSelectedRun}
                     onOpenDrawer={openDrawerByName}
+                    onResetFamily={() => setFamily('all')}
                   />
                 )}
 
@@ -354,6 +450,8 @@ export const App: React.FC = () => {
                     theme={theme}
                     onSelectRun={setSelectedRun}
                     onOpenDrawer={openDrawerByName}
+                    onCompareRun={(presetName) => navigateTab('results', `run=${encodeURIComponent(presetName)}`)}
+                    onResetFamily={() => setFamily('all')}
                   />
                 )}
 
@@ -366,14 +464,38 @@ export const App: React.FC = () => {
                   />
                 )}
 
+                {tab === 'arena' && (
+                  <ArenaGymView
+                    cards={arenaCards}
+                    verticalTracks={benchmark.vertical_tracks}
+                    lang={lang}
+                    onSelectCard={setSelectedCard}
+                    onOpenDrawer={openDrawerByName}
+                  />
+                )}
+
                 {tab === 'scaling' && (
                   <ScalingSystemsView
                     scaling={benchmark.scaling?.results ?? []}
+                    scalingScope={benchmark.scaling?.scope}
                     mup={benchmark.mup}
                     systems={benchmark.systems}
+                    t3={t3}
                     presets={atlas.presets}
                     composerPreset={composerPreset}
+                    initialSubTab={
+                      hashParams.get('sub') === 'systems'
+                        ? 'systems'
+                        : hashParams.get('sub') === 'composer'
+                          ? 'composer'
+                          : hashParams.get('sub') === 't3'
+                            ? 't3'
+                            : undefined
+                    }
                     lang={lang}
+                    onNavigateContribute={(cellId) =>
+                      navigateTab('atlas', cellId ? `section=contribute&cell=${encodeURIComponent(cellId)}` : 'section=contribute')
+                    }
                   />
                 )}
 
@@ -381,14 +503,18 @@ export const App: React.FC = () => {
                   <ModelAtlasView
                     presets={atlas.presets}
                     pluginsInput={atlas.plugins}
+                    runs={runs}
+                    t3={t3}
                     activeFamily={family}
+                    initialSection={hashParams.get('section')}
+                    initialCellId={hashParams.get('cell')}
                     lang={lang}
                     theme={theme}
                     onSelectPreset={openDrawerByName}
+                    onCompareRun={(presetName) => navigateTab('results', `run=${encodeURIComponent(presetName)}`)}
+                    onResetFamily={() => setFamily('all')}
                   />
                 )}
-
-                {tab === 'docs' && <DocsView atlas={atlas} lang={lang} />}
               </div>
             </>
           )}
@@ -399,7 +525,7 @@ export const App: React.FC = () => {
             <footer className="site-footer">
               <span>{t(lang, 'footerLeft')}</span>
               <span className="mono">
-                {t(lang, 'footerRight')} {benchmark.schema} · {atlas.schema} · #{benchmark.protocol_fingerprint.slice(0, 8)}
+                {t(lang, 'footerRight')} {schemaLabel} · {atlas.schema} · #{protocolFingerprint.slice(0, 8)}
               </span>
             </footer>
 
@@ -411,7 +537,7 @@ export const App: React.FC = () => {
               onClose={() => setDrawerPreset(null)}
               onLoadInComposer={(p) => {
                 setComposerPreset(p);
-                navigateTab('scaling');
+                navigateTab('scaling', 'sub=composer');
               }}
             />
 
@@ -426,10 +552,17 @@ export const App: React.FC = () => {
 
             <ProtocolModal
               open={protocolOpen}
-              fingerprint={benchmark.protocol_fingerprint}
-              scope={benchmark.protocol_scope}
+              fingerprint={protocolFingerprint}
+              scope={protocolScope}
               lang={lang}
               onClose={() => setProtocolOpen(false)}
+            />
+
+            <DisclosureModal
+              card={selectedCard}
+              lang={lang}
+              onClose={() => setSelectedCard(null)}
+              onOpenDrawer={openDrawerByName}
             />
           </>
         )}

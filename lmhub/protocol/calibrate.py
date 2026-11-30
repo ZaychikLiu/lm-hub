@@ -106,6 +106,9 @@ def calibrate_to_anchor(
 
     audit_copy = dict(audit)
     audit_copy["optimizer"] = optimizer
+    if "optimizer_flops_by_name" in audit:
+        audit_copy["optimizer_flops"] = audit["optimizer_flops_by_name"][opt_key]
+        audit_copy["theory_flops"] = audit["forward_flops"] + audit["backward_flops"] + audit_copy["optimizer_flops"]
     audit_copy["flops_per_token"] = audit["flops_per_token_by_optimizer"].get(opt_key, audit["flops_per_token"])
     lo_px = math.ceil(config.d_model * eff_min / primary_step) * primary_step
     hi_px = math.floor(config.d_model * eff_max / primary_step) * primary_step
@@ -120,6 +123,7 @@ def calibrate_to_anchor(
         evaluations=len(eval_cache),
         search_bounds=[lo_px, hi_px],
         audit=audit_copy,
+        plugin_stages=audit_copy.get("plugin_stages"),
         reasons=[] if error <= tolerance else ["No grid width within tolerance in the requested range"],
     )
 

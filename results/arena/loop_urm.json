@@ -1,0 +1,44 @@
+{
+  "artifacts": {
+    "audit": "results/methods/index.json",
+    "code": "lmhub/models/lm.py",
+    "config": "results/methods/index.json",
+    "result": null
+  },
+  "candidatesTrained": 0,
+  "cpuHours": null,
+  "designCaveat": "Cost verification only. No training run or development score is claimed for this configuration. Human involvement is conservatively disclosed as L3; historical authorship and resource time are unrecorded.",
+  "formalAttempts": 0,
+  "frameworks": [
+    "LM Hub"
+  ],
+  "gpuHours": null,
+  "humanInvolvement": "L3",
+  "humanInvolvementLevels": {
+    "L0": "No intervention",
+    "L1": "Task specification",
+    "L2": "Guided iteration",
+    "L3": "Direct implementation or unrecorded historical involvement"
+  },
+  "id": "loop_urm",
+  "internetUsed": false,
+  "llms": [],
+  "methodId": "loop_urm",
+  "modelHash": "f88fe1526f4f6c5d",
+  "noveltySummary": "Native executable mechanism with independently traced forward/backward and optimizer cost.",
+  "protocolHash": "201baaf0ec6faf7ce6c9373b7f102923677ecf5b35b56a975b79a60f8b81c57e",
+  "record_fingerprint": "336d796b135e1590a9337c60c95626d8dd56a896d0215555a99b3743e5468b91",
+  "researchers": [],
+  "runIds": [],
+  "schema": "lmhub-arena-card-v1",
+  "selectionSignal": "none",
+  "status": "cost-audited",
+  "tier": "T0",
+  "title": "Loop Urm",
+  "verification": "cost-only",
+  "verificationMetrics": {
+    "dev_bpb": null,
+    "flops_per_token": 26868114.828125,
+    "params_total": 777092
+  }
+}

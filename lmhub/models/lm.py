@@ -355,8 +355,52 @@ class ModularLM(nn.Module):
         cap = self.config.logit_softcap
         return cap * torch.tanh(logits / cap) if cap > 0 else logits
 
+    def _packed_forward(self, input_ids, targets, cu_seqlens, exec_mode, collect_telemetry):
+        """Block-diagonal causal execution with all temporal state reset per block.
+
+        Executing blocks separately also isolates convolutions, recurrent mixers,
+        copy heads and memory augmentations, which an attention mask alone cannot
+        isolate. A 1-D boundary vector applies to every row of a batched input.
+        """
+        flat = input_ids.ndim == 1
+        ids = input_ids.unsqueeze(0) if flat else input_ids
+        labels = targets.unsqueeze(0) if flat and targets is not None else targets
+        if ids.ndim != 2 or (labels is not None and labels.shape != ids.shape):
+            raise ValueError("Packed inputs and targets must have matching token shapes")
+        if cu_seqlens.ndim != 1 or cu_seqlens.dtype not in (torch.int32, torch.int64):
+            raise ValueError("cu_seqlens must be a 1-D integer boundary tensor")
+        boundaries = cu_seqlens.detach().cpu().tolist()
+        if (len(boundaries) < 2 or boundaries[0] != 0 or boundaries[-1] != ids.shape[1]
+                or any(a >= b for a, b in zip(boundaries, boundaries[1:]))):
+            raise ValueError("cu_seqlens must strictly partition the entire token sequence")
+        outputs, weights = [], []
+        for start, end in zip(boundaries, boundaries[1:]):
+            target = labels[:, start:end] if labels is not None else None
+            outputs.append(self.forward(ids[:, start:end], target, exec_mode=exec_mode,
+                                        collect_telemetry=collect_telemetry))
+            weights.append(target.ne(-100).sum() if target is not None else ids.new_tensor((end - start) * ids.shape[0]))
+        total = torch.stack(weights).sum().clamp_min(1)
+        def average(key):
+            return sum(output[key] * weight / total for output, weight in zip(outputs, weights))
+        logits = torch.cat([output["logits"] for output in outputs], dim=1)
+        result = {"logits": logits.squeeze(0) if flat else logits,
+                  "loss": average("loss") if labels is not None else None,
+                  "ce_loss": average("ce_loss") if labels is not None else None,
+                  "aux_loss": average("aux_loss"),
+                  "telemetry": {f"segment_{i}/{key}": value for i, output in enumerate(outputs)
+                                for key, value in output["telemetry"].items()},
+                  "hidden_rms": [value for output in outputs for value in output["hidden_rms"]],
+                  "final_states": [value for output in outputs for value in output["final_states"]]}
+        if collect_telemetry:
+            # Report the worst segment ratio without retaining hidden tensors.
+            result["hidden_absmax_to_rms"] = max(output["hidden_absmax_to_rms"] for output in outputs)
+        return result
+
     def forward(self, input_ids: Tensor, targets: Tensor | None = None, *,
-                exec_mode: str | None = None, collect_telemetry: bool = False) -> dict[str, Any]:
+                exec_mode: str | None = None, collect_telemetry: bool = False,
+                cu_seqlens: Tensor | None = None) -> dict[str, Any]:
+        if cu_seqlens is not None:
+            return self._packed_forward(input_ids, targets, cu_seqlens, exec_mode, collect_telemetry)
         embedded = self.token_embedding(input_ids)
         if self.smear_gate is not None:
             shifted = F.pad(embedded[:, :-1], (0, 0, 1, 0))
@@ -412,9 +456,13 @@ class ModularLM(nn.Module):
                     mtp_logits = head(self.final_norm(hidden[:, :-offset])).float()
                     aux = aux + F.cross_entropy(mtp_logits.reshape(-1, self.config.vocab_size),
                         future.reshape(-1), reduction="sum") / future.ne(-100).sum().clamp_min(1)
-        return {"logits": logits, "loss": ce_loss + aux if ce_loss is not None else None,
-                "ce_loss": ce_loss, "aux_loss": aux, "telemetry": result["telemetry"],
-                "hidden_rms": result["rms"], "final_states": result["states"]}
+        output = {"logits": logits, "loss": ce_loss + aux if ce_loss is not None else None,
+                  "ce_loss": ce_loss, "aux_loss": aux, "telemetry": result["telemetry"],
+                  "hidden_rms": result["rms"], "final_states": result["states"]}
+        if collect_telemetry and not _is_fake(hidden):
+            values = hidden.detach().float()
+            output["hidden_absmax_to_rms"] = float(values.abs().amax() / values.square().mean().sqrt().clamp_min(1e-30))
+        return output
 
     def parameter_groups_by_role(self) -> dict[str, list[nn.Parameter]]:
         groups: dict[str, list[nn.Parameter]] = {key: [] for key in (

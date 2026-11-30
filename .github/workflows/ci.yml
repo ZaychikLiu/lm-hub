@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CUDA_VISIBLE_DEVICES: ""
+  OMP_NUM_THREADS: "1"
+  MKL_NUM_THREADS: "1"
+  OPENBLAS_NUM_THREADS: "1"
+  TORCH_COMPILE_DISABLE: "1"
+
+jobs:
+  checks_and_tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: "pip"
+      - run: python3 -m pip install --upgrade pip
+      - run: pip install -e ".[dev]"
+      - name: Public hygiene & secret scan
+        run: python3 -m lmhub check-public
+      - name: Audit drop-in method plugins
+        run: python3 -m lmhub plugins --audit
+      - name: Verify immutable results & evidence ledgers
+        run: python3 -m lmhub export-run --check
+      - name: Verify generated docs & charts freshness
+        run: python3 docs/scripts/generate.py --check
+      - name: Run Python test suite
+        run: python3 -m pytest -q
+
+  website_and_docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci --prefix website
+      - run: npm test --prefix website
+      - run: npm run typecheck --prefix website
+      - run: npm run build --prefix website
+      - run: npm ci --prefix docs
+      - name: Build Starlight bilingual documentation
+        env:
+          DOCS_BASE: /lm-hub/docs/
+          OBSERVATORY_URL: /lm-hub/
+        run: npm run build --prefix docs

@@ -24,8 +24,18 @@ MUON_OPTIMIZERS = frozenset({
     'scion_hybrid', 'echelon_hybrid',
 })
 OPTIMIZER_COST_KEYS = {name: 'muon_hybrid' for name in MUON_OPTIMIZERS}
-OPTIMIZER_COST_KEYS.update(adamw='adamw', adam_atan2='adam_atan2')
+OPTIMIZER_COST_KEYS.update({name: name for name in ('adamw', 'adam_atan2',
+    'cautious_adamw', 'hyperball_hybrid', 'soap_hybrid', 'mars_hybrid',
+    'galore_hybrid', 'lion', 'schedule_free')})
 
+
+LINEAR_MIXERS = frozenset({
+        'fox', 'retnet', 'gla', 'deltanet', 'gdn', 'kda', 'gdn2', 'stable_gdn2', 'mamba2', 'mamba3',
+        'rwkv7', 'hgrn2', 'deltaproduct', 'path', 'mesanet', 'log_linear', 'elu_linear',
+        'elu_norm', 'elu_qknorm', 'gsa', 'ttt_linear', 'ttt_mlp', 'titans', 'lact',
+        'mom', 'comba', 'rodimus', 'ham', 'cyfa', 'gsa2', 'kla', 'eda',
+        'lightning', 'mlstm',
+    })
 
 def _tensors(value):
     return [x for x in tree_flatten(value)[0] if isinstance(x, torch.Tensor)]
@@ -188,6 +198,19 @@ def _optimizer_flops(model, name='adamw'):
             m, n = sorted(p.shape)
             # Per NS step: XX^T, A^2, polynomial times X; plus vector ops.
             total += 5 * (4*m*m*n + 2*m*m*m + 3*m*m + 3*m*n) + 10*p.numel()
+        elif id(p) in matrix_ids and p.ndim == 2 and name in ('soap_hybrid', 'galore_hybrid', 'hyperball_hybrid'):
+            m, n = sorted(p.shape)
+            # Default-hyperparameter analytical proxies. Refresh factorizations
+            # are charged every step, conservatively bounding periodic updates.
+            if name == 'soap_hybrid':
+                total += 6*m*n*(m+n) + 4*(m**3+n**3) + 30*m*n
+            elif name == 'galore_hybrid':
+                r = min(8, m)
+                total += 4*n*m*m + 4*m*n*r + 20*n*r + 4*m*n
+            else:
+                total += 5*(4*m*m*n+2*m*m*m+3*m*m+3*m*n)+20*m*n
+        elif id(p) in matrix_ids and name in ('cautious_adamw', 'mars_hybrid', 'lion', 'schedule_free'):
+            total += {'cautious_adamw': 22, 'mars_hybrid': 23, 'lion': 10, 'schedule_free': 25}[name]*p.numel()
         else:
             total += (18 if name == 'adam_atan2' and id(p) in matrix_ids else 15) * p.numel()
     return int(total)
@@ -233,34 +256,35 @@ def audit_model_cost(
         muon = _optimizer_flops(model, 'muon_hybrid')
         optimizer_costs = {'adamw': adamw, 'muon_hybrid': muon,
                            'adam_atan2': _optimizer_flops(model, 'adam_atan2')}
-        optimizer_costs.update({name: muon for name in MUON_OPTIMIZERS})
+        optimizer_costs.update({name: _optimizer_flops(model, name) for name in OPTIMIZER_COST_KEYS})
+        plugin_stages = getattr(model, 'plugin_stages', None)
     count = batch_size * length
     opt_tokens = optimizer_step_tokens or count
     f, b = forward.theory_flops, backward.theory_flops
     combined = Counter(forward.op_counts) + Counter(backward.op_counts)
     unknown = Counter(forward.unknown_ops) + Counter(backward.unknown_ops)
-    linear = {
-        'fox', 'retnet', 'gla', 'deltanet', 'gdn', 'kda', 'gdn2', 'stable_gdn2', 'mamba2', 'mamba3',
-        'rwkv7', 'hgrn2', 'deltaproduct', 'path', 'mesanet', 'log_linear', 'elu_linear',
-        'elu_norm', 'elu_qknorm', 'gsa', 'ttt_linear', 'ttt_mlp', 'titans', 'lact',
-        'mom', 'comba', 'rodimus', 'ham', 'cyfa', 'gsa2', 'kla', 'eda',
-        'lightning', 'deltaformer', 'mlstm',
-    }
     kv_bytes = state_bytes = 0
-    for mixer in config.resolved_layer_mixers():
-        if mixer in linear:
+    midpoint_cache = False
+    for layer_idx, mixer in enumerate(config.resolved_layer_mixers()):
+        if mixer in LINEAR_MIXERS:
             state_bytes += 4 * config.n_heads * config.head_dim ** 2 * (2 if mixer in ('titans', 'lact') else 1)
             if config.use_short_conv:
                 state_bytes += 4 * config.n_heads * config.head_dim * max(0, config.conv_kernel_size - 1) * sum((config.conv_on_q, config.conv_on_k, config.conv_on_v))
+        elif mixer == 'yoco' and layer_idx >= config.n_layers // 2 and midpoint_cache:
+            # The implemented self decoder uses ordinary attention; the cross
+            # decoder shares its midpoint cache. The residual variant needs local KV.
+            continue
         elif mixer == 'mla':
             kv_bytes += 4 * (config.kv_lora_rank + config.rope_head_dim)
         elif mixer == 'gva':
             kv_bytes += 4 * config.n_kv_heads * config.head_dim
         else:
             kv_bytes += 8 * config.n_kv_heads * config.head_dim
+        if mixer in ('yoco', 'yoco_pp') and layer_idx < config.n_layers // 2:
+            midpoint_cache = True
     def parameter_count(*keys, default):
         return next((int(params[k]) for k in keys if k in params), default)
-    return dict(matrix_flops=forward.matrix_flops+backward.matrix_flops,
+    return dict(plugin_stages=plugin_stages, optimizer_cost_semantics="analytical default-hyperparameter update proxies; periodic factorizations charged each step", matrix_flops=forward.matrix_flops+backward.matrix_flops,
                 vector_flops=forward.vector_flops+backward.vector_flops,
                 theory_flops=f+b+muon, forward_flops=f, backward_flops=b,
                 optimizer_flops=muon, optimizer='muon_hybrid', optimizer_flops_by_name=optimizer_costs,
@@ -278,7 +302,7 @@ def audit_model_cost(
                 params_active=parameter_count('params_active','active', default=total_params),
                 params_dense_equiv=parameter_count('params_dense_equiv','dense_equiv', default=total_params),
                 kv_or_state_bytes_per_token=kv_bytes, fixed_state_bytes=state_bytes,
-                state_bytes_semantics='FP32 persistent mixer state per sequence, includes short-convolution history; KV estimate excludes loop/cache sharing',
+                state_bytes_semantics='FP32 persistent mixer state per sequence, includes short-convolution history; KV estimate includes midpoint sharing, excludes loop sharing',
                 config_fingerprint=config.fingerprint, seq_len=length, batch_size=batch_size,
                 zero_real_weight_allocation=True, elapsed_seconds=time.perf_counter()-start,
                 forward=forward.as_dict(), backward=backward.as_dict())

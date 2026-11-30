@@ -1,7 +1,15 @@
 # Security Policy
 
-Please do not disclose security vulnerabilities in public issues or discussions.
+## Supported Versions
 
-Report vulnerabilities privately through GitHub's **Security -> Report a vulnerability** workflow on `ZaychikLiu/lm-hub` with reproduction steps and impact assessment.
+Security and integrity fixes apply to the latest commit on `main`.
 
-In scope: the Python package (`lmhub/`), CLI entry points, GitHub Actions workflows, and the static Observatory web application (`website/`). Never commit credentials, API tokens, host identities, local filesystem paths, or private data.
+## Reporting a Vulnerability or Integrity Bypass
+
+Do **not** open a public issue for unpatched security, sandbox escape, or cryptographic receipt bypass vulnerabilities (including `lmhub/gym/` sandbox isolation, HMAC evidence signing, or audit checks).
+
+Instead, please report confidentially via GitHub Security Advisories (<https://github.com/ZaychikLiu/lm-hub/security/advisories/new>). Include steps to reproduce cleanly on a fresh environment without leaking sensitive credentials or private cluster hostnames.
+
+- Reports are acknowledged within **7 days**.
+- Validated vulnerabilities receive coordinated remediation before public disclosure.
+- Third-party dependency vulnerabilities (`torch`, `numpy`, Vite/React/Astro packages) follow upstream advisory coordination.

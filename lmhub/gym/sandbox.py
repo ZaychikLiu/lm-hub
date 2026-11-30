@@ -2,14 +2,16 @@
 
 ``none`` and ``subprocess_rlimit`` are for trusted code: limits do not prevent
 filesystem or network access. macOS does not enforce an address-space limit;
-CPU time, output-file size, core dumps and open-file limits still apply. Bubblewrap adds namespaces and a read-only host
-root, but that root remains readable. Do not place controller secrets where an
+CPU time, output-file size, core dumps and open-file limits still apply. Bubblewrap exposes required system directories and explicitly selected runtime
+paths read-only, plus an isolated writable workspace. Do not place controller secrets where an
 untrusted worker can read them. No backend silently falls back to another.
 Worker output and exception text never cross the result boundary; command specs
 are operator-facing and must not be included in public evidence.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
+from pathlib import Path
 import base64
 import math
 import os
@@ -35,6 +37,8 @@ for name, value in limits.items():
 os.execvpe(sys.argv[2], sys.argv[2:], os.environ)
 """
 _CALL_WRAPPER = """
+from contextlib import nullcontext
+from pathlib import Path
 import base64, pickle, sys
 fn = pickle.loads(base64.b64decode(sys.argv[1]))
 result = fn()
@@ -72,7 +76,7 @@ class ExecutionSandbox:
         return float(timeout_s)
 
     def build_spec(self, cmd: Sequence[str], timeout_s: float = 30,
-                   workdir: str | None = None) -> dict:
+                   workdir: str | None = None, *, environment=None, readonly_paths=()) -> dict:
         """Build an internal launch spec; it contains operator-local paths."""
         timeout_s = self._timeout(timeout_s)
         if isinstance(cmd, (str, bytes)) or not isinstance(cmd, Sequence) or not cmd:
@@ -84,6 +88,10 @@ class ExecutionSandbox:
                "PYTHONHASHSEED": "0", "PYTHONNOUSERSITE": "1",
                "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1",
                "OPENBLAS_NUM_THREADS": "1", "HOME": "/tmp", "TMPDIR": "/tmp"}
+        if environment:
+            if set(environment) != {"LMHUB_METHOD_PATHS"}:
+                raise ValueError("unsupported worker environment")
+            env.update(environment)
         cwd = workdir or tempfile.gettempdir()
         if self.mode != "none":
             import json
@@ -99,15 +107,27 @@ class ExecutionSandbox:
             bwrap = shutil.which("bwrap")
             if sys.platform != "linux" or bwrap is None:
                 raise RuntimeError("sandbox_unavailable")
-            command = [bwrap, "--die-with-parent", "--new-session",
-                       "--unshare-all", "--ro-bind", "/", "/",
-                       "--proc", "/proc", "--dev", "/dev",
-                       "--tmpfs", "/tmp", "--dir", "/tmp/work",
-                       "--chdir", "/tmp/work", "--", *command]
+            binds = []
+            system_paths = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc/ld.so.cache"]
+            runtime_paths = [sys.prefix, sys.base_prefix, *readonly_paths]
+            for path in dict.fromkeys(system_paths + runtime_paths):
+                resolved = str(Path(path).resolve())
+                if resolved == "/":
+                    raise ValueError("sandbox cannot expose host root")
+                if Path(path).exists():
+                    binds.extend(["--ro-bind", path, path])
+            command = [bwrap, "--die-with-parent", "--new-session", "--unshare-all",
+                       *binds, "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+                       "--bind", cwd, cwd, "--chdir", cwd, "--", *command]
+        # A fresh launcher owns the session and cwd so Popen can use posix_spawn
+        # after numerical libraries have initialized in the controller.
+        command = [sys.executable, "-I", "-c",
+                   "import os,sys;os.setsid();os.chdir(sys.argv[1]);os.execvpe(sys.argv[2],sys.argv[2:],os.environ)", cwd, *command]
         return {"command": command, "env": env, "cwd": cwd,
                 "timeout_s": timeout_s, "mode": self.mode}
 
-    def run_bounded(self, fn_or_cmd, timeout_s: float = 30) -> dict:
+    def run_bounded(self, fn_or_cmd, timeout_s: float = 30, *, workdir=None,
+                    environment=None, readonly_paths=()) -> dict:
         """Return only fixed status labels and numeric exit codes, never output."""
         timeout_s = self._timeout(timeout_s)
         command = fn_or_cmd
@@ -123,13 +143,13 @@ class ExecutionSandbox:
                         "error": "unsupported_callable"}
             command = [sys.executable, "-I", "-c", _CALL_WRAPPER, encoded]
         try:
-            with tempfile.TemporaryDirectory(prefix="lmhub-gym-") as workdir:
-                spec = self.build_spec(command, timeout_s, workdir)
-                proc = subprocess.Popen(spec["command"], cwd=spec["cwd"],
+            with (nullcontext(workdir) if workdir else tempfile.TemporaryDirectory(prefix="lmhub-gym-")) as directory:
+                spec = self.build_spec(command, timeout_s, directory, environment=environment, readonly_paths=readonly_paths)
+                proc = subprocess.Popen(spec["command"],
                                         env=spec["env"], stdin=subprocess.DEVNULL,
                                         stdout=subprocess.DEVNULL,
                                         stderr=subprocess.DEVNULL,
-                                        start_new_session=True)
+                                        close_fds=False)
                 try:
                     code = proc.wait(timeout=timeout_s)
                 except subprocess.TimeoutExpired:

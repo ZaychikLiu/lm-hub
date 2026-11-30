@@ -696,13 +696,16 @@ class HybridOptimizer:
             optimizer.load_state_dict(state)
 
 
-def build_optimizer(model, name="muon_hybrid", lr=1e-3, weight_decay=0.01, group_mode="matrix", **kwargs):
-    """Use AdamW for protected roles, including routers and tied embeddings."""
-    supported = ("adamw", "muon_hybrid", "normuon_hybrid", "cautious_adamw", "hyperball_hybrid",
+SUPPORTED_OPTIMIZERS = ("adamw", "muon_hybrid", "normuon_hybrid", "cautious_adamw", "hyperball_hybrid",
                  "soap_hybrid", "dion_hybrid", "mars_hybrid", "sso_hybrid",
                  "galore_hybrid", "lion", "schedule_free", "contra_soft_muon",
                  "transport_muon", "muonr_hybrid", "polar_adamw", "scion_hybrid",
                  "echelon_hybrid", "adam_atan2")
+
+
+def build_optimizer(model, name="muon_hybrid", lr=1e-3, weight_decay=0.01, group_mode="matrix", **kwargs):
+    """Use AdamW for protected roles, including routers and tied embeddings."""
+    supported = SUPPORTED_OPTIMIZERS
     if name not in supported:
         raise ValueError(f"Unknown optimizer {name!r}; expected one of {supported}")
     if group_mode not in {"matrix", "headwise", "joint_qk"}:

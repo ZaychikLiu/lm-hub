@@ -1,0 +1,463 @@
+"""Regenerate synchronized Starlight docs, SVG result charts, and README summary blocks.
+
+    python3 docs/scripts/generate.py           # write generated files & sync READMEs
+    python3 docs/scripts/generate.py --check   # exit 1 if anything is out of date or EN/ZH parity drifts
+"""
+from __future__ import annotations
+
+import argparse
+import html
+import json
+from pathlib import Path
+import re
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+DATA = ROOT / "website/src/data"
+DOCS = ROOT / "docs/src/content/docs"
+ASSETS = ROOT / "assets"
+SITE = "https://zaychikliu.github.io/lm-hub/"
+DOCS_SITE = "https://zaychikliu.github.io/lm-hub/docs/"
+
+FAMILY_ORDER = [
+    "baseline",
+    "linear",
+    "sparse",
+    "hybrid",
+    "kv_friendly",
+    "looped",
+    "residual",
+    "moe",
+    "memory",
+    "others",
+]
+
+FAMILY_TITLES = {
+    "baseline": ("Baseline", "稠密基线", "#5E6268"),
+    "linear": ("Linear / SSM", "线性 / 状态空间", "#416590"),
+    "sparse": ("Sparse", "稀疏注意力", "#935661"),
+    "hybrid": ("Hybrid", "混合架构", "#A85C49"),
+    "kv_friendly": ("KV-Friendly", "KV 高效", "#3F6F65"),
+    "looped": ("Looped", "循环深度", "#6F5D88"),
+    "residual": ("Residual", "残差通道", "#2F3C62"),
+    "moe": ("MoE", "混合专家", "#52598C"),
+    "memory": ("Memory", "外部记忆", "#8F5E38"),
+    "others": ("Modifiers & PE", "位置与修饰算子", "#84621C"),
+}
+
+
+def load_json(name: str) -> dict:
+    return json.loads((DATA / name).read_text(encoding="utf-8"))
+
+
+def clean_cell(text: object) -> str:
+    return str(text).replace("|", "\\|").replace("\n", " ").strip()
+
+
+def zoo_page(atlas: dict, *, zh: bool) -> str:
+    presets = atlas["presets"]
+    by_family: dict[str, list[dict]] = {f: [] for f in FAMILY_ORDER}
+    for p in presets:
+        by_family.setdefault(p["family"], []).append(p)
+
+    sections: list[str] = []
+    for fam in FAMILY_ORDER:
+        items = sorted(by_family.get(fam, []), key=lambda x: x["name"])
+        if not items:
+            continue
+        en_name, zh_name, _ = FAMILY_TITLES[fam]
+        heading = f"{zh_name} (`{fam}`, {len(items)})" if zh else f"{en_name} (`{fam}`, {len(items)})"
+        if zh:
+            lines = [
+                f"## {heading}\n",
+                "| 预设 (`id`) | 核心轴 (`mixer` / `pe` / `residual` / `ffn` / `loop`) | 关键机制 | arXiv |",
+                "|---|---|---|---|",
+            ]
+        else:
+            lines = [
+                f"## {heading}\n",
+                "| Preset (`id`) | 5-Axis Spec (`mixer` / `pe` / `residual` / `ffn` / `loop`) | Key Mechanism | arXiv |",
+                "|---|---|---|---|",
+            ]
+        for p in items:
+            cs = p["config_summary"]
+            axes = f"`{cs['mixer']}` / `{cs['pe']}` / `{cs['residual']}` / `{cs['ffn']}` / `{cs['loop_mode']}`"
+            ref = p["arxiv_id"] or "—"
+            lines.append(f"| `{p['name']}` ({clean_cell(p['title'])}) | {axes} | {clean_cell(p['tagline'])} | {ref} |")
+        sections.append("\n".join(lines))
+
+    if zh:
+        header = f"""---
+title: 模型预设目录（{len(presets)} 个架构）
+description: 按 10 大家族分类的 {len(presets)} 个规范五轴架构预设清单。
+---
+
+本页由 `website/src/data/research_atlas.json` 自动生成，覆盖全部 **10 个架构家族、{len(presets)} 个规范预设**。在[观测台图谱]({SITE}#atlas)可按家族筛选、预览架构图或载入五轴设计器。
+
+"""
+    else:
+        header = f"""---
+title: Model Zoo ({len(presets)} Presets)
+description: Complete catalog of {len(presets)} five-axis architecture presets across 10 families.
+---
+
+Auto-generated from `website/src/data/research_atlas.json`, covering all **10 architecture families and {len(presets)} canonical presets**. Inspect diagrams, cost audits, and side-by-side curves in the [Interactive Atlas]({SITE}#atlas).
+
+"""
+    return header + "\n\n".join(sections) + "\n"
+
+
+def leaderboard_page(bench: dict, atlas: dict, *, zh: bool) -> str:
+    runs = sorted(bench["isoflop"]["results"], key=lambda r: (r["val_bpb"], r["preset"]))
+    preset_family = {p["name"]: p["family"] for p in atlas["presets"]}
+    base = next(r for r in runs if r["preset"] == "dense_gqa")
+
+    if zh:
+        rows = [
+            "| 排名 | 预设 | 家族 | Val BPB ↓ | Δ BPB | MQAR 召回 ↑ | 归纳 ↑ | 激活参数 | 状态/KV/tok | 算力误差 |",
+            "|---:|---|---|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+    else:
+        rows = [
+            "| Rank | Preset | Family | Val BPB ↓ | Δ BPB | MQAR ↑ | Induction ↑ | Active Params | State/KV/tok | FLOPs Err |",
+            "|---:|---|---|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+    for rank, r in enumerate(runs, 1):
+        fam = preset_family.get(r["preset"], "others")
+        d_bpb = r["val_bpb"] - base["val_bpb"]
+        state_str = f"{int(r['kv_or_state_bytes_per_token'])} B/tok · {int(r['fixed_state_bytes'])} B"
+        rows.append(
+            f"| {rank} | `{r['preset']}` | `{fam}` | {r['val_bpb']:.3f} | {d_bpb:+.3f} | "
+            f"{100 * r['mqar_acc']:.1f}% | {100 * r['induction_acc']:.1f}% | "
+            f"{int(r['params_active']):,} | {state_str} | {100 * r['rel_flops_err']:.2f}% |"
+        )
+
+    if zh:
+        return f"""---
+title: T0 IsoFLOP 排行榜（{len(runs)} 条运行）
+description: 同构计算预算、统一数据与双指标（Val BPB + MQAR）的 T0 微型基准排行榜。
+---
+
+> [!NOTE]
+> 以下全部运行属于 **T0 Micro-CPU Reference（60 步、合成序列，非大规模 GPU 50B 训练结果）**，仅用于在同一算力锚点下对比结构机制表现与数值稳定性。
+
+所有运行以 `dense_gqa` 为算力锚点（`525,345` FLOPs/tok），预检误差均小于 1%、累计误差小于 2%，并同步报告三维度对齐参数。图表示意图见 [`assets/isoflop-results-zh.svg`](../../../../assets/isoflop-results-zh.svg)，交互回放见[排行榜页面]({SITE}#leaderboard)。
+
+{chr(10).join(rows)}
+"""
+    return f"""---
+title: T0 IsoFLOP Leaderboard ({len(runs)} Runs)
+description: Compute-matched T0 Micro-CPU benchmark rankings combining Val BPB, MQAR recall, induction, and triple alignment.
+---
+
+> [!NOTE]
+> **Tier disclosure:** All runs below belong to the **T0 Micro-CPU Reference suite (60 steps, synthetic byte-token tasks)** and demonstrate protocol fairness and architectural mechanism behavior—not large-scale GPU pretraining.
+
+Every run is calibrated against `dense_gqa` (`{int(bench['isoflop']['anchor_flops_per_token']):,}` FLOPs/token, &lt; 1% preflight, &lt; 2% cumulative FLOPs error). See the [interactive leaderboard & replay]({SITE}#leaderboard).
+
+{chr(10).join(rows)}
+"""
+
+
+def labs_page(bench: dict, *, zh: bool) -> str:
+    raw = bench["conjectures"]["labs"]
+    labs = list(raw.values()) if isinstance(raw, dict) else list(raw)
+
+    if zh:
+        rows = [
+            "| 编号 | 分类 | 标题 | CLI 运行命令 | 结论 |",
+            "|---|---|---|---|---|",
+        ]
+    else:
+        rows = [
+            "| ID | Category | Title | CLI Flag | Verdict |",
+            "|---|---|---|---|---|",
+        ]
+    for lab in labs:
+        cmd = f"`python3 -m lmhub conjectures --lab {lab['id']}`"
+        rows.append(
+            f"| `{lab['id']}` | `{clean_cell(lab['category'])}` | {clean_cell(lab['title'])} | {cmd} | {clean_cell(lab['verdict'])} |"
+        )
+
+    if zh:
+        return f"""---
+title: 假设验证实验室（{len(labs)} 项）
+description: 可由 CLI 单独触发并复现的 {len(labs)} 项控制变量验证实验。
+---
+
+所有实验均可在本地 CPU 秒级确定性复现（详见[交互实验室视图]({SITE}#ablations)）：
+
+```bash
+python3 -m lmhub conjectures --all
+```
+
+{chr(10).join(rows)}
+"""
+    return f"""---
+title: Verification Labs ({len(labs)} Labs)
+description: Complete index of {len(labs)} deterministic hypothesis-testing labs runnable individually via CLI.
+---
+
+Run all {len(labs)} labs deterministically on CPU, or inspect interactive visualizations in the [Observatory Ablations & Labs view]({SITE}#ablations):
+
+```bash
+python3 -m lmhub conjectures --all
+```
+
+{chr(10).join(rows)}
+"""
+
+
+def playbook_page(atlas: dict, *, zh: bool) -> str:
+    timeline = atlas["design_timeline"]
+    rules = atlas["engineering_rules"]
+
+    if zh:
+        p_rows = ["| 阶段 | 原则 | 规范摘要 |", "|---:|---|---|"]
+        for item in timeline:
+            p_rows.append(f"| {item['stage']} | {clean_cell(item['zh_title'])} | {clean_cell(item['zh_rule'])} |")
+        r_rows = ["| # | 领域 | 常见失效模式 | 工程验证规范 |", "|---:|---|---|---|"]
+        for r in rules:
+            r_rows.append(
+                f"| {r['rank']} | {clean_cell(r.get('zh_domain', r['domain']))} | "
+                f"{clean_cell(r.get('zh_pitfall', r['pitfall']))} | {clean_cell(r.get('zh_rule', r['rule']))} |"
+            )
+        return f"""---
+title: 工程规范与稳定训练手册（{len(rules)} 条规则）
+description: 涵盖 7 项设计准则与 {len(rules)} 条可执行数值、系统与公平性规则。
+---
+
+## 7 项核心设计原则
+
+{chr(10).join(p_rows)}
+
+## {len(rules)} 条验证规则
+
+{chr(10).join(r_rows)}
+"""
+    p_rows = ["| Stage | Principle | Summary Rule |", "|---:|---|---|"]
+    for item in timeline:
+        p_rows.append(f"| {item['stage']} | {clean_cell(item['title'])} | {clean_cell(item['rule'])} |")
+    r_rows = ["| # | Domain | Failure Mode | Verification Rule |", "|---:|---|---|---|"]
+    for r in rules:
+        r_rows.append(
+            f"| {r['rank']} | {clean_cell(r['domain'])} | {clean_cell(r['pitfall'])} | {clean_cell(r['rule'])} |"
+        )
+    return f"""---
+title: Engineering Playbook ({len(rules)} Rules)
+description: Seven core benchmark principles and {len(rules)} executable verification & stability rules.
+---
+
+## 7 Core Principles
+
+{chr(10).join(p_rows)}
+
+## {len(rules)} Verification Rules
+
+{chr(10).join(r_rows)}
+"""
+
+
+def render_svg_chart(bench: dict, atlas: dict, *, zh: bool) -> str:
+    runs = sorted(bench["isoflop"]["results"], key=lambda r: (r["val_bpb"], r["preset"]))
+    preset_meta = {p["name"]: p for p in atlas["presets"]}
+    base = next(r for r in runs if r["preset"] == "dense_gqa")
+
+    width, top, row_h = 960, 98, 28
+    height = top + len(runs) * row_h + 44
+    label_x, bpb_left, bpb_right = 216, 232, 540
+    mqar_left, mqar_right = 665, 865
+
+    bpbs = [r["val_bpb"] for r in runs]
+    bpb_lo = max(0.0, min(bpbs) - 0.15)
+    bpb_hi = max(bpbs) + 0.15
+
+    def map_bpb(v: float) -> float:
+        return bpb_left + ((v - bpb_lo) / max(1e-6, bpb_hi - bpb_lo)) * (bpb_right - bpb_left)
+
+    def map_mqar(v: float) -> float:
+        return mqar_left + max(0.0, min(1.0, v)) * (mqar_right - mqar_left)
+
+    title = (
+        f"T0 IsoFLOP 微型参考基准（{len(runs)} 条等算力运行 · 60 步）"
+        if zh
+        else f"T0 IsoFLOP Micro-CPU Reference ({len(runs)} Compute-Matched Runs · 60 Steps)"
+    )
+    sub = (
+        "同步汇报验证 BPB（越短越好）与 MQAR 关联召回（越长越好）· 算力锚点：dense_gqa"
+        if zh
+        else "Dual Evaluation: Val BPB (lower/shorter is better) + MQAR Recall (higher is better) · Anchor: dense_gqa"
+    )
+    h1 = "模型 / 家族" if zh else "Model / Family"
+    h2 = "Val BPB ↓（vs Dense）" if zh else "Val BPB ↓ (vs Dense)"
+    h3 = "MQAR 召回 ↑" if zh else "MQAR Recall ↑"
+
+    font = "'Avenir Next','Segoe UI',-apple-system,'PingFang SC','Microsoft YaHei',sans-serif"
+    body: list[str] = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}" role="img" aria-label="{html.escape(title)}">',
+        f'<rect width="{width}" height="{height}" rx="18" fill="#FFFEFD" stroke="#E6E2E3"/>',
+        f'<text x="28" y="36" font-family="{font}" font-size="18" font-weight="700" fill="#2C343A">{html.escape(title)}</text>',
+        f'<text x="28" y="57" font-family="{font}" font-size="12.5" fill="#5C6672">{html.escape(sub)}</text>',
+        f'<text x="{label_x}" y="82" text-anchor="end" font-family="{font}" font-size="11.5" font-weight="700" fill="#5C6672">{html.escape(h1)}</text>',
+        f'<text x="{bpb_left}" y="82" font-family="{font}" font-size="11.5" font-weight="700" fill="#5C6672">{html.escape(h2)}</text>',
+        f'<text x="{mqar_left}" y="82" font-family="{font}" font-size="11.5" font-weight="700" fill="#5C6672">{html.escape(h3)}</text>',
+        f'<line x1="{map_bpb(base["val_bpb"]):.1f}" y1="88" x2="{map_bpb(base["val_bpb"]):.1f}" y2="{height - 26}" stroke="#9CA6B2" stroke-dasharray="4 4"/>',
+    ]
+
+    for i, r in enumerate(runs):
+        y = top + i * row_h
+        fam = preset_meta.get(r["preset"], {}).get("family", "others")
+        color = FAMILY_TITLES.get(fam, ("Others", "其他", "#526B85"))[2]
+        bw = max(6.0, map_bpb(r["val_bpb"]) - bpb_left)
+        mw = max(2.0, map_mqar(r["mqar_acc"]) - mqar_left)
+        d_bpb = r["val_bpb"] - base["val_bpb"]
+        is_base = r["preset"] == "dense_gqa"
+        weight = "700" if is_base else "600"
+        body.append(
+            f'<text x="{label_x}" y="{y + 15}" text-anchor="end" font-family="ui-monospace,monospace" font-size="12" font-weight="{weight}" fill="#2C343A">{html.escape(r["preset"])}</text>'
+            f'<rect x="{bpb_left}" y="{y + 4}" width="{bw:.1f}" height="14" rx="4" fill="{color}" opacity="0.88"/>'
+            f'<text x="{bpb_left + bw + 6:.1f}" y="{y + 15}" font-family="ui-monospace,monospace" font-size="11.5" fill="#454B50">{r["val_bpb"]:.3f} ({d_bpb:+.3f})</text>'
+            f'<rect x="{mqar_left}" y="{y + 4}" width="{mw:.1f}" height="14" rx="4" fill="#3F6F65" opacity="0.82"/>'
+            f'<text x="{mqar_right + 10}" y="{y + 15}" font-family="ui-monospace,monospace" font-size="11.5" fill="#3F6F65">{100 * r["mqar_acc"]:.1f}%</text>'
+        )
+
+    body.append("</svg>\n")
+    return "\n".join(body)
+
+
+def readme_leaderboard_block(bench: dict, atlas: dict, *, zh: bool) -> str:
+    runs = sorted(bench["isoflop"]["results"], key=lambda r: (r["val_bpb"], r["preset"]))
+    preset_meta = {p["name"]: p for p in atlas["presets"]}
+    base = next(r for r in runs if r["preset"] == "dense_gqa")
+
+    if zh:
+        lines = [
+            f'<a href="{SITE}#leaderboard"><img src="assets/isoflop-results-zh.svg" alt="T0 IsoFLOP 微型参考基准图" width="100%"></a>\n',
+            "> **Tier 披露**：下表全部运行属于 **T0 Micro-CPU Reference（60 步、合成序列，非 50B GPU 训练成绩）**。每行均与 `dense_gqa` 完成 1% 预检 / 2% 累计 FLOPs 对齐。\n",
+            "| 排名 | 预设 | 家族 | Val BPB ↓ | Δ BPB | MQAR ↑ | 归纳 ↑ | 激活参数 |",
+            "|---:|---|---|---:|---:|---:|---:|---:|",
+        ]
+    else:
+        lines = [
+            f'<a href="{SITE}#leaderboard"><img src="assets/isoflop-results-en.svg" alt="T0 IsoFLOP Micro-CPU Benchmark Results" width="100%"></a>\n',
+            "> **Tier disclosure**: All runs below belong to the **T0 Micro-CPU Reference suite (60 steps, synthetic byte-token tasks; not full-scale 50B GPU pretraining)**, matched within 1% preflight / 2% cumulative FLOPs.\n",
+            "| Rank | Preset | Family | Val BPB ↓ | Δ BPB | MQAR ↑ | Induction ↑ | Active Params |",
+            "|---:|---|---|---:|---:|---:|---:|---:|",
+        ]
+    for rank, r in enumerate(runs, 1):
+        fam = preset_meta.get(r["preset"], {}).get("family", "others")
+        d_bpb = r["val_bpb"] - base["val_bpb"]
+        lines.append(
+            f"| {rank} | `{r['preset']}` | `{fam}` | {r['val_bpb']:.3f} | {d_bpb:+.3f} | "
+            f"{100 * r['mqar_acc']:.1f}% | {100 * r['induction_acc']:.1f}% | {int(r['params_active']):,} |"
+        )
+    lines.append("")
+    if zh:
+        lines.append(f"[查看完整排行榜文档]({DOCS_SITE}zh-cn/results/leaderboard/) · [在观测台交互回放]({SITE}#leaderboard)")
+    else:
+        lines.append(f"[Full T0 leaderboard]({DOCS_SITE}results/leaderboard/) · [Interactive training replay]({SITE}#leaderboard)")
+    return "\n".join(lines)
+
+
+def readme_zoo_block(atlas: dict, *, zh: bool) -> str:
+    by_family: dict[str, list[dict]] = {f: [] for f in FAMILY_ORDER}
+    for p in atlas["presets"]:
+        by_family.setdefault(p["family"], []).append(p)
+
+    header = "| 家族 | 数量 | 代表预设（全部 129 项完整清单元于文档） |" if zh else "| Family | Count | Representative Presets (all 129 in Docs) |"
+    rows = [header, "|---|---:|---|"]
+    for fam in FAMILY_ORDER:
+        items = by_family.get(fam, [])
+        en_n, zh_n, color = FAMILY_TITLES[fam]
+        label = zh_n if zh else en_n
+        badge = f'<img src="https://img.shields.io/badge/{label.replace(" ", "%20")}-{color.lstrip("#")}?style=flat-square" alt="{label}">'
+        reps = " · ".join(f"`{p['name']}`" for p in items[:6])
+        if len(items) > 6:
+            reps += f" · (+{len(items) - 6})"
+        rows.append(f"| {badge} | {len(items)} | {reps} |")
+    return "\n".join(rows)
+
+
+def replace_block(text: str, marker: str, replacement: str) -> str:
+    start = f"<!-- generated:{marker} -->"
+    end = f"<!-- /generated:{marker} -->"
+    pattern = re.compile(re.escape(start) + r".*?" + re.escape(end), re.DOTALL)
+    new_block = f"{start}\n{replacement}\n{end}"
+    if not pattern.search(text):
+        raise ValueError(f"Missing generated markers for {marker}")
+    return pattern.sub(lambda _: new_block, text, count=1)
+
+
+def check_parity() -> list[str]:
+    en_files = {
+        p.relative_to(DOCS).as_posix()
+        for p in DOCS.rglob("*")
+        if p.is_file() and p.suffix in {".md", ".mdx"} and "zh-cn" not in p.parts
+    }
+    zh_dir = DOCS / "zh-cn"
+    zh_files = {
+        p.relative_to(zh_dir).as_posix()
+        for p in zh_dir.rglob("*")
+        if p.is_file() and p.suffix in {".md", ".mdx"}
+    }
+    missing_zh = sorted(en_files - zh_files)
+    missing_en = sorted(zh_files - en_files)
+    errs: list[str] = []
+    for m in missing_zh:
+        errs.append(f"Missing zh-cn doc for: {m}")
+    for m in missing_en:
+        errs.append(f"Missing EN doc for zh-cn/{m}")
+    return errs
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check", action="store_true", help="Fail if any generated file or EN/ZH parity is out of date")
+    args = parser.parse_args()
+
+    atlas = load_json("research_atlas.json")
+    bench = load_json("benchmark_data.json")
+
+    targets: dict[Path, str] = {
+        DOCS / "methods/zoo.md": zoo_page(atlas, zh=False),
+        DOCS / "zh-cn/methods/zoo.md": zoo_page(atlas, zh=True),
+        DOCS / "results/leaderboard.md": leaderboard_page(bench, atlas, zh=False),
+        DOCS / "zh-cn/results/leaderboard.md": leaderboard_page(bench, atlas, zh=True),
+        DOCS / "experiments/verification-labs.md": labs_page(bench, zh=False),
+        DOCS / "zh-cn/experiments/verification-labs.md": labs_page(bench, zh=True),
+        DOCS / "guides/engineering-playbook.md": playbook_page(atlas, zh=False),
+        DOCS / "zh-cn/guides/engineering-playbook.md": playbook_page(atlas, zh=True),
+        ASSETS / "isoflop-results-en.svg": render_svg_chart(bench, atlas, zh=False),
+        ASSETS / "isoflop-results-zh.svg": render_svg_chart(bench, atlas, zh=True),
+    }
+
+    for readme_path, is_zh in ((ROOT / "README.md", False), (ROOT / "README.zh-CN.md", True)):
+        if readme_path.exists():
+            txt = readme_path.read_text(encoding="utf-8")
+            txt = replace_block(txt, "leaderboard", readme_leaderboard_block(bench, atlas, zh=is_zh))
+            txt = replace_block(txt, "model-zoo", readme_zoo_block(atlas, zh=is_zh))
+            targets[readme_path] = txt
+
+    drift: list[str] = []
+    for path, content in targets.items():
+        current = path.read_text(encoding="utf-8") if path.exists() else None
+        if current != content:
+            if args.check:
+                drift.append(path.relative_to(ROOT).as_posix())
+            else:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding="utf-8")
+
+    parity_errs = check_parity()
+    if parity_errs:
+        for err in parity_errs:
+            print(err, file=sys.stderr)
+        return 1
+    if drift:
+        print("Out-of-date generated files:", ", ".join(drift), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

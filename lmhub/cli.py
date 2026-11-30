@@ -81,6 +81,42 @@ def build_parser() -> argparse.ArgumentParser:
                     "maxrl", "gspo", "cispo", "sapo", "reinforce_zero", "vimco"))
     rl.add_argument("--mismatch-noise", type=float, default=0.0)
     commands.add_parser("gym-demo", help="Submit a bounded micro run and verify signed evidence")
+    audit_run = commands.add_parser("audit-run", help="Verify a completed training run without modifying it")
+    audit_run.add_argument("run_dir", nargs="?", type=Path)
+    audit_run.add_argument("--run-dir", dest="run_dir_option", type=Path)
+    audit_run.add_argument("--output", type=Path)
+    export_run = commands.add_parser("export-run", help="Create or verify immutable public result ledgers")
+    selection = export_run.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--check", action="store_true")
+    selection.add_argument("--run-dir", type=Path)
+    export_run.add_argument("--root", type=Path, default=Path("."))
+    export_run.add_argument("--run-id")
+    export_run.add_argument("--title")
+    export_run.add_argument("--method-id")
+    export_run.add_argument("--audit-path", type=Path)
+    export_run.add_argument("--out-dir", type=Path, default=Path("results/runs"))
+    export_run.add_argument("--tier")
+    public = commands.add_parser("check-public", help="Check repository files for private data")
+    public.add_argument("--root", type=Path, default=Path("."))
+    from lmhub.train import add_train_arguments
+    add_train_arguments(commands.add_parser("train", help="Run resumable training"))
+    evaluation = commands.add_parser("eval", help="Evaluate a verified checkpoint")
+    evaluation.add_argument("--checkpoint", required=True, type=Path)
+    evaluation.add_argument("--dataset", choices=("synthetic", "shards"), default="synthetic")
+    evaluation.add_argument("--data-dir", type=Path)
+    evaluation.add_argument("--batch-size", type=_positive, default=8)
+    evaluation.add_argument("--seed", type=int, default=42)
+    evaluation.add_argument("--probes", action="store_true")
+    evaluation.add_argument("--output", type=Path)
+    generation = commands.add_parser("generate", help="Generate token IDs with reference decoding")
+    source = generation.add_mutually_exclusive_group()
+    source.add_argument("--checkpoint", type=Path)
+    source.add_argument("--preset", default="dense_gqa")
+    generation.add_argument("--prompt", default="")
+    generation.add_argument("--tokens", help="Comma-separated token IDs")
+    generation.add_argument("--max-new-tokens", type=_positive, default=16)
+    generation.add_argument("--temperature", type=float, default=0.)
+    generation.add_argument("--seed", type=int, default=42)
     return parser
 
 
@@ -95,7 +131,40 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"{name:26s} {meta['family']:12s} {meta['title']}")
         return 0
     try:
-        if args.command == "audit":
+        if args.command == "train":
+            from lmhub.train import train
+            result = train(args)
+            print(json.dumps(result, allow_nan=False))
+            return result.get("exit_code", 0)
+        elif args.command == "audit-run":
+            from lmhub.audit_run import audit_run
+            directory = args.run_dir_option or args.run_dir
+            if directory is None or (args.run_dir_option and args.run_dir):
+                raise ValueError("Specify one run directory")
+            result = audit_run(directory)
+            if args.output:
+                from lmhub.runtime.tracking import atomic_json
+                atomic_json(args.output, result)
+        elif args.command == "export-run":
+            from lmhub.export_run import check, record
+            if args.check:
+                result = check(args.root)
+            else:
+                if not all((args.run_id, args.title, args.method_id, args.audit_path)):
+                    raise ValueError("Recording requires --run-id, --title, --method-id and --audit-path")
+                result = record(args.run_dir, run_id=args.run_id, title=args.title,
+                                method_id=args.method_id, audit_path=args.audit_path,
+                                out_dir=args.out_dir, tier=args.tier)
+        elif args.command == "check-public":
+            from lmhub.checks.public import check_public_repo
+            result = check_public_repo(args.root)
+        elif args.command == "eval":
+            from lmhub.evaluate import evaluate
+            result = evaluate(args)
+        elif args.command == "generate":
+            from lmhub.evaluate import generate
+            result = generate(args)
+        elif args.command == "audit":
             from lmhub.protocol.compute import audit_model_cost
             result = audit_model_cost(get_preset(args.preset), seq_len=args.seq_len)
         elif args.command == "calibrate":
@@ -163,15 +232,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command == "gym-demo":
             from lmhub.experiments.export_data import run_gym_demo
             result = run_gym_demo()
-        else:
+        elif args.command == "export-site":
             from lmhub.experiments.export_data import export_observatory_data
             paths = export_observatory_data(args.out_dir, fast=args.fast)
             for path in paths:
                 print(str(path))
             return 0
+        else:
+            raise ValueError(f"Unknown command: {args.command}")
         print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
+        if args.command in ("audit-run", "export-run", "check-public") and result.get("passed") is False:
+            return 1
         if args.command == "gym-demo" and not result["smoke_passed"]:
             return 1
+    except OSError:
+        parser.error("Filesystem operation failed")
     except (ValueError, KeyError) as exc:
         parser.error(str(exc))
     return 0

@@ -8,7 +8,14 @@ build/
 .DS_Store
 .agent-work/
 runs/
+!results/runs/
+!results/runs/*.json
 *.pt
 *.safetensors
 website/node_modules/
 website/dist/
+docs/node_modules/
+docs/dist/
+docs/.astro/
+_site/
+site.local.json

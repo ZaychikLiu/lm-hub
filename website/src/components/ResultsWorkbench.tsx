@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import type {
   IsoFlopRow,
   Lang,
@@ -20,6 +20,7 @@ import {
   metricValueAtStep,
   type CurveMetric,
 } from '../lib/math';
+import { LearningChart } from './LearningChart';
 
 interface ResultsWorkbenchProps {
   runs: IsoFlopRow[];
@@ -28,10 +29,13 @@ interface ResultsWorkbenchProps {
   optimizers: OptimizerRow[];
   parity: ParityRow[];
   activeFamily: string;
+  costScope?: string;
+  initialRunId?: string | null;
   lang: Lang;
   theme: Theme;
   onSelectRun: (run: IsoFlopRow) => void;
   onOpenDrawer: (presetName: string) => void;
+  onResetFamily: () => void;
 }
 
 type ViewMode = 'multiples' | 'vs_dense' | 'all' | 'delta';
@@ -44,16 +48,30 @@ export const ResultsWorkbench: React.FC<ResultsWorkbenchProps> = ({
   optimizers,
   parity,
   activeFamily,
+  costScope,
+  initialRunId,
   lang,
   theme,
   onSelectRun,
   onOpenDrawer,
+  onResetFamily,
 }) => {
-  const [view, setView] = useState<ViewMode>('multiples');
+  const [view, setView] = useState<ViewMode>(initialRunId ? 'vs_dense' : 'all');
   const [metric, setMetric] = useState<CurveMetric>('val_bpb');
   const [page, setPage] = useState(0);
   const [hovered, setHovered] = useState<string | null>(null);
-  const [pinned, setPinned] = useState<string | null>(null);
+  const [pinned, setPinned] = useState<string | null>(initialRunId ?? null);
+  const [allRange, setAllRange] = useState(true);
+  const [hiddenRuns, setHiddenRuns] = useState<Set<string>>(() => new Set());
+  const [playing, setPlaying] = useState(false);
+  const [speed, setSpeed] = useState<1 | 2 | 4>(1);
+
+  useEffect(() => {
+    if (initialRunId && runs.some((r) => r.preset === initialRunId)) {
+      setPinned(initialRunId);
+      setView('vs_dense');
+    }
+  }, [initialRunId, runs]);
 
   const steps = useMemo(() => {
     const first = runs.find((r) => r.learning_curve?.length);
@@ -64,7 +82,22 @@ export const ResultsWorkbench: React.FC<ResultsWorkbenchProps> = ({
   const activeStepIdx = stepIdx >= 0 && stepIdx < steps.length ? stepIdx : steps.length - 1;
   const currentStep = steps[activeStepIdx] ?? steps[steps.length - 1];
 
-  // Strict family filter for counts/tables; comparison overlay still overlays baseline ghost line
+  useEffect(() => {
+    if (!playing) return;
+    const ms = speed === 4 ? 260 : speed === 2 ? 480 : 850;
+    const timer = window.setInterval(() => {
+      setStepIdx((prev) => {
+        const cur = prev < 0 || prev >= steps.length ? 0 : prev;
+        if (cur >= steps.length - 1) {
+          setPlaying(false);
+          return steps.length - 1;
+        }
+        return cur + 1;
+      });
+    }, ms);
+    return () => window.clearInterval(timer);
+  }, [playing, speed, steps.length]);
+
   const filtered = useMemo(() => {
     if (activeFamily === 'all') return runs;
     return runs.filter((r) => (presets.get(r.preset)?.family ?? 'others') === activeFamily);
@@ -79,9 +112,10 @@ export const ResultsWorkbench: React.FC<ResultsWorkbenchProps> = ({
     return computeSharedDomain(scopeRows, metric);
   }, [filtered, baseline, metric]);
 
-  const focusedPreset =
-    pinned ?? hovered ?? filtered.find((r) => r.preset !== 'dense_gqa')?.preset ?? filtered[0]?.preset;
-  const focusedRun = filtered.find((r) => r.preset === focusedPreset) ?? filtered[0];
+  const focusedPreset = pinned ?? hovered;
+  const compareTarget =
+    focusedPreset ?? filtered.find((r) => r.preset !== 'dense_gqa')?.preset ?? filtered[0]?.preset ?? null;
+  const focusedRun = filtered.find((r) => r.preset === compareTarget) ?? filtered[0];
 
   const colorMap = useMemo(() => {
     const byFamily = new Map<string, string[]>();
@@ -110,169 +144,75 @@ export const ResultsWorkbench: React.FC<ResultsWorkbenchProps> = ({
   const formatMetric = (v: number, m: CurveMetric) =>
     m === 'mqar_acc' || m === 'induction_acc' ? fmtPct(v, 1) : fmtNum(v, 3);
 
-  const renderOverlayChart = (highlightOnly: boolean) => {
-    const w = 740;
-    const h = 340;
-    const pad = { l: 56, r: 22, t: 20, b: 36 };
-    const [yMin, yMax] = sharedDomain;
-    const maxS = Math.max(1, steps[steps.length - 1] ?? 1);
-    const mapX = (s: number) => pad.l + (s / maxS) * (w - pad.l - pad.r);
-    const mapY = (v: number) =>
-      h - pad.b - ((v - yMin) / Math.max(1e-6, yMax - yMin)) * (h - pad.t - pad.b);
-
-    const rowsToDraw = highlightOnly
-      ? Array.from(new Set([baseline, focusedRun].filter((x): x is IsoFlopRow => Boolean(x))))
-      : Array.from(new Set([...filtered, ...(baseline ? [baseline] : [])]));
-
-    return (
-      <div className="overlay-shell">
-        <div className="card">
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
-            <div>
-              <strong style={{ fontSize: 15, color: 'var(--ink-strong)' }}>
-                {highlightOnly ? `${focusedRun?.preset ?? ''} vs Dense GQA` : metricName(metric)}
-              </strong>
-              <div style={{ fontSize: 12.5, color: 'var(--muted)' }}>
-                {t(lang, 'stepLabel')} {currentStep} · {metricName(metric)}
-              </div>
-            </div>
-            {focusedRun && (
-              <button
-                type="button"
-                className="btn-secondary"
-                onClick={() => onSelectRun(focusedRun)}
-              >
-                {t(lang, 'detailsWord')} ↗
-              </button>
-            )}
-          </div>
-
-          <svg viewBox={`0 0 ${w} ${h}`} style={{ width: '100%', height: 'auto', display: 'block' }}>
-            {[0, 0.25, 0.5, 0.75, 1].map((f) => {
-              const y = pad.t + f * (h - pad.t - pad.b);
-              const val = yMax - f * (yMax - yMin);
-              return (
-                <g key={f}>
-                  <line x1={pad.l} y1={y} x2={w - pad.r} y2={y} stroke="var(--line)" strokeDasharray="3 4" />
-                  <text x={pad.l - 8} y={y + 4} textAnchor="end" fontSize={12} fill="var(--muted)">
-                    {formatMetric(val, metric)}
-                  </text>
-                </g>
-              );
-            })}
-
-            <line
-              x1={mapX(currentStep)}
-              y1={pad.t}
-              x2={mapX(currentStep)}
-              y2={h - pad.b}
-              stroke="var(--purple)"
-              strokeDasharray="4 3"
-              opacity={0.7}
-            />
-
-            {rowsToDraw.map((row) => {
-              const isBase = row.preset === 'dense_gqa';
-              const isActive = row.preset === focusedRun?.preset;
-              const stroke = isBase ? 'var(--ink-soft)' : colorMap.get(row.preset) ?? 'var(--blue)';
-              const dim = !highlightOnly && focusedPreset !== undefined && !isActive && !isBase;
-              const pts = (row.learning_curve ?? []).filter((p) => p.step <= currentStep);
-              const d = pts
-                .map((p, i) => `${i === 0 ? 'M' : 'L'} ${mapX(p.step).toFixed(1)} ${mapY(p[metric]).toFixed(1)}`)
-                .join(' ');
-              const lastPt = pts[pts.length - 1];
-              return (
-                <g
-                  key={row.preset}
-                  opacity={dim ? 0.13 : 1}
-                  style={{ transition: 'opacity 140ms ease', cursor: 'pointer' }}
-                  onMouseEnter={() => setHovered(row.preset)}
-                  onMouseLeave={() => setHovered(null)}
-                  onClick={() => onSelectRun(row)}
-                >
-                  <path
-                    d={d}
-                    fill="none"
-                    stroke={stroke}
-                    strokeWidth={isActive ? 2.8 : isBase ? 2 : 1.7}
-                    strokeDasharray={isBase ? '5 4' : undefined}
-                  />
-                  {lastPt && (
-                    <circle
-                      cx={mapX(lastPt.step)}
-                      cy={mapY(lastPt[metric])}
-                      r={isActive || isBase ? 4.5 : 3}
-                      fill={stroke}
-                    />
-                  )}
-                </g>
-              );
-            })}
-
-            <text x={pad.l} y={h - 10} fontSize={12} fill="var(--muted)">
-              Step {steps[0]}
-            </text>
-            <text x={w - pad.r} y={h - 10} textAnchor="end" fontSize={12} fill="var(--muted)">
-              Step {steps[steps.length - 1]}
-            </text>
-          </svg>
-
-          <div className="scrub-bar">
-            <span style={{ fontSize: 12.5, color: 'var(--muted)' }}>
-              {t(lang, 'stepLabel')} {currentStep}
-            </span>
-            <input
-              type="range"
-              min={0}
-              max={Math.max(0, steps.length - 1)}
-              value={activeStepIdx}
-              onChange={(e) => setStepIdx(Number(e.target.value))}
-              aria-label="Training step scrubber"
-            />
-          </div>
-        </div>
-
-        <aside className="method-rail">
-          <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--muted)', padding: '2px 4px 6px' }}>
-            {t(lang, 'pinMethod')}
-          </div>
-          {filtered.map((row) => {
-            const val = metricValueAtStep(row, metric, currentStep);
-            const active = focusedRun?.preset === row.preset;
-            return (
-              <button
-                key={row.preset}
-                type="button"
-                className={`rail-item ${active ? 'active' : ''}`}
-                aria-pressed={active}
-                onMouseEnter={() => setHovered(row.preset)}
-                onMouseLeave={() => setHovered(null)}
-                onClick={() => setPinned((p) => (p === row.preset ? null : row.preset))}
-              >
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, overflow: 'hidden' }}>
-                  <i
-                    style={{
-                      width: 8,
-                      height: 8,
-                      borderRadius: 99,
-                      background: colorMap.get(row.preset) ?? 'var(--blue)',
-                      flexShrink: 0,
-                    }}
-                  />
-                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                    {row.preset}
-                  </span>
-                </span>
-                <span className="mono" style={{ fontWeight: 600 }}>
-                  {formatMetric(val, metric)}
-                </span>
-              </button>
-            );
-          })}
-        </aside>
-      </div>
-    );
+  const toggleVisibility = (presetName: string) => {
+    setHiddenRuns((prev) => {
+      const next = new Set(prev);
+      if (next.has(presetName)) next.delete(presetName);
+      else next.add(presetName);
+      return next;
+    });
   };
+
+  const visibleOverlayRuns = useMemo(() => {
+    if (view === 'vs_dense') {
+      return Array.from(new Set([baseline, focusedRun].filter((x): x is IsoFlopRow => Boolean(x))));
+    }
+    const baseSet = Array.from(new Set([...filtered, ...(baseline ? [baseline] : [])]));
+    const shown = baseSet.filter((r) => !hiddenRuns.has(r.preset));
+    return shown.length ? shown : baseSet.slice(0, 1);
+  }, [view, baseline, focusedRun, filtered, hiddenRuns]);
+
+  const replayBar = (
+    <div className="scrub-bar">
+      <button
+        type="button"
+        className="btn-secondary"
+        onClick={() => {
+          if (!playing && activeStepIdx >= steps.length - 1) setStepIdx(0);
+          setPlaying((p) => !p);
+        }}
+      >
+        {playing ? t(lang, 'pauseLabel') : t(lang, 'playLabel')}
+      </button>
+      <div className="seg-group" role="group" aria-label="Replay speed">
+        {([1, 2, 4] as const).map((sp) => (
+          <button
+            key={sp}
+            type="button"
+            className={`seg-btn ${speed === sp ? 'active' : ''}`}
+            onClick={() => setSpeed(sp)}
+          >
+            {sp}×
+          </button>
+        ))}
+      </div>
+      <span style={{ fontSize: 12.5, color: 'var(--muted)' }}>
+        {t(lang, 'stepLabel')} <strong className="mono">{currentStep}</strong>
+      </span>
+      <input
+        type="range"
+        min={0}
+        max={Math.max(0, steps.length - 1)}
+        value={activeStepIdx}
+        onChange={(e) => {
+          setPlaying(false);
+          setStepIdx(Number(e.target.value));
+        }}
+        aria-label="Training step scrubber"
+      />
+      <button
+        type="button"
+        className="btn-secondary"
+        disabled={activeStepIdx >= steps.length - 1}
+        onClick={() => {
+          setPlaying(false);
+          setStepIdx(steps.length - 1);
+        }}
+      >
+        {t(lang, 'latestLabel')}
+      </button>
+    </div>
+  );
 
   return (
     <section className="section-block">
@@ -290,9 +230,9 @@ export const ResultsWorkbench: React.FC<ResultsWorkbenchProps> = ({
       <div className="sub-toolbar">
         <div className="seg-group" role="tablist" aria-label="Results view mode">
           {([
+            ['all', t(lang, 'viewAll')],
             ['multiples', t(lang, 'viewMultiples')],
             ['vs_dense', t(lang, 'viewVsDense')],
-            ['all', t(lang, 'viewAll')],
             ['delta', t(lang, 'viewDelta')],
           ] as Array<[ViewMode, string]>).map(([id, label]) => (
             <button
@@ -308,208 +248,385 @@ export const ResultsWorkbench: React.FC<ResultsWorkbenchProps> = ({
           ))}
         </div>
 
-        <div className="seg-group" role="tablist" aria-label="Metric selector">
-          {(['val_bpb', 'val_loss', 'mqar_acc', 'induction_acc'] as CurveMetric[]).map((m) => (
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+          <div className="seg-group" role="tablist" aria-label="Metric selector">
+            {(['val_bpb', 'val_loss', 'mqar_acc', 'induction_acc'] as CurveMetric[]).map((m) => (
+              <button
+                key={m}
+                type="button"
+                role="tab"
+                aria-selected={metric === m}
+                className={`seg-btn ${metric === m ? 'active' : ''}`}
+                onClick={() => setMetric(m)}
+              >
+                {metricName(m)}
+              </button>
+            ))}
+          </div>
+
+          {view !== 'multiples' && (
             <button
-              key={m}
               type="button"
-              role="tab"
-              aria-selected={metric === m}
-              className={`seg-btn ${metric === m ? 'active' : ''}`}
-              onClick={() => setMetric(m)}
+              className="btn-secondary"
+              aria-pressed={allRange}
+              onClick={() => setAllRange((v) => !v)}
             >
-              {metricName(m)}
+              {allRange ? t(lang, 'fullRange') : t(lang, 'zoomRange')}
             </button>
-          ))}
+          )}
         </div>
       </div>
 
-      {view === 'multiples' && (
+      {filtered.length === 0 ? (
+        <div className="empty-state">
+          <p>{t(lang, 'noResults')}</p>
+          <button type="button" className="btn-secondary" onClick={onResetFamily}>
+            {t(lang, 'resetFilter')}
+          </button>
+        </div>
+      ) : (
         <>
-          <div className="multiples-grid">
-            {visibleMultiples.map((row) => {
-              const meta = presets.get(row.preset);
-              const family = meta?.family ?? 'others';
-              const tone = toneForFamily(family, theme);
-              const dBpb = deltaVsBaselineAtStep(row, baseline, 'val_bpb');
-              const dMqar = deltaVsBaselineAtStep(row, baseline, 'mqar_acc');
-              const curve = row.learning_curve ?? [];
-              const baseCurve = baseline?.learning_curve ?? [];
-
-              const mw = 280;
-              const mh = 96;
-              const [lo, hi] = sharedDomain;
-              const maxS = Math.max(1, ...(curve.map((p) => p.step)));
-              const mx = (s: number) => 8 + (s / maxS) * (mw - 16);
-              const my = (v: number) => mh - 10 - ((v - lo) / Math.max(1e-6, hi - lo)) * (mh - 20);
-
-              const toPath = (pts: typeof curve) =>
-                pts.map((p, i) => `${i === 0 ? 'M' : 'L'} ${mx(p.step).toFixed(1)} ${my(p[metric]).toFixed(1)}`).join(' ');
-
-              return (
-                <article
-                  key={row.preset}
-                  className="multiple-card"
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => onSelectRun(row)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      onSelectRun(row);
-                    }
-                  }}
-                >
-                  <div className="multiple-head">
-                    <div>
-                      <div className="multiple-title">{meta?.title ?? row.preset}</div>
-                      <div className="multiple-sub mono">{row.preset}</div>
-                    </div>
-                    <span className="family-tag" style={{ background: tone.soft, color: tone.ink }}>
-                      {familyLabel(family, lang)}
-                    </span>
-                  </div>
-
-                  <svg viewBox={`0 0 ${mw} ${mh}`} style={{ width: '100%', height: 'auto', display: 'block' }}>
-                    <line x1={8} y1={mh - 10} x2={mw - 8} y2={mh - 10} stroke="var(--line)" />
-                    {baseCurve.length > 1 && row.preset !== 'dense_gqa' && (
-                      <path
-                        d={toPath(baseCurve)}
-                        fill="none"
-                        stroke="var(--muted)"
-                        strokeDasharray="3 3"
-                        strokeWidth={1.3}
-                        opacity={0.65}
-                      />
-                    )}
-                    {curve.length > 1 && (
-                      <path d={toPath(curve)} fill="none" stroke={tone.ink} strokeWidth={2.2} />
-                    )}
-                  </svg>
-
-                  <div className="multiple-kpis">
-                    <div className="kpi-cell">
-                      <span>{t(lang, 'valBpb')}</span>
-                      <strong>
-                        {fmtNum(row.val_bpb, 3)}{' '}
-                        <small className={dBpb <= 0 ? 'delta-good' : 'delta-bad'}>
-                          ({fmtSigned(dBpb, 3)})
-                        </small>
-                      </strong>
-                    </div>
-                    <div className="kpi-cell">
-                      <span>{t(lang, 'mqarAcc')}</span>
-                      <strong>
-                        {fmtPct(row.mqar_acc, 0)}{' '}
-                        <small className={dMqar >= 0 ? 'delta-good' : 'delta-bad'}>
-                          ({dMqar >= 0 ? '+' : ''}
-                          {(dMqar * 100).toFixed(0)}pp)
-                        </small>
-                      </strong>
-                    </div>
-                    <div className="kpi-cell">
-                      <span>{t(lang, 'kvPerTok')}</span>
-                      <strong>{fmtBytes(row.kv_or_state_bytes_per_token)}</strong>
+          {(view === 'all' || view === 'vs_dense') && (
+            <div className="overlay-shell">
+              <div className="card">
+                <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 10 }}>
+                  <div>
+                    <strong style={{ fontSize: 15, color: 'var(--ink-strong)' }}>
+                      {view === 'vs_dense'
+                        ? `${focusedRun?.preset ?? ''} vs Dense GQA`
+                        : `${metricName(metric)} (${visibleOverlayRuns.length} ${t(lang, 'runsWord')})`}
+                    </strong>
+                    <div style={{ fontSize: 12.5, color: 'var(--muted)' }}>
+                      {t(lang, 'stepLabel')} {currentStep} · {metricName(metric)}
                     </div>
                   </div>
-                </article>
-              );
-            })}
-          </div>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                    {pinned && (
+                      <button type="button" className="btn-secondary" onClick={() => setPinned(null)}>
+                        {t(lang, 'clearFocus')}
+                      </button>
+                    )}
+                    {focusedRun && (
+                      <button type="button" className="btn-secondary" onClick={() => onSelectRun(focusedRun)}>
+                        {t(lang, 'detailsWord')} ↗
+                      </button>
+                    )}
+                  </div>
+                </div>
 
-          <div className="pagination-bar">
-            <span>
-              {t(lang, 'pageWord')} {safePage + 1} / {pageCount} · {filtered.length} {t(lang, 'runsWord')}
-            </span>
-            <div style={{ display: 'flex', gap: 8 }}>
-              <button
-                type="button"
-                className="btn-secondary"
-                disabled={safePage === 0}
-                onClick={() => setPage((p) => Math.max(0, p - 1))}
-              >
-                {t(lang, 'prevPage')}
-              </button>
-              <button
-                type="button"
-                className="btn-secondary"
-                disabled={safePage >= pageCount - 1}
-                onClick={() => setPage((p) => Math.min(pageCount - 1, p + 1))}
-              >
-                {t(lang, 'nextPage')}
-              </button>
+                <LearningChart
+                  runs={visibleOverlayRuns}
+                  baseline={baseline}
+                  metric={metric}
+                  cursorStep={currentStep}
+                  colorMap={colorMap}
+                  focusedPreset={view === 'vs_dense' ? compareTarget : focusedPreset}
+                  allRange={allRange}
+                  gapFill={view === 'vs_dense'}
+                  lang={lang}
+                  onHoverPreset={setHovered}
+                  onSelectRun={onSelectRun}
+                />
+
+                {replayBar}
+              </div>
+
+              <aside className="method-rail">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '2px 4px 6px' }}>
+                  <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--muted)' }}>
+                    {t(lang, 'pinMethod')}
+                  </span>
+                  {hiddenRuns.size > 0 && (
+                    <button
+                      type="button"
+                      className="sort-btn"
+                      style={{ fontSize: 11.5, color: 'var(--blue)' }}
+                      onClick={() => setHiddenRuns(new Set())}
+                    >
+                      Show all
+                    </button>
+                  )}
+                </div>
+                {filtered.map((row) => {
+                  const val = metricValueAtStep(row, metric, currentStep);
+                  const active = (view === 'vs_dense' ? compareTarget : focusedPreset) === row.preset;
+                  const hidden = hiddenRuns.has(row.preset);
+                  return (
+                    <div key={row.preset} style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                      <button
+                        type="button"
+                        className={`rail-item ${active ? 'active' : ''}`}
+                        aria-pressed={active}
+                        style={{ opacity: hidden ? 0.45 : 1 }}
+                        onMouseEnter={() => setHovered(row.preset)}
+                        onMouseLeave={() => setHovered(null)}
+                        onClick={() => setPinned((p) => (p === row.preset ? null : row.preset))}
+                      >
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 7, overflow: 'hidden' }}>
+                          <i
+                            style={{
+                              width: 8,
+                              height: 8,
+                              borderRadius: 99,
+                              background: colorMap.get(row.preset) ?? 'var(--blue)',
+                              flexShrink: 0,
+                            }}
+                          />
+                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {row.preset}
+                          </span>
+                        </span>
+                        <span className="mono nowrap-num" style={{ fontWeight: 600 }}>
+                          {formatMetric(val, metric)}
+                        </span>
+                      </button>
+                      {view === 'all' && (
+                        <button
+                          type="button"
+                          className="sort-btn"
+                          title={hidden ? 'Show curve' : 'Hide curve'}
+                          style={{ padding: '4px 6px', fontSize: 11, color: 'var(--muted)' }}
+                          onClick={() => toggleVisibility(row.preset)}
+                        >
+                          {hidden ? '○' : '●'}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </aside>
             </div>
-          </div>
+          )}
+
+          {view === 'multiples' && (
+            <>
+              <div className="multiples-grid">
+                {visibleMultiples.map((row) => {
+                  const meta = presets.get(row.preset);
+                  const family = meta?.family ?? 'others';
+                  const tone = toneForFamily(family, theme);
+                  const dBpb = deltaVsBaselineAtStep(row, baseline, 'val_bpb');
+                  const dMqar = deltaVsBaselineAtStep(row, baseline, 'mqar_acc');
+                  const curve = row.learning_curve ?? [];
+                  const baseCurve = baseline?.learning_curve ?? [];
+                  const mw = 280;
+                  const mh = 96;
+                  const [lo, hi] = sharedDomain;
+                  const maxS = Math.max(1, ...curve.map((p) => p.step));
+                  const mx = (s: number) => 8 + (s / maxS) * (mw - 16);
+                  const my = (v: number) => mh - 10 - ((v - lo) / Math.max(1e-6, hi - lo)) * (mh - 20);
+                  const toPath = (pts: typeof curve) =>
+                    pts.map((p, i) => `${i === 0 ? 'M' : 'L'} ${mx(p.step).toFixed(1)} ${my(p[metric]).toFixed(1)}`).join(' ');
+
+                  return (
+                    <article
+                      key={row.preset}
+                      className="multiple-card"
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => onSelectRun(row)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          onSelectRun(row);
+                        }
+                      }}
+                    >
+                      <div className="multiple-head">
+                        <div>
+                          <div className="multiple-title">{meta?.title ?? row.preset}</div>
+                          <div className="multiple-sub mono">{row.preset}</div>
+                        </div>
+                        <span className="family-tag" style={{ background: tone.soft, color: tone.ink }}>
+                          {familyLabel(family, lang)}
+                        </span>
+                      </div>
+
+                      <svg viewBox={`0 0 ${mw} ${mh}`} style={{ width: '100%', height: 'auto', display: 'block' }}>
+                        <line x1={8} y1={mh - 10} x2={mw - 8} y2={mh - 10} stroke="var(--line)" />
+                        {baseCurve.length > 1 && row.preset !== 'dense_gqa' && (
+                          <path
+                            d={toPath(baseCurve)}
+                            fill="none"
+                            stroke="var(--muted)"
+                            strokeDasharray="3 3"
+                            strokeWidth={1.3}
+                            opacity={0.65}
+                          />
+                        )}
+                        {curve.length > 1 && (
+                          <path d={toPath(curve)} fill="none" stroke={tone.ink} strokeWidth={2.2} />
+                        )}
+                      </svg>
+
+                      <div className="multiple-kpis">
+                        <div className="kpi-cell">
+                          <span>{t(lang, 'valBpb')}</span>
+                          <strong className="nowrap-num">
+                            {fmtNum(row.val_bpb, 3)}{' '}
+                            <small className={dBpb <= 0 ? 'delta-good' : 'delta-bad'}>
+                              ({fmtSigned(dBpb, 3)})
+                            </small>
+                          </strong>
+                        </div>
+                        <div className="kpi-cell">
+                          <span>{t(lang, 'mqarAcc')}</span>
+                          <strong className="nowrap-num">
+                            {fmtPct(row.mqar_acc, 0)}{' '}
+                            <small className={dMqar >= 0 ? 'delta-good' : 'delta-bad'}>
+                              ({dMqar >= 0 ? '+' : ''}
+                              {(dMqar * 100).toFixed(0)}pp)
+                            </small>
+                          </strong>
+                        </div>
+                        <div className="kpi-cell">
+                          <span>{t(lang, 'kvPerTok')}</span>
+                          <strong className="nowrap-num">{fmtBytes(row.kv_or_state_bytes_per_token)}</strong>
+                        </div>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+
+              <div className="pagination-bar">
+                <span>
+                  {t(lang, 'pageWord')} {safePage + 1} / {pageCount} · {filtered.length} {t(lang, 'runsWord')}
+                </span>
+                <div className="page-nums">
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={safePage === 0}
+                    onClick={() => setPage((p) => Math.max(0, p - 1))}
+                  >
+                    {t(lang, 'prevPage')}
+                  </button>
+                  {Array.from({ length: pageCount }, (_, idx) => (
+                    <button
+                      key={idx}
+                      type="button"
+                      className={`page-num-btn ${safePage === idx ? 'active' : ''}`}
+                      onClick={() => setPage(idx)}
+                    >
+                      {idx + 1}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={safePage >= pageCount - 1}
+                    onClick={() => setPage((p) => Math.min(pageCount - 1, p + 1))}
+                  >
+                    {t(lang, 'nextPage')}
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
+
+          {view === 'delta' && (
+            <div style={{ display: 'grid', gap: 16 }}>
+              <div className="card">
+                <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 10 }}>
+                  <strong style={{ fontSize: 15, color: 'var(--ink-strong)' }}>
+                    {metricName(metric)} · Δ vs Dense GQA ({t(lang, 'stepLabel')} {currentStep})
+                  </strong>
+                  {pinned && (
+                    <button type="button" className="btn-secondary" onClick={() => setPinned(null)}>
+                      {t(lang, 'clearFocus')}
+                    </button>
+                  )}
+                </div>
+                <LearningChart
+                  runs={filtered}
+                  baseline={baseline}
+                  metric={metric}
+                  cursorStep={currentStep}
+                  colorMap={colorMap}
+                  focusedPreset={focusedPreset}
+                  allRange={allRange}
+                  deltaMode
+                  height={300}
+                  lang={lang}
+                  onHoverPreset={setHovered}
+                  onSelectRun={onSelectRun}
+                />
+                {replayBar}
+              </div>
+
+              <div className="table-wrap">
+                <table className="ed-table">
+                  <thead>
+                    <tr>
+                      <th>{t(lang, 'modelWord')}</th>
+                      <th>{t(lang, 'familyWord')}</th>
+                      <th className="num">{t(lang, 'deltaBpb')}</th>
+                      <th className="num">{t(lang, 'deltaMqar')}</th>
+                      <th className="num hide-mobile">{t(lang, 'paramsActive')}</th>
+                      <th className="num hide-mobile">{t(lang, 'kvPerTok')}</th>
+                      <th className="num">{t(lang, 'relErrWord')}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filtered.map((row) => {
+                      const fam = presets.get(row.preset)?.family ?? 'others';
+                      const tone = toneForFamily(fam, theme);
+                      const dBpb = deltaVsBaselineAtStep(row, baseline, 'val_bpb', currentStep);
+                      const dMqar = deltaVsBaselineAtStep(row, baseline, 'mqar_acc', currentStep);
+                      return (
+                        <tr
+                          key={row.preset}
+                          className="clickable"
+                          role="button"
+                          tabIndex={0}
+                          onClick={() => onSelectRun(row)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              onSelectRun(row);
+                            }
+                          }}
+                        >
+                          <td>
+                            <strong>{presets.get(row.preset)?.title ?? row.preset}</strong>
+                            <div className="mono" style={{ fontSize: 12, color: 'var(--muted)' }}>
+                              {row.preset}
+                            </div>
+                          </td>
+                          <td>
+                            <span className="family-tag" style={{ background: tone.soft, color: tone.ink }}>
+                              {familyLabel(fam, lang)}
+                            </span>
+                          </td>
+                          <td className={`num mono ${dBpb <= 0 ? 'delta-good' : 'delta-bad'}`}>
+                            {fmtSigned(dBpb, 3)}
+                          </td>
+                          <td className={`num mono ${dMqar >= 0 ? 'delta-good' : 'delta-bad'}`}>
+                            {dMqar >= 0 ? '+' : ''}
+                            {(dMqar * 100).toFixed(1)}pp
+                          </td>
+                          <td className="num hide-mobile">{fmtCount(row.params_active)}</td>
+                          <td className="num hide-mobile">{fmtBytes(row.kv_or_state_bytes_per_token)}</td>
+                          <td className="num mono">{fmtPct(row.rel_flops_err, 2)}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
         </>
       )}
 
-      {view === 'vs_dense' && renderOverlayChart(true)}
-      {view === 'all' && renderOverlayChart(false)}
-
-      {view === 'delta' && (
-        <div className="table-wrap">
-          <table className="ed-table">
-            <thead>
-              <tr>
-                <th>{t(lang, 'modelWord')}</th>
-                <th>{t(lang, 'familyWord')}</th>
-                <th className="num">{t(lang, 'deltaBpb')}</th>
-                <th className="num">{t(lang, 'deltaMqar')}</th>
-                <th className="num hide-mobile">{t(lang, 'paramsActive')}</th>
-                <th className="num hide-mobile">{t(lang, 'kvPerTok')}</th>
-                <th className="num">{t(lang, 'relErrWord')}</th>
-              </tr>
-            </thead>
-            <tbody>
-              {filtered.map((row) => {
-                const fam = presets.get(row.preset)?.family ?? 'others';
-                const tone = toneForFamily(fam, theme);
-                const dBpb = deltaVsBaselineAtStep(row, baseline, 'val_bpb', currentStep);
-                const dMqar = deltaVsBaselineAtStep(row, baseline, 'mqar_acc', currentStep);
-                return (
-                  <tr
-                    key={row.preset}
-                    className="clickable"
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => onSelectRun(row)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        onSelectRun(row);
-                      }
-                    }}
-                  >
-                    <td>
-                      <strong>{presets.get(row.preset)?.title ?? row.preset}</strong>
-                      <div className="mono" style={{ fontSize: 12, color: 'var(--muted)' }}>
-                        {row.preset}
-                      </div>
-                    </td>
-                    <td>
-                      <span className="family-tag" style={{ background: tone.soft, color: tone.ink }}>
-                        {familyLabel(fam, lang)}
-                      </span>
-                    </td>
-                    <td className={`num mono ${dBpb <= 0 ? 'delta-good' : 'delta-bad'}`}>
-                      {fmtSigned(dBpb, 3)}
-                    </td>
-                    <td className={`num mono ${dMqar >= 0 ? 'delta-good' : 'delta-bad'}`}>
-                      {dMqar >= 0 ? '+' : ''}
-                      {(dMqar * 100).toFixed(1)}pp
-                    </td>
-                    <td className="num hide-mobile">{fmtCount(row.params_active)}</td>
-                    <td className="num hide-mobile">{fmtBytes(row.kv_or_state_bytes_per_token)}</td>
-                    <td className="num mono">{fmtPct(row.rel_flops_err, 2)}</td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
+      {(costScope || runs[0]?.throughput_scope) && (
+        <div className="scope-banner">
+          {costScope && <div><strong>Compute scope:</strong> {costScope}</div>}
+          {runs[0]?.throughput_scope && <div><strong>Throughput scope:</strong> {runs[0].throughput_scope}</div>}
         </div>
       )}
 
-      {/* Optimizer Shootout */}
       <details className="disclosure">
         <summary>
           <span>{t(lang, 'optimTitle')}</span>
@@ -554,7 +671,6 @@ export const ResultsWorkbench: React.FC<ResultsWorkbenchProps> = ({
         </div>
       </details>
 
-      {/* Parity + All 14 Health Telemetry Metrics */}
       <details className="disclosure">
         <summary>
           <span>{t(lang, 'parityHealthTitle')}</span>

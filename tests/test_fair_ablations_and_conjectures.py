@@ -292,7 +292,7 @@ def test_observatory_export_wiring_atlas_counts_and_strict_json(monkeypatch, tmp
     exported, atlas = [json.loads(path.read_text()) for path in paths]
     assert set(exported) == {*sections, 'ablations', 'conjectures', 'vertical_tracks'}
     for name in sections:
-        assert exported[name] == benchmark[name]
+        assert exported[name] == ({**benchmark[name], "tier": "T0"} if name in ("isoflop", "scaling", "mup") else benchmark[name])
     assert set(exported['ablations']['suites']) == set(ablations.ABLATION_SUITES)
     assert len(exported['ablations']['suites']) == 10
     assert {lab['id'] for lab in exported['conjectures']['labs']} == set(conjectures.CONJECTURE_LABS)

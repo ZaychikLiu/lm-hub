@@ -21,8 +21,9 @@ def test_mup_coordinate_check_runs_and_reports_slopes():
     assert "delta_h_rms" in params["SP"]["slopes"] and "delta_h_rms" in params["muP"]["slopes"]
 
 
-def test_cli_list_audit_roofline_and_parallelism():
+def test_cli_list_audit_roofline_and_parallelism(monkeypatch):
     repo = Path(__file__).resolve().parents[1]
+    monkeypatch.chdir(repo)
     for args in (
         ["list"],
         ["audit", "--preset", "dense_gqa", "--seq-len", "32"],
@@ -31,7 +32,9 @@ def test_cli_list_audit_roofline_and_parallelism():
     ):
         proc = subprocess.run(
             [sys.executable, "-m", "lmhub", *args],
-            cwd=repo,
+            # Permit posix_spawn: fork after OpenMP initialization can fail in
+            # restricted macOS environments before the new interpreter starts.
+            close_fds=False,
             capture_output=True,
             text=True,
             check=True,

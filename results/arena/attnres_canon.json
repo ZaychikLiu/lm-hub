@@ -1,0 +1,44 @@
+{
+  "artifacts": {
+    "audit": "results/methods/index.json",
+    "code": "lmhub/methods/attnres_canon_abcd/",
+    "config": "results/methods/index.json",
+    "result": null
+  },
+  "candidatesTrained": 0,
+  "cpuHours": null,
+  "designCaveat": "Cost verification only. No training run or development score is claimed for this configuration. Human involvement is conservatively disclosed as L3; historical authorship and resource time are unrecorded.",
+  "formalAttempts": 0,
+  "frameworks": [
+    "LM Hub"
+  ],
+  "gpuHours": null,
+  "humanInvolvement": "L3",
+  "humanInvolvementLevels": {
+    "L0": "No intervention",
+    "L1": "Task specification",
+    "L2": "Guided iteration",
+    "L3": "Direct implementation or unrecorded historical involvement"
+  },
+  "id": "attnres_canon_abcd",
+  "internetUsed": false,
+  "llms": [],
+  "methodId": "attnres_canon_abcd",
+  "modelHash": "f330d8dbf1dca86a",
+  "noveltySummary": "Native executable mechanism with independently traced forward/backward and optimizer cost.",
+  "protocolHash": "201baaf0ec6faf7ce6c9373b7f102923677ecf5b35b56a975b79a60f8b81c57e",
+  "record_fingerprint": "7f1602b92ce84a9902c1e8ff23c06d1e7d20442a9776c922f13490ac169f50e9",
+  "researchers": [],
+  "runIds": [],
+  "schema": "lmhub-arena-card-v1",
+  "selectionSignal": "none",
+  "status": "cost-audited",
+  "tier": "T0",
+  "title": "Attnres Canon Abcd",
+  "verification": "cost-only",
+  "verificationMetrics": {
+    "dev_bpb": null,
+    "flops_per_token": 18010701.2578125,
+    "params_total": 606092
+  }
+}

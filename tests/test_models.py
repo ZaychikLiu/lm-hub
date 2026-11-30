@@ -25,7 +25,7 @@ def tiny_preset(name):
                       chunk_size=3, loop_repeats=2)
 
 
-def test_registry_has_all_28_presets():
+def test_registry_has_all_canonical_presets():
     assert len(PRESETS) == 129
     original = {
         'dense_gqa', 'dense_mha', 'gdn', 'kda', 'deltanet', 'gla', 'mamba2',
@@ -117,12 +117,18 @@ def test_config_canonical_sha256_identity(name):
 CONFIG_PATHS = sorted((Path(__file__).resolve().parents[1] / 'configs').glob('*/*.json'))
 
 
-def test_fourteen_config_files_present():
+def test_all_config_files_present():
     assert len(CONFIG_PATHS) >= 129
 
 
 @pytest.mark.parametrize('path', CONFIG_PATHS, ids=lambda p: f'{p.parent.name}/{p.name}')
 def test_config_file_roundtrip(path):
+    if (path.parent.name, path.name) == ('scaling', 't3.json'):
+        manifest = json.loads(path.read_text())
+        assert manifest['schema'] == 'lmhub-t3-scaling-v1'
+        assert len(manifest['cells']) == 16
+        assert json.loads(json.dumps(manifest, allow_nan=False)) == manifest
+        return
     config = LMConfig.from_dict(json.loads(path.read_text()))
     config.validate()
     restored = LMConfig.from_dict(json.loads(config.canonical_json()))

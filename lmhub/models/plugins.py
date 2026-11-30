@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 from fnmatch import fnmatchcase
 import importlib.util
+import hashlib
 import json
 import math
 import os
@@ -69,15 +70,22 @@ def discover_plugins(extra_paths=None) -> dict[str, dict]:
     return found
 
 
-@lru_cache(maxsize=None)
 def load_plugin(name: str) -> SimpleNamespace:
     """Import and cache hooks from one explicitly selected plugin."""
     specs = discover_plugins()
     if name not in specs:
         raise KeyError(f"Unknown plugin {name!r}")
     spec = specs[name]
-    path = Path(spec["path"])
-    module_name = f"lmhub.methods.{name}" if path.parent == ROOT else f"lmhub_plugin_{name}"
+    return _load_plugin(name, spec["path"])
+
+
+@lru_cache(maxsize=None)
+def _load_plugin(name: str, plugin_dir: str) -> SimpleNamespace:
+    spec = json.loads((Path(plugin_dir) / "method.json").read_text(encoding="utf-8"))
+    spec.setdefault("options", {})
+    spec["path"] = plugin_dir
+    path = Path(plugin_dir)
+    module_name = f"lmhub.methods.{name}" if path.parent == ROOT else f"lmhub_plugin_{name}_{hashlib.sha256(plugin_dir.encode()).hexdigest()[:12]}"
     if path.parent == ROOT:
         module = importlib.import_module(module_name)
     else:
@@ -172,6 +180,7 @@ def _install(model, view, hooks):
     for name, parameter in model.named_parameters():
         if any(fnmatchcase(name, prefix) or name.startswith(prefix + ".") for prefix in hooks.frozen or ()):
             parameter.requires_grad_(False)
+    model.plugin_stages = hooks.stages(view) if callable(hooks.stages) else None
     return model
 
 

@@ -1,8 +1,8 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import type { IsoFlopRow, Lang, PresetRecord, Theme } from '../lib/types';
 import { familyLabel, t } from '../lib/i18n';
 import { toneForFamily } from '../lib/palette';
-import { fmtNum, fmtPct, placeScatterLabels } from '../lib/math';
+import { fmtNum, fmtPct, fmtSigned, placeScatterLabels } from '../lib/math';
 
 interface ConstellationProps {
   runs: IsoFlopRow[];
@@ -12,7 +12,7 @@ interface ConstellationProps {
   onSelectPreset: (presetName: string) => void;
 }
 
-type YAxisMode = 'tokens_per_sec' | 'mqar_acc';
+type YAxisMode = 'mqar_acc' | 'tokens_per_sec';
 
 export const Constellation: React.FC<ConstellationProps> = ({
   runs,
@@ -21,12 +21,24 @@ export const Constellation: React.FC<ConstellationProps> = ({
   theme,
   onSelectPreset,
 }) => {
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(580);
   const [hovered, setHovered] = useState<string | null>(null);
-  const [yMode, setYMode] = useState<YAxisMode>('tokens_per_sec');
+  const [yMode, setYMode] = useState<YAxisMode>('mqar_acc');
 
-  const w = 640;
-  const h = 356;
-  const pad = { l: 64, r: 28, t: 28, b: 44 };
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const obs = new ResizeObserver(([entry]) => {
+      if (entry) setWidth(Math.max(300, Math.round(entry.contentRect.width)));
+    });
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, []);
+
+  const w = Math.max(340, width);
+  const h = w < 460 ? 290 : 340;
+  const pad = { l: w < 460 ? 50 : 60, r: 22, t: 24, b: 42 };
 
   const valid = runs.filter(
     (r) =>
@@ -35,6 +47,7 @@ export const Constellation: React.FC<ConstellationProps> = ({
   );
   if (!valid.length) return null;
 
+  const baseline = valid.find((r) => r.preset === 'dense_gqa');
   const xs = valid.map((r) => r.val_bpb);
   const ys = valid.map((r) => (yMode === 'tokens_per_sec' ? r.tokens_per_sec : r.mqar_acc));
 
@@ -45,15 +58,20 @@ export const Constellation: React.FC<ConstellationProps> = ({
   const maxX = rawMaxX + xMargin;
 
   const rawMinY = Math.min(...ys);
-  const rawMaxY = yMode === 'mqar_acc' ? Math.max(0.05, ...ys) : Math.max(...ys);
+  const rawMaxY = yMode === 'mqar_acc' ? Math.max(0.1, ...ys) : Math.max(...ys);
   const ySpan = Math.max(1e-4, rawMaxY - rawMinY);
-  const minY = rawMinY - ySpan * 0.12;
+  const minY = Math.max(0, rawMinY - ySpan * 0.12);
   const maxY = rawMaxY + ySpan * 0.14;
 
   const mapX = (val: number) =>
     pad.l + ((val - minX) / Math.max(1e-6, maxX - minX)) * (w - pad.l - pad.r);
   const mapY = (val: number) =>
     h - pad.b - ((val - minY) / Math.max(1e-6, maxY - minY)) * (h - pad.t - pad.b);
+
+  const anchorX = baseline ? mapX(baseline.val_bpb) : pad.l + (w - pad.l - pad.r) * 0.48;
+  const anchorY = baseline
+    ? mapY(yMode === 'tokens_per_sec' ? baseline.tokens_per_sec : baseline.mqar_acc)
+    : pad.t + (h - pad.t - pad.b) * 0.5;
 
   const points = valid.map((r) => {
     const meta = presets.get(r.preset);
@@ -62,7 +80,7 @@ export const Constellation: React.FC<ConstellationProps> = ({
     const px = mapX(r.val_bpb);
     const py = mapY(yVal);
     const isBase = r.preset === 'dense_gqa';
-    const rad = isBase ? 8 : 6;
+    const rad = isBase ? 7.5 : 5.8;
     const priority =
       (isBase ? 1000 : 0) +
       (r.preset === 'loop_prc' || r.preset === 'engram_gqa' || r.preset === 'mla' ? 500 : 0) +
@@ -89,7 +107,7 @@ export const Constellation: React.FC<ConstellationProps> = ({
       label: p.label,
       priority: p.priority,
     })),
-    { minX: pad.l - 4, maxX: w - pad.r + 6, minY: pad.t - 6, maxY: h - pad.b + 4 },
+    { minX: pad.l - 4, maxX: w - pad.r + 4, minY: pad.t - 4, maxY: h - pad.b + 4 },
   );
 
   const hoveredPoint = hovered ? points.find((p) => p.row.preset === hovered) : null;
@@ -98,28 +116,23 @@ export const Constellation: React.FC<ConstellationProps> = ({
   const fmtTickY = (v: number) =>
     yMode === 'tokens_per_sec' ? `${(v / 1000).toFixed(0)}k` : fmtPct(v, 0);
 
+  const tooltipLine = (row: IsoFlopRow) => {
+    const dBpb = baseline ? fmtSigned(row.val_bpb - baseline.val_bpb, 3) : '0.000';
+    if (yMode === 'tokens_per_sec') {
+      return `BPB ${fmtNum(row.val_bpb, 3)} (${dBpb}) · ${Math.round(row.tokens_per_sec / 1000)}k tok/s`;
+    }
+    return `BPB ${fmtNum(row.val_bpb, 3)} (${dBpb}) · MQAR ${fmtPct(row.mqar_acc, 1)}`;
+  };
+
   return (
-    <div className="constellation-card">
+    <div className="constellation-card" ref={wrapRef}>
       <div className="constellation-head">
         <div>
-          <h2 style={{ margin: 0, fontSize: 14, fontWeight: 600, color: 'var(--ink-strong)' }}>
-            {t(lang, 'constellationTitle')}
-          </h2>
-          <span style={{ fontSize: 12, color: 'var(--muted)' }}>
-            {t(lang, 'constellationSub')}
-          </span>
+          <h2>{t(lang, 'constellationTitle')}</h2>
+          <span>{t(lang, 'constellationSub')}</span>
         </div>
 
         <div className="seg-group" role="tablist" aria-label="Constellation Y axis">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={yMode === 'tokens_per_sec'}
-            className={`seg-btn ${yMode === 'tokens_per_sec' ? 'active' : ''}`}
-            onClick={() => setYMode('tokens_per_sec')}
-          >
-            {t(lang, 'tokPerSec')}
-          </button>
           <button
             type="button"
             role="tab"
@@ -128,6 +141,15 @@ export const Constellation: React.FC<ConstellationProps> = ({
             onClick={() => setYMode('mqar_acc')}
           >
             {t(lang, 'mqarAcc')}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={yMode === 'tokens_per_sec'}
+            className={`seg-btn ${yMode === 'tokens_per_sec' ? 'active' : ''}`}
+            onClick={() => setYMode('tokens_per_sec')}
+          >
+            {t(lang, 'tokPerSec')}
           </button>
         </div>
       </div>
@@ -138,22 +160,25 @@ export const Constellation: React.FC<ConstellationProps> = ({
         role="img"
         aria-label={t(lang, 'constellationTitle')}
       >
-        {/* Top-left Pareto preference tint */}
+        {/* Top-left Pareto preference quadrant anchored to Dense GQA */}
         <rect
           x={pad.l}
           y={pad.t}
-          width={(w - pad.l - pad.r) * 0.45}
-          height={(h - pad.t - pad.b) * 0.48}
+          width={Math.max(24, anchorX - pad.l)}
+          height={Math.max(24, anchorY - pad.t)}
           rx={10}
           fill="var(--sage-soft)"
           opacity={0.55}
         />
 
+        <line x1={anchorX} y1={pad.t} x2={anchorX} y2={h - pad.b} stroke="var(--line-strong)" strokeDasharray="4 4" opacity={0.65} />
+        <line x1={pad.l} y1={anchorY} x2={w - pad.r} y2={anchorY} stroke="var(--line-strong)" strokeDasharray="4 4" opacity={0.65} />
+
         {[0.25, 0.5, 0.75].map((f) => {
           const gx = pad.l + f * (w - pad.l - pad.r);
           const gy = pad.t + f * (h - pad.t - pad.b);
           return (
-            <g key={f} stroke="var(--line)" strokeDasharray="3 4" opacity={0.85}>
+            <g key={f} stroke="var(--line)" strokeDasharray="3 4" opacity={0.75}>
               <line x1={gx} y1={pad.t} x2={gx} y2={h - pad.b} />
               <line x1={pad.l} y1={gy} x2={w - pad.r} y2={gy} />
             </g>
@@ -163,31 +188,31 @@ export const Constellation: React.FC<ConstellationProps> = ({
         <line x1={pad.l} y1={h - pad.b} x2={w - pad.r} y2={h - pad.b} stroke="var(--line-strong)" />
         <line x1={pad.l} y1={pad.t} x2={pad.l} y2={h - pad.b} stroke="var(--line-strong)" />
 
-        <text x={w / 2} y={h - 10} textAnchor="middle" fill="var(--muted)" fontSize={12.5}>
+        <text x={w / 2} y={h - 9} textAnchor="middle" fill="var(--muted)" fontSize={12}>
           {t(lang, 'constellationX')}
         </text>
         <text
-          x={16}
+          x={15}
           y={h / 2}
           textAnchor="middle"
           fill="var(--muted)"
-          fontSize={12.5}
-          transform={`rotate(-90 16 ${h / 2})`}
+          fontSize={12}
+          transform={`rotate(-90 15 ${h / 2})`}
         >
           {yMode === 'tokens_per_sec' ? t(lang, 'constellationYTok') : t(lang, 'constellationYMqar')}
         </text>
 
-        <text x={pad.l} y={h - pad.b + 16} textAnchor="start" fill="var(--muted)" fontSize={11.5}>
+        <text x={pad.l} y={h - pad.b + 15} textAnchor="start" fill="var(--muted)" fontSize={11}>
           {fmtNum(minX, 2)}
         </text>
-        <text x={w - pad.r} y={h - pad.b + 16} textAnchor="end" fill="var(--muted)" fontSize={11.5}>
+        <text x={w - pad.r} y={h - pad.b + 15} textAnchor="end" fill="var(--muted)" fontSize={11}>
           {fmtNum(maxX, 2)}
         </text>
-        <text x={pad.l - 7} y={pad.t + 8} textAnchor="end" fill="var(--muted)" fontSize={11.5}>
+        <text x={pad.l - 7} y={pad.t + 8} textAnchor="end" fill="var(--muted)" fontSize={11}>
           {fmtTickY(maxY)}
         </text>
-        <text x={pad.l - 7} y={h - pad.b} textAnchor="end" fill="var(--muted)" fontSize={11.5}>
-          {fmtTickY(Math.max(0, minY))}
+        <text x={pad.l - 7} y={h - pad.b} textAnchor="end" fill="var(--muted)" fontSize={11}>
+          {fmtTickY(minY)}
         </text>
 
         {points.map((pt) => {
@@ -229,7 +254,7 @@ export const Constellation: React.FC<ConstellationProps> = ({
                 cy={pt.py}
                 r={isHover ? pt.r + 2 : pt.r}
                 fill={tone.ink}
-                fillOpacity={0.9}
+                fillOpacity={0.92}
                 stroke="var(--surface)"
                 strokeWidth={1.6}
               />
@@ -258,8 +283,8 @@ export const Constellation: React.FC<ConstellationProps> = ({
                 x={pos.x}
                 y={pos.y}
                 textAnchor={pos.anchor}
-                fontSize={isHover || pt.row.preset === 'dense_gqa' ? 12 : 11.5}
-                fontWeight={isHover || pt.row.preset === 'dense_gqa' ? 600 : 500}
+                fontSize={isHover || pt.row.preset === 'dense_gqa' ? 11.5 : 11}
+                fontWeight={isHover || pt.row.preset === 'dense_gqa' ? 650 : 500}
                 fill={isHover ? tone.ink : 'var(--ink-soft)'}
               >
                 {pos.text}
@@ -270,14 +295,15 @@ export const Constellation: React.FC<ConstellationProps> = ({
 
         {hoveredPoint && (
           <g
-            transform={`translate(${Math.min(w - 208, Math.max(pad.l, hoveredPoint.px + 10))}, ${Math.max(pad.t, hoveredPoint.py - 48)})`}
+            transform={`translate(${Math.min(w - 236, Math.max(pad.l, hoveredPoint.px + 10))}, ${Math.max(pad.t, hoveredPoint.py - 50)})`}
+            style={{ pointerEvents: 'none' }}
           >
-            <rect width={200} height={46} rx={10} fill="var(--surface)" stroke="var(--line-strong)" />
-            <text x={10} y={18} fontSize={12} fontWeight={600} fill="var(--ink-strong)">
+            <rect width={228} height={46} rx={10} fill="var(--surface)" stroke="var(--line-strong)" />
+            <text x={10} y={18} fontSize={12} fontWeight={650} fill="var(--ink-strong)">
               {hoveredPoint.row.preset}
             </text>
-            <text x={10} y={35} fontSize={11.5} fill="var(--muted)">
-              BPB {fmtNum(hoveredPoint.row.val_bpb, 3)} · {Math.round(hoveredPoint.row.tokens_per_sec / 1000)}k tok/s
+            <text x={10} y={35} fontSize={11} fill="var(--muted)">
+              {tooltipLine(hoveredPoint.row)}
             </text>
           </g>
         )}

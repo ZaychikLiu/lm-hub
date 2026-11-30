@@ -204,7 +204,8 @@ for _name, _residual in (("simplehc", "simple_hc"), ("msar", "msar"), ("mhc_lite
                         ("unet_skip", "unet_skip"), ("whitematter", "whitematter")):
     _study(_name, "residual", f"{_name} depth information routing.", residual=_residual)
 for _name in ("attnres_canon_abcd", "attnres_full_canon_abcd"):
-    _study(_name, "residual", "Full attention over depth with causal Canon A/B/C/D filters.",
+    _study(_name, "residual", ("Grouped block attention over depth with causal Canon A/B/C/D filters."
+           if _name == "attnres_canon_abcd" else "Full attention over depth with causal Canon A/B/C/D filters."),
            residual="block_attnres" if _name == "attnres_canon_abcd" else "attnres", canon_abcd=True, ffn="relu2")
 _study("gated_attention", "others", "Elementwise gating of attention output.", output_gate="elementwise")
 _study("gated_attention_headwise", "others", "One attention output gate per head.", output_gate="headwise")

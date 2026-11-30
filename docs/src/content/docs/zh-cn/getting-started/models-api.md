@@ -1,0 +1,47 @@
+---
+title: 模型 Python API
+description: 加载标准预设、组合五轴 LMConfig、构建 ModularLM 壳层并按优化器角色划分参数。
+---
+
+LM Hub 中的每套模型均绑定至不可变 SHA-256 指纹化的 `LMConfig`（`lmhub/models/config.py`），并在统一架构壳 `ModularLM`（`lmhub/models/lm.py`）内执行。
+
+## 加载注册预设
+
+```python
+from lmhub.models.registry import get_preset, build_model, list_presets
+
+print(len(list_presets()))
+cfg = get_preset("hybrid_kda_mla_3_1", d_model=256, n_layers=8)
+print(cfg.fingerprint)
+model = build_model(cfg)
+```
+
+## 自由组合五轴架构
+
+```python
+from lmhub.models.config import LMConfig
+from lmhub.models.lm import ModularLM
+
+cfg = LMConfig(
+    d_model=128,
+    n_layers=4,
+    n_heads=4,
+    n_kv_heads=2,
+    head_dim=32,
+    d_ff=352,
+    mixer="stable_gdn2",
+    pe="nope",
+    residual="block_attnres",
+    norm="rmsnorm",
+    ffn="conv_swiglu",
+    carving_gates=True,
+    loop_mode="fixed_recursive",
+    loop_repeats=4,
+    loop_truncate_bptt=2,
+)
+model = ModularLM(cfg)
+```
+
+## 优化器角色分组与打包序列隔离
+
+`model.parameter_groups_by_role()` 自动拆分 `embedding`、`lm_head`、`matrix_muon`（仅 2D 隐层矩阵）、`router`、`norm_1d`、`gate_1d` 与 `memory_no_wd`；传入 `cu_seqlens` 时 `ModularLM.forward` 自动执行块对角因果隔离掩码，隔离跨文档注意力、短卷积、线性状态及外部记忆。

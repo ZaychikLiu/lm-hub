@@ -1,0 +1,36 @@
+---
+title: LM Hub 技术文档
+description: 等算力对齐的 LLM 架构观测台、闭环 FakeTensor 算力/数值审计器、24 项机制验证实验与系统边界工作台。
+template: splash
+hero:
+  title: LM Hub 技术文档
+  tagline: 等算力对齐的模块化大语言模型架构观测台、闭环 FLOPs 与数值一致性审计器、24 项确定性验证实验及推理系统计算器。
+  actions:
+    - text: 打开在线观测台 ↗
+      link: /lm-hub/
+      icon: external
+      variant: primary
+    - text: 快速上手
+      link: ./getting-started/quick-start/
+      icon: right-arrow
+      variant: secondary
+---
+
+import { Card, CardGrid } from '@astrojs/starlight/components';
+
+## 核心工程支柱
+
+<CardGrid>
+  <Card title="闭环算力与数值一致性审计" icon="approve-check-circle">
+    所有架构绑定单一不可变 SHA-256 `LMConfig`，通过 `FakeTensorMode` 零未知算子追踪，并强制通过 FP32 分块/递归等价性校验（`< 1e-4`）。
+  </Card>
+  <Card title="24 项机制验证实验室" icon="magnifier">
+    可复现的确定性 CPU 假设实验，直接定位 BF16 Householder 发散、MXFP8 因果尾迹泄露、FP4 尾部分布、Procrustes 跨模型映射与 int32 词表计数溢出等隐蔽缺陷。
+  </Card>
+  <Card title="T0 微基准 → T3 规模扩展分离" icon="rocket">
+    明确区分确定性 T0 Micro-CPU 机理验证套件与开放认领的 `10^20` FLOPs T3（2K 上下文）16 单元扩展计划（`configs/scaling/t3.json`），杜绝跨尺度混淆。
+  </Card>
+  <Card title="Arena 与签名研究 Gym" icon="setting">
+    面向自主研究 Agent 的受限实验平台，提供 SQLite 算力账本、AST 安全审查、HMAC-SHA256 证据回执及 L0–L3 人类参与度披露档案。
+  </Card>
+</CardGrid>

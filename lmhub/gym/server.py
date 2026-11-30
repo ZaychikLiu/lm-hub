@@ -1,12 +1,12 @@
 """One dispatch surface for local JSON-RPC/MCP and HTTP research clients.
 
-This initial gym executes registered LMConfig architectures, not uploaded Python
-plugins. Packages are retained in signed identities but custom code is rejected
-until LM Hub provides a native plugin execution contract. Micro checks establish
-finite forward/backward execution only, never benchmark quality or admission.
+Candidate code executes only in bounded child processes. Synthetic checks are
+research evidence, never benchmark admission or large-scale quality claims.
 """
 from __future__ import annotations
 
+from dataclasses import asdict
+import tempfile
 import copy
 import json
 import math
@@ -31,8 +31,8 @@ _TOOLS = [
     {"name": "list_methods", "description": "List registered LM Hub architectures.", "inputSchema": _schema()},
     {"name": "audit_candidate", "description": "Static cost audit of a frozen configuration.", "inputSchema": _schema(_CANDIDATE)},
     {"name": "calibrate_candidate", "description": "Cost-only calibration to dense_gqa within 1%.", "inputSchema": _schema(_CANDIDATE)},
-    {"name": "submit_candidate_run", "description": "Calibrate and run a bounded synthetic forward/backward check; sign and settle evidence.",
-     "inputSchema": _schema({**_CANDIDATE, "files": {"type": "object"}, "timeout_s": {"type": "number", "minimum": 0.01, "maximum": 300}})},
+    {"name": "submit_candidate_run", "description": "Calibrate, train 1–8 synthetic steps, evaluate held-out BPB and validation gates; sign and settle evidence.",
+     "inputSchema": _schema({**_CANDIDATE, "files": {"type": "object"}, "timeout_s": {"type": "number", "minimum": 0.01, "maximum": 300}, "steps": {"type": "integer", "minimum": 1, "maximum": 8}, "validate_gates": {"type": "array"}})},
     {"name": "get_budget", "description": "Read shared campaign accounting.", "inputSchema": _schema()},
     {"name": "verify_evidence", "description": "Authenticate an evidence bundle.", "inputSchema": _schema({"signed_bundle": {"type": "object"}}, ("signed_bundle",))},
 ]
@@ -86,7 +86,8 @@ class GymController:
                             head_dim=config.head_dim, d_ff=max(16, int(config.d_model * 2.75)))
         anchor_audit = audit_model_cost(anchor, optimizer_step_tokens=self.protocol.global_batch_tokens)
         opt = self.protocol.optimizer
-        key = "muon_hybrid" if opt in ("muon_hybrid", "normuon_hybrid", "sso_hybrid") else opt
+        from lmhub.protocol.compute import OPTIMIZER_COST_KEYS
+        key = OPTIMIZER_COST_KEYS[opt]
         target = anchor_audit["flops_per_token_by_optimizer"][key]
         return calibrate_to_anchor(config, target, tolerance=min(.01, self.protocol.preflight_flops_tol),
                                    optimizer_step_tokens=self.protocol.global_batch_tokens, optimizer=opt)
@@ -99,11 +100,17 @@ class GymController:
         self._validate(arguments, tool["inputSchema"])
         if name == "list_methods":
             from lmhub.models.registry import list_presets, PRESET_META
-            return {"methods": [{"name": n, **PRESET_META[n]} for n in list_presets()]}
+            from lmhub.models.plugins import discover_plugins
+            plugins = discover_plugins()
+            return {"methods": [{"name": n, **PRESET_META.get(n, {
+                k: v for k, v in plugins.get(n, {}).items()
+                if k in {"family", "description", "title", "options"}})} for n in list_presets()]}
         if name == "get_budget":
             return self.ledger.get_budget()
         if name == "verify_evidence":
             return {"valid": verify_evidence(arguments["signed_bundle"], self.secret_key)}
+        if name == "submit_candidate_run":
+            return self._submit(None, arguments)
         config = self._config(arguments)
         if name == "audit_candidate":
             from lmhub.protocol.compute import audit_model_cost
@@ -118,64 +125,78 @@ class GymController:
     def _validate(args, schema):
         if not isinstance(args, dict) or set(args) - set(schema["properties"]) or set(schema["required"]) - set(args):
             raise ValueError("invalid tool arguments")
-        types = {"object": dict, "string": str, "number": (int, float)}
+        types = {"object": dict, "string": str, "number": (int, float), "integer": int, "array": list}
         for key, value in args.items():
             rule = schema["properties"][key]
-            if not isinstance(value, types[rule["type"]]) or (rule["type"] == "number" and isinstance(value, bool)):
+            if not isinstance(value, types[rule["type"]]) or (rule["type"] in {"number", "integer"} and isinstance(value, bool)):
                 raise ValueError("invalid argument type")
-            if rule["type"] == "number" and (not math.isfinite(value) or value < rule.get("minimum", -math.inf) or value > rule.get("maximum", math.inf)):
+            if rule["type"] in {"number", "integer"} and (not math.isfinite(value) or value < rule.get("minimum", -math.inf) or value > rule.get("maximum", math.inf)):
                 raise ValueError("argument outside bounds")
 
     def _submit(self, config, arguments):
-        from lmhub.protocol.audit import build_run_audit
-        # No user commands, environment, host paths, or plug-in imports cross this API.
+        from .worker import GATES
+        gates = arguments.get("validate_gates", list(GATES))
+        if any(not isinstance(g, str) or g not in GATES for g in gates):
+            raise ValueError("unknown validation gate")
         files = arguments.get("files")
-        if files is not None:
-            package = package_candidate(files)
-            if set(package["files"]) != {"architecture.json"}:
-                raise ValueError("micro runs support architecture.json only")
-            if json.loads(package["files"]["architecture.json"]) != config.to_dict():
-                raise ValueError("packaged architecture differs from requested configuration")
-        with self._worker_lock:
-            calibrated, report = self._calibrate(config)
-            if not report["matched"]:
-                return {"status": "rejected", "reason": "cost_calibration_failed", "calibration": report}
-            config = calibrated
-            package = package_candidate({"architecture.json": config.canonical_json()})
-            cost = report["audit"]
-            # Charge the audited full training-token bound for one forward/backward.
-            charge = math.ceil(cost["flops_per_token"] * config.seq_len)
-            reservation = self.ledger.reserve(charge)
-            if reservation["status"] == "rejected":
-                return {"run_id": reservation["run_id"], "status": "rejected", "reason": "budget_exhausted"}
-            run_id = reservation["run_id"]
+        package = package_candidate(files) if files is not None else None
+        if package:
+            names = set(package["files"])
+            if names != {"architecture.json"}:
+                parts = [Path(n).parts for n in names]
+                roots = {p[1] for p in parts if len(p) >= 3 and p[0] == "plugin"}
+                if len(roots) != 1 or any(len(p) < 3 or p[0] != "plugin" for p in parts):
+                    raise ValueError("expected architecture.json or one plugin package")
+                name = next(iter(roots))
+                if not {f"plugin/{name}/method.json", f"plugin/{name}/__init__.py"} <= names:
+                    raise ValueError("plugin declaration and implementation required")
+                if arguments.get("preset", name) != name:
+                    raise ValueError("package and requested preset differ")
+                arguments = dict(arguments, preset=name)
+        with self._worker_lock, tempfile.TemporaryDirectory(prefix="lmhub-candidate-") as directory:
+            work = Path(directory)
+            if package:
+                for name, content in package["files"].items():
+                    target = work / name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(content, encoding="utf-8")
+            request = {"arguments": {k: v for k, v in arguments.items() if k != "files"},
+                       "protocol": asdict(self.protocol)}
+            (work / "request.json").write_text(json.dumps(request, allow_nan=False))
             source_root = str(Path(__file__).resolve().parents[2])
-            script = (
-                "import sys,json;sys.path.insert(0," + repr(source_root) + ");"
-                "import torch;torch.set_num_threads(1);torch.manual_seed(" + str(self.protocol.seed) + ");"
-                "from lmhub.models.config import LMConfig;from lmhub.models.registry import build_model;"
-                "c=LMConfig.from_dict(json.loads(" + repr(config.canonical_json()) + "));"
-                "m=build_model(c);x=torch.randint(c.vocab_size,(1,c.seq_len));"
-                "r=m(x,targets=x);loss=r['loss'];"
-                "assert torch.isfinite(loss).all();loss.backward();"
-                "assert all(torch.isfinite(p.grad).all() for p in m.parameters() if p.grad is not None)"
-            )
+            script = ("import sys;sys.path.insert(0," + repr(source_root) + ");"
+                      "from lmhub.gym.worker import main;main(sys.argv[1])")
+            env = {"LMHUB_METHOD_PATHS": str(work / "plugin")}
+            def launch(stage):
+                return self.sandbox.run_bounded(
+                    [sys.executable, "-I", "-c", script, stage], arguments.get("timeout_s", 30),
+                    workdir=directory, environment=env, readonly_paths=[str(Path(source_root) / "lmhub")])
+            result = launch("prepare")
+            if not result["ok"]:
+                return {"status": "rejected", "reason": "candidate_preflight_failed"}
+            prepared = json.loads((work / "prepared.json").read_text())
+            if not prepared["calibration"]["matched"]:
+                return {"status": "rejected", "reason": "cost_calibration_failed",
+                        "calibration": prepared["calibration"]}
+            if package is None:
+                package = package_candidate({"architecture.json": json.dumps(prepared["config"], sort_keys=True)})
+            charge = prepared["charged_flops"]
+            reservation = self.ledger.reserve(charge)
+            run_id = reservation["run_id"]
+            if reservation["status"] == "rejected":
+                return {"run_id": run_id, "status": "rejected", "reason": "budget_exhausted"}
             try:
-                result = self.sandbox.run_bounded([sys.executable, "-c", script], arguments.get("timeout_s", 30))
+                result = launch("train")
+                metrics = json.loads((work / "result.json").read_text()) if result["ok"] else None
                 status = "completed" if result["ok"] else "failed"
-                audit = build_run_audit(config, self.protocol, cost,
-                                        {"check": "synthetic_forward_backward", "passed": result["ok"],
-                                         "benchmark_complete": False, "wall_clock_throughput": None,
-                                         "mqar": None, "phonebook": None, "induction": None,
-                                         "internal_health": None})
                 payload = {"schema": "lmhub-gym-evidence-v1", "run_id": run_id, "status": status,
                            "candidate_sha256": package["sha256"], "charged_flops": charge,
-                           "audit": audit, "check_status": result["status"]}
+                           "accounting": "audited training and validation operation costs; failed workers charged their reservation",
+                           "audit": prepared["audit"], "metrics": metrics, "check_status": result["status"]}
                 signed = sign_evidence(payload, self.secret_key)
                 self.ledger.settle(run_id, charge, status, signed)
                 return {"run_id": run_id, "status": status, "evidence": signed}
             except BaseException:
-                # Unknown work is charged, never silently refunded.
                 self.ledger.settle(run_id, charge, "failed")
                 raise
 

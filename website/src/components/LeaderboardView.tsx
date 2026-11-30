@@ -1,8 +1,15 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { IsoFlopRow, Lang, PresetRecord, Theme } from '../lib/types';
 import { familyLabel, t } from '../lib/i18n';
 import { shadeHex, toneForFamily } from '../lib/palette';
-import { fmtBytes, fmtCount, fmtNum, fmtPct, metricValueAtStep } from '../lib/math';
+import {
+  fmtBytes,
+  fmtCount,
+  fmtNum,
+  fmtPct,
+  metricValueAtStep,
+  rankWithTies,
+} from '../lib/math';
 
 interface LeaderboardViewProps {
   runs: IsoFlopRow[];
@@ -12,9 +19,12 @@ interface LeaderboardViewProps {
   theme: Theme;
   onSelectRun: (run: IsoFlopRow) => void;
   onOpenDrawer: (presetName: string) => void;
+  onCompareRun: (presetName: string) => void;
+  onResetFamily: () => void;
 }
 
 type RankMetric = 'val_bpb' | 'mqar_acc' | 'induction_acc';
+type SortKey = 'rank' | 'val_bpb' | 'mqar_acc' | 'induction_acc' | 'params_active' | 'rel_flops_err';
 
 export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
   runs,
@@ -24,15 +34,59 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
   theme,
   onSelectRun,
   onOpenDrawer,
+  onCompareRun,
+  onResetFamily,
 }) => {
   const [metric, setMetric] = useState<RankMetric>('val_bpb');
+  const [replayMode, setReplayMode] = useState<'final' | 'replay'>('final');
+  const [playing, setPlaying] = useState(false);
+  const [hoveredLine, setHoveredLine] = useState<string | null>(null);
+  const [sortKey, setSortKey] = useState<SortKey>('rank');
+  const [sortAsc, setSortAsc] = useState(true);
+
+  const chartWrapRef = useRef<HTMLDivElement>(null);
+  const [chartWidth, setChartWidth] = useState(780);
+  const rowRefs = useRef<Map<string, HTMLTableRowElement>>(new Map());
+  const prevTopRef = useRef<Map<string, number>>(new Map());
+
+  useEffect(() => {
+    const el = chartWrapRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const obs = new ResizeObserver(([entry]) => {
+      if (entry) setChartWidth(Math.max(300, Math.round(entry.contentRect.width)));
+    });
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, []);
+
   const steps = useMemo(() => {
     const first = runs.find((r) => r.learning_curve?.length);
     return first ? first.learning_curve.map((p) => p.step) : [1];
   }, [runs]);
+
   const [stepIdx, setStepIdx] = useState<number>(-1);
-  const activeStepIdx = stepIdx >= 0 && stepIdx < steps.length ? stepIdx : steps.length - 1;
-  const activeStep = steps[activeStepIdx] ?? steps[steps.length - 1];
+  const effectiveIdx =
+    replayMode === 'final'
+      ? steps.length - 1
+      : stepIdx >= 0 && stepIdx < steps.length
+        ? stepIdx
+        : steps.length - 1;
+  const activeStep = steps[effectiveIdx] ?? steps[steps.length - 1];
+
+  useEffect(() => {
+    if (!playing || replayMode !== 'replay') return;
+    const timer = window.setInterval(() => {
+      setStepIdx((prev) => {
+        const cur = prev < 0 || prev >= steps.length ? 0 : prev;
+        if (cur >= steps.length - 1) {
+          setPlaying(false);
+          return steps.length - 1;
+        }
+        return cur + 1;
+      });
+    }, 820);
+    return () => window.clearInterval(timer);
+  }, [playing, replayMode, steps.length]);
 
   const pool = useMemo(
     () =>
@@ -42,65 +96,113 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
     [runs, activeFamily, presets],
   );
 
-  const ranked = useMemo(() => {
-    const lowerIsBetter = metric === 'val_bpb';
-    return [...pool].sort((a, b) => {
-      const va = metricValueAtStep(a, metric, activeStep);
-      const vb = metricValueAtStep(b, metric, activeStep);
-      return lowerIsBetter ? va - vb : vb - va;
+  const ranked = useMemo(() => rankWithTies(pool, metric, activeStep), [pool, metric, activeStep]);
+
+  const sortedTableRows = useMemo(() => {
+    if (sortKey === 'rank') {
+      return sortAsc ? ranked : [...ranked].reverse();
+    }
+    return [...ranked].sort((a, b) => {
+      const valA =
+        sortKey === 'params_active'
+          ? a.run.params_active
+          : sortKey === 'rel_flops_err'
+            ? a.run.rel_flops_err
+            : metricValueAtStep(a.run, sortKey, activeStep);
+      const valB =
+        sortKey === 'params_active'
+          ? b.run.params_active
+          : sortKey === 'rel_flops_err'
+            ? b.run.rel_flops_err
+            : metricValueAtStep(b.run, sortKey, activeStep);
+      return sortAsc ? valA - valB : valB - valA;
     });
-  }, [pool, metric, activeStep]);
+  }, [ranked, sortKey, sortAsc, activeStep]);
+
+  // FLIP animation on step changes in replay mode
+  useLayoutEffect(() => {
+    const nextTop = new Map<string, number>();
+    for (const [id, el] of rowRefs.current.entries()) {
+      nextTop.set(id, el.getBoundingClientRect().top);
+    }
+    const reduced =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    if (!reduced && replayMode === 'replay' && prevTopRef.current.size) {
+      for (const [id, el] of rowRefs.current.entries()) {
+        const prev = prevTopRef.current.get(id);
+        const cur = nextTop.get(id);
+        if (prev !== undefined && cur !== undefined) {
+          const dy = prev - cur;
+          if (Math.abs(dy) > 1 && typeof el.animate === 'function') {
+            el.animate(
+              [{ transform: `translateY(${dy}px)` }, { transform: 'translateY(0)' }],
+              { duration: 260, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' },
+            );
+          }
+        }
+      }
+    }
+    prevTopRef.current = nextTop;
+  }, [sortedTableRows, replayMode]);
 
   const top3 = ranked.slice(0, 3);
   const topLines = ranked.slice(0, 8);
 
   const raceData = useMemo(() => {
-    const lowerIsBetter = metric === 'val_bpb';
-    return topLines.map((row, lineIdx) => {
+    return topLines.map((item, lineIdx) => {
       const ranks = steps.map((st) => {
-        const sortedAtStep = [...pool].sort((a, b) => {
-          const va = metricValueAtStep(a, metric, st);
-          const vb = metricValueAtStep(b, metric, st);
-          return lowerIsBetter ? va - vb : vb - va;
-        });
-        return sortedAtStep.findIndex((x) => x.preset === row.preset) + 1;
+        const atStep = rankWithTies(pool, metric, st);
+        return atStep.find((x) => x.run.preset === item.run.preset)?.rank ?? 1;
       });
-      const fam = presets.get(row.preset)?.family ?? 'others';
+      const fam = presets.get(item.run.preset)?.family ?? 'others';
       const color = shadeHex(toneForFamily(fam, theme).ink, lineIdx, topLines.length);
-      return { row, ranks, color };
+      return { row: item.run, ranks, color };
     });
   }, [topLines, steps, pool, metric, presets, theme]);
 
-  const w = 780;
-  const h = 264;
-  const pad = { l: 44, r: 152, t: 20, b: 32 };
-  const observedMaxRank = raceData.length
-    ? Math.max(8, ...raceData.flatMap((d) => d.ranks))
-    : 8;
-  const maxRank = Math.max(4, Math.min(pool.length || 8, observedMaxRank));
+  const w = Math.max(320, chartWidth);
+  const narrow = w < 540;
+  const maxRank = Math.max(4, ...raceData.flatMap((d) => d.ranks), Math.min(pool.length || 8, 8));
+  const h = Math.max(230, 56 + maxRank * (narrow ? 19 : 22));
+  const pad = { l: 38, r: narrow ? 96 : 158, t: 24, b: 34 };
   const mapX = (i: number) => pad.l + (i / Math.max(1, steps.length - 1)) * (w - pad.l - pad.r);
   const mapY = (rk: number) =>
     pad.t + ((Math.min(rk, maxRank) - 1) / Math.max(1, maxRank - 1)) * (h - pad.t - pad.b);
 
-  // De-overlap right-edge rank labels vertically
   const rightLabelY = useMemo(() => {
-    const sorted = [...raceData].sort(
-      (a, b) => (a.ranks[a.ranks.length - 1] ?? 1) - (b.ranks[b.ranks.length - 1] ?? 1),
-    );
+    const sorted = [...raceData].sort((a, b) => (a.ranks[effectiveIdx] ?? 1) - (b.ranks[effectiveIdx] ?? 1));
     const out = new Map<string, number>();
     let prevY = -Infinity;
     for (const item of sorted) {
-      const rk = item.ranks[item.ranks.length - 1] ?? 1;
+      const rk = item.ranks[effectiveIdx] ?? 1;
       const desired = mapY(rk) + 4;
       const clamped = Math.max(desired, prevY + 14);
       out.set(item.row.preset, Math.min(h - pad.b + 4, clamped));
       prevY = clamped;
     }
     return out;
-  }, [raceData, maxRank]);
+  }, [raceData, effectiveIdx, maxRank, h]);
 
   const formatScore = (val: number) =>
     metric === 'val_bpb' ? fmtNum(val, 3) : fmtPct(val, 1);
+
+  const meritPct = (score: number): number => {
+    if (!ranked.length) return 0;
+    const scores = ranked.map((r) => r.score);
+    const lo = Math.min(...scores);
+    const hi = Math.max(...scores);
+    const span = Math.max(1e-6, hi - lo);
+    return metric === 'val_bpb' ? ((hi - score) / span) * 100 : ((score - lo) / span) * 100;
+  };
+
+  const toggleSort = (key: SortKey) => {
+    if (sortKey === key) setSortAsc((v) => !v);
+    else {
+      setSortKey(key);
+      setSortAsc(key === 'rank' || key === 'val_bpb' || key === 'rel_flops_err');
+    }
+  };
 
   return (
     <section className="section-block">
@@ -114,228 +216,354 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
           <p className="section-desc">{t(lang, 'lbDesc')}</p>
         </div>
 
-        <div className="seg-group" role="tablist" aria-label="Ranking metric">
-          {([
-            ['val_bpb', t(lang, 'valBpb')],
-            ['mqar_acc', t(lang, 'mqarAcc')],
-            ['induction_acc', t(lang, 'inductionAcc')],
-          ] as Array<[RankMetric, string]>).map(([id, label]) => (
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center' }}>
+          <div className="seg-group" role="tablist" aria-label="Leaderboard mode">
             <button
-              key={id}
               type="button"
               role="tab"
-              aria-selected={metric === id}
-              className={`seg-btn ${metric === id ? 'active' : ''}`}
-              onClick={() => setMetric(id)}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {/* Top 3 Podium */}
-      <div className="podium-grid">
-        {top3.map((row, idx) => {
-          const fam = presets.get(row.preset)?.family ?? 'others';
-          const tone = toneForFamily(fam, theme);
-          const val = metricValueAtStep(row, metric, activeStep);
-          return (
-            <article
-              key={row.preset}
-              className="podium-card"
-              role="button"
-              tabIndex={0}
-              onClick={() => onOpenDrawer(row.preset)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  onOpenDrawer(row.preset);
-                }
+              aria-selected={replayMode === 'final'}
+              className={`seg-btn ${replayMode === 'final' ? 'active' : ''}`}
+              onClick={() => {
+                setPlaying(false);
+                setReplayMode('final');
               }}
             >
-              <span className={`podium-rank r${idx + 1}`}>#{idx + 1}</span>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                <strong style={{ fontSize: 16, color: 'var(--ink-strong)' }}>
-                  {presets.get(row.preset)?.title ?? row.preset}
-                </strong>
-                <span className="family-tag" style={{ background: tone.soft, color: tone.ink }}>
-                  {familyLabel(fam, lang)}
-                </span>
-              </div>
-              <div className="mono" style={{ fontSize: 12.5, color: 'var(--muted)', margin: '4px 0 12px' }}>
-                {row.preset}
-              </div>
-              <div className="multiple-kpis">
-                <div className="kpi-cell">
-                  <span>
-                    {metric === 'val_bpb'
-                      ? t(lang, 'valBpb')
-                      : metric === 'mqar_acc'
-                        ? t(lang, 'mqarAcc')
-                        : t(lang, 'inductionAcc')}
-                  </span>
-                  <strong>{formatScore(val)}</strong>
-                </div>
-                <div className="kpi-cell">
-                  <span>{t(lang, 'paramsActive')}</span>
-                  <strong>{fmtCount(row.params_active)}</strong>
-                </div>
-                <div className="kpi-cell">
-                  <span>{t(lang, 'kvPerTok')}</span>
-                  <strong>{fmtBytes(row.kv_or_state_bytes_per_token)}</strong>
-                </div>
-              </div>
-            </article>
-          );
-        })}
-      </div>
+              {t(lang, 'modeFinal')}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={replayMode === 'replay'}
+              className={`seg-btn ${replayMode === 'replay' ? 'active' : ''}`}
+              onClick={() => {
+                setReplayMode('replay');
+                if (stepIdx < 0) setStepIdx(0);
+              }}
+            >
+              {t(lang, 'modeReplay')}
+            </button>
+          </div>
 
-      {/* Rank Trajectory */}
-      <div className="card" style={{ marginBottom: 18 }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-          <strong style={{ fontSize: 14.5, color: 'var(--ink-strong)' }}>
-            {t(lang, 'rankRaceTitle')} (Top {topLines.length})
-          </strong>
-          <span className="mono" style={{ fontSize: 12.5, color: 'var(--muted)' }}>
-            {t(lang, 'stepLabel')} {activeStep}
-          </span>
-        </div>
-
-        <svg viewBox={`0 0 ${w} ${h}`} style={{ width: '100%', height: 'auto', display: 'block' }}>
-          {[1, 4, 8, maxRank]
-            .filter((rk, i, a) => rk <= maxRank && a.indexOf(rk) === i)
-            .map((rk) => (
-              <g key={rk}>
-                <line x1={pad.l} y1={mapY(rk)} x2={w - pad.r} y2={mapY(rk)} stroke="var(--line)" strokeDasharray="3 4" />
-                <text x={pad.l - 8} y={mapY(rk) + 4} textAnchor="end" fontSize={12} fill="var(--muted)">
-                  #{rk}
-                </text>
-              </g>
-            ))}
-
-          <line
-            x1={mapX(activeStepIdx)}
-            y1={pad.t}
-            x2={mapX(activeStepIdx)}
-            y2={h - pad.b}
-            stroke="var(--purple)"
-            strokeDasharray="4 3"
-          />
-
-          {raceData.map(({ row, ranks, color }) => {
-            const d = ranks
-              .map((rk, i) => `${i === 0 ? 'M' : 'L'} ${mapX(i).toFixed(1)} ${mapY(rk).toFixed(1)}`)
-              .join(' ');
-            const labelY = rightLabelY.get(row.preset) ?? mapY(ranks[ranks.length - 1] ?? 1) + 4;
-            return (
-              <g
-                key={row.preset}
-                role="button"
-                tabIndex={0}
-                style={{ cursor: 'pointer' }}
-                onClick={() => onSelectRun(row)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    onSelectRun(row);
-                  }
-                }}
+          <div className="seg-group" role="tablist" aria-label="Ranking metric">
+            {([
+              ['val_bpb', t(lang, 'valBpb')],
+              ['mqar_acc', t(lang, 'mqarAcc')],
+              ['induction_acc', t(lang, 'inductionAcc')],
+            ] as Array<[RankMetric, string]>).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                role="tab"
+                aria-selected={metric === id}
+                className={`seg-btn ${metric === id ? 'active' : ''}`}
+                onClick={() => setMetric(id)}
               >
-                <path d={d} fill="none" stroke={color} strokeWidth={2.2} />
-                <circle cx={mapX(activeStepIdx)} cy={mapY(ranks[activeStepIdx])} r={4.2} fill={color} />
-                <text x={w - pad.r + 8} y={labelY} fontSize={12} fontWeight={600} fill={color}>
-                  {row.preset}
-                </text>
-              </g>
-            );
-          })}
-        </svg>
-
-        <div className="scrub-bar">
-          <span style={{ fontSize: 12.5, color: 'var(--muted)' }}>
-            {t(lang, 'stepLabel')} {activeStep}
-          </span>
-          <input
-            type="range"
-            min={0}
-            max={Math.max(0, steps.length - 1)}
-            value={activeStepIdx}
-            onChange={(e) => setStepIdx(Number(e.target.value))}
-            aria-label="Rank trajectory step"
-          />
+                {label}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
-      {/* Full Leaderboard Table */}
-      <div className="table-wrap">
-        <table className="ed-table">
-          <thead>
-            <tr>
-              <th>{t(lang, 'rankWord')}</th>
-              <th>{t(lang, 'modelWord')}</th>
-              <th className="hide-mobile">{t(lang, 'familyWord')}</th>
-              <th className="num">
-                {metric === 'val_bpb'
-                  ? t(lang, 'valBpb')
-                  : metric === 'mqar_acc'
-                    ? t(lang, 'mqarAcc')
-                    : t(lang, 'inductionAcc')}
-              </th>
-              <th className="num hide-mobile">{t(lang, 'mqarAcc')}</th>
-              <th className="num hide-mobile">{t(lang, 'inductionAcc')}</th>
-              <th className="num hide-mobile">{t(lang, 'paramsActive')}</th>
-              <th className="num hide-mobile">{t(lang, 'relErrWord')}</th>
-              <th className="hide-mobile">{t(lang, 'admittedWord')}</th>
-            </tr>
-          </thead>
-          <tbody>
-            {ranked.map((row, idx) => {
+      {pool.length === 0 ? (
+        <div className="empty-state">
+          <p>{t(lang, 'noResults')}</p>
+          <button type="button" className="btn-secondary" onClick={onResetFamily}>
+            {t(lang, 'resetFilter')}
+          </button>
+        </div>
+      ) : (
+        <>
+          <div className="podium-grid">
+            {top3.map(({ run: row, rank, score }, idx) => {
               const fam = presets.get(row.preset)?.family ?? 'others';
               const tone = toneForFamily(fam, theme);
-              const score = metricValueAtStep(row, metric, activeStep);
-              const mqarStep = metricValueAtStep(row, 'mqar_acc', activeStep);
-              const indStep = metricValueAtStep(row, 'induction_acc', activeStep);
               return (
-                <tr
+                <article
                   key={row.preset}
-                  className="clickable"
+                  className="podium-card"
                   role="button"
                   tabIndex={0}
-                  onClick={() => onSelectRun(row)}
+                  onClick={() => onOpenDrawer(row.preset)}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' || e.key === ' ') {
                       e.preventDefault();
-                      onSelectRun(row);
+                      onOpenDrawer(row.preset);
                     }
                   }}
                 >
-                  <td className="mono" style={{ fontWeight: 700 }}>#{idx + 1}</td>
-                  <td>
-                    <strong>{presets.get(row.preset)?.title ?? row.preset}</strong>
-                    <div className="mono" style={{ fontSize: 12, color: 'var(--muted)' }}>{row.preset}</div>
-                  </td>
-                  <td className="hide-mobile">
+                  <span className={`podium-rank r${Math.min(3, idx + 1)}`}>#{rank}</span>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <strong style={{ fontSize: 16, color: 'var(--ink-strong)' }}>
+                      {presets.get(row.preset)?.title ?? row.preset}
+                    </strong>
                     <span className="family-tag" style={{ background: tone.soft, color: tone.ink }}>
                       {familyLabel(fam, lang)}
                     </span>
-                  </td>
-                  <td className="num mono" style={{ fontWeight: 600 }}>{formatScore(score)}</td>
-                  <td className="num mono hide-mobile">{fmtPct(mqarStep, 1)}</td>
-                  <td className="num mono hide-mobile">{fmtPct(indStep, 1)}</td>
-                  <td className="num hide-mobile">{fmtCount(row.params_active)}</td>
-                  <td className="num mono hide-mobile">{fmtPct(row.rel_flops_err, 2)}</td>
-                  <td className="hide-mobile">
-                    <span className={`status-badge ${row.admitted ? 'ok' : 'warn'}`}>
-                      {row.admitted ? t(lang, 'admittedLabel') : t(lang, 'checkLabel')}
-                    </span>
-                  </td>
-                </tr>
+                  </div>
+                  <div className="mono" style={{ fontSize: 12.5, color: 'var(--muted)', margin: '4px 0 12px' }}>
+                    {row.preset}
+                  </div>
+                  <div className="multiple-kpis">
+                    <div className="kpi-cell">
+                      <span>
+                        {metric === 'val_bpb'
+                          ? t(lang, 'valBpb')
+                          : metric === 'mqar_acc'
+                            ? t(lang, 'mqarAcc')
+                            : t(lang, 'inductionAcc')}
+                      </span>
+                      <strong>{formatScore(score)}</strong>
+                    </div>
+                    <div className="kpi-cell">
+                      <span>{t(lang, 'paramsActive')}</span>
+                      <strong>{fmtCount(row.params_active)}</strong>
+                    </div>
+                    <div className="kpi-cell">
+                      <span>{t(lang, 'kvPerTok')}</span>
+                      <strong>{fmtBytes(row.kv_or_state_bytes_per_token)}</strong>
+                    </div>
+                  </div>
+                </article>
               );
             })}
-          </tbody>
-        </table>
-      </div>
+          </div>
+
+          <div className="card" style={{ marginBottom: 18 }} ref={chartWrapRef}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+              <strong style={{ fontSize: 14.5, color: 'var(--ink-strong)' }}>
+                {t(lang, 'rankRaceTitle')} (Top {topLines.length})
+              </strong>
+              <span className="mono" style={{ fontSize: 12.5, color: 'var(--muted)' }}>
+                {t(lang, 'stepLabel')} {activeStep}
+              </span>
+            </div>
+
+            <svg
+              viewBox={`0 0 ${w} ${h}`}
+              style={{ width: '100%', height: 'auto', display: 'block' }}
+              onMouseLeave={() => setHoveredLine(null)}
+            >
+              {[1, 4, 8, maxRank]
+                .filter((rk, i, a) => rk <= maxRank && a.indexOf(rk) === i)
+                .map((rk) => (
+                  <g key={rk}>
+                    <line x1={pad.l} y1={mapY(rk)} x2={w - pad.r} y2={mapY(rk)} stroke="var(--line)" strokeDasharray="3 4" />
+                    <text x={pad.l - 8} y={mapY(rk) + 4} textAnchor="end" fontSize={11.5} fill="var(--muted)">
+                      #{rk}
+                    </text>
+                  </g>
+                ))}
+
+              {steps.map((s, idx) => (
+                <text
+                  key={s}
+                  x={mapX(idx)}
+                  y={h - 10}
+                  textAnchor="middle"
+                  fontSize={11}
+                  fill={idx === effectiveIdx ? 'var(--ink-strong)' : 'var(--muted)'}
+                >
+                  {s}
+                </text>
+              ))}
+
+              <line
+                x1={mapX(effectiveIdx)}
+                y1={pad.t - 6}
+                x2={mapX(effectiveIdx)}
+                y2={h - pad.b + 4}
+                stroke="var(--purple)"
+                strokeDasharray="4 3"
+              />
+
+              {raceData.map(({ row, ranks, color }) => {
+                const shownRanks = ranks.slice(0, effectiveIdx + 1);
+                const d = shownRanks
+                  .map((rk, i) => `${i === 0 ? 'M' : 'L'} ${mapX(i).toFixed(1)} ${mapY(rk).toFixed(1)}`)
+                  .join(' ');
+                const labelY = rightLabelY.get(row.preset) ?? mapY(ranks[effectiveIdx] ?? 1) + 4;
+                const dim = hoveredLine !== null && hoveredLine !== row.preset;
+                return (
+                  <g
+                    key={row.preset}
+                    role="button"
+                    tabIndex={0}
+                    opacity={dim ? 0.18 : 1}
+                    style={{ cursor: 'pointer', transition: 'opacity 140ms ease' }}
+                    onMouseEnter={() => setHoveredLine(row.preset)}
+                    onClick={() => onSelectRun(row)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        onSelectRun(row);
+                      }
+                    }}
+                  >
+                    <path d={d} fill="none" stroke={color} strokeWidth={hoveredLine === row.preset ? 3 : 2.1} />
+                    <circle cx={mapX(effectiveIdx)} cy={mapY(ranks[effectiveIdx])} r={4.3} fill={color} />
+                    <text x={w - pad.r + 8} y={labelY} fontSize={narrow ? 10.5 : 12} fontWeight={600} fill={color}>
+                      #{ranks[effectiveIdx]} {row.preset}
+                    </text>
+                  </g>
+                );
+              })}
+            </svg>
+
+            <div className="scrub-bar">
+              {replayMode === 'replay' && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={() => {
+                    if (!playing && effectiveIdx >= steps.length - 1) setStepIdx(0);
+                    setPlaying((p) => !p);
+                  }}
+                >
+                  {playing ? t(lang, 'pauseLabel') : t(lang, 'playLabel')}
+                </button>
+              )}
+              <span style={{ fontSize: 12.5, color: 'var(--muted)' }}>
+                {t(lang, 'stepLabel')} <strong className="mono">{activeStep}</strong>
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={Math.max(0, steps.length - 1)}
+                value={effectiveIdx}
+                onChange={(e) => {
+                  setReplayMode('replay');
+                  setPlaying(false);
+                  setStepIdx(Number(e.target.value));
+                }}
+                aria-label="Rank trajectory step"
+              />
+            </div>
+          </div>
+
+          <div className="table-wrap">
+            <table className="ed-table">
+              <thead>
+                <tr>
+                  <th>
+                    <button type="button" className="sort-btn" onClick={() => toggleSort('rank')}>
+                      {t(lang, 'rankWord')} {sortKey === 'rank' ? (sortAsc ? '↑' : '↓') : ''}
+                    </button>
+                  </th>
+                  <th>{t(lang, 'modelWord')}</th>
+                  <th className="hide-mobile">{t(lang, 'familyWord')}</th>
+                  <th className="num">
+                    <button type="button" className="sort-btn" onClick={() => toggleSort(metric)}>
+                      {metric === 'val_bpb'
+                        ? t(lang, 'valBpb')
+                        : metric === 'mqar_acc'
+                          ? t(lang, 'mqarAcc')
+                          : t(lang, 'inductionAcc')}
+                      {sortKey === metric ? (sortAsc ? '↑' : '↓') : ''}
+                    </button>
+                  </th>
+                  <th className="num hide-mobile">
+                    <button type="button" className="sort-btn" onClick={() => toggleSort('mqar_acc')}>
+                      {t(lang, 'mqarAcc')}
+                    </button>
+                  </th>
+                  <th className="num hide-mobile">
+                    <button type="button" className="sort-btn" onClick={() => toggleSort('induction_acc')}>
+                      {t(lang, 'inductionAcc')}
+                    </button>
+                  </th>
+                  <th className="num hide-mobile">
+                    <button type="button" className="sort-btn" onClick={() => toggleSort('params_active')}>
+                      {t(lang, 'paramsActive')}
+                    </button>
+                  </th>
+                  <th className="num hide-mobile">
+                    <button type="button" className="sort-btn" onClick={() => toggleSort('rel_flops_err')}>
+                      {t(lang, 'relErrWord')}
+                    </button>
+                  </th>
+                  <th>{t(lang, 'admittedWord')}</th>
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                {sortedTableRows.map(({ run: row, rank, score }) => {
+                  const fam = presets.get(row.preset)?.family ?? 'others';
+                  const tone = toneForFamily(fam, theme);
+                  const mqarStep = metricValueAtStep(row, 'mqar_acc', activeStep);
+                  const indStep = metricValueAtStep(row, 'induction_acc', activeStep);
+                  const alerts = row.health?.alerts ?? [];
+                  return (
+                    <tr
+                      key={row.preset}
+                      ref={(el) => {
+                        if (el) rowRefs.current.set(row.preset, el);
+                        else rowRefs.current.delete(row.preset);
+                      }}
+                      className="clickable"
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => onSelectRun(row)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          onSelectRun(row);
+                        }
+                      }}
+                    >
+                      <td className="mono" style={{ fontWeight: 700 }}>#{rank}</td>
+                      <td>
+                        <strong>{presets.get(row.preset)?.title ?? row.preset}</strong>
+                        <div className="mono" style={{ fontSize: 12, color: 'var(--muted)' }}>{row.preset}</div>
+                      </td>
+                      <td className="hide-mobile">
+                        <span className="family-tag" style={{ background: tone.soft, color: tone.ink }}>
+                          {familyLabel(fam, lang)}
+                        </span>
+                      </td>
+                      <td className="num mono" style={{ fontWeight: 650 }}>
+                        {formatScore(score)}
+                        <span className="merit-bar-track hide-mobile" aria-hidden="true">
+                          <span
+                            className="merit-bar-fill"
+                            style={{ width: `${Math.max(4, meritPct(score)).toFixed(0)}%`, display: 'block' }}
+                          />
+                        </span>
+                      </td>
+                      <td className="num mono hide-mobile">{fmtPct(mqarStep, 1)}</td>
+                      <td className="num mono hide-mobile">{fmtPct(indStep, 1)}</td>
+                      <td className="num hide-mobile">{fmtCount(row.params_active)}</td>
+                      <td className="num mono hide-mobile">{fmtPct(row.rel_flops_err, 2)}</td>
+                      <td>
+                        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                          <span className={`status-badge ${row.admitted ? 'ok' : 'warn'}`}>
+                            {row.admitted ? t(lang, 'admittedLabel') : t(lang, 'checkLabel')}
+                          </span>
+                          {alerts.map((al) => (
+                            <span key={al} className="status-badge warn" title={al}>
+                              {al}
+                            </span>
+                          ))}
+                        </div>
+                      </td>
+                      <td onClick={(e) => e.stopPropagation()}>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          style={{ padding: '4px 10px', fontSize: 12 }}
+                          onClick={() => onCompareRun(row.preset)}
+                        >
+                          {t(lang, 'compareAction')}
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
     </section>
   );
 };

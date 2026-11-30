@@ -6,6 +6,7 @@ Elapsed time and throughput are observational; numerical results repeat for a fi
 """
 from __future__ import annotations
 
+import re
 import json
 import time
 
@@ -366,7 +367,7 @@ def _sink(fast, seed):
     t = torch.arange(24); rows = {}
     for window in (24,4):
         mask = (t[:,None]>=t[None,:]) & (t[:,None]-t[None,:]<window)
-        scores = (q@k.mT/4).masked_fill(~mask,-torch.inf)
+        scores = (q @ k.mT/4).masked_fill(~mask,-torch.inf)
         for sink in (False,True):
             probs = scores.softmax(-1) if not sink else torch.cat((scores,torch.zeros(4,24,1)),-1).softmax(-1)[...,:24]
             hidden = x+probs@x
@@ -647,7 +648,7 @@ def run_conjecture(lab_id: str, *, fast: bool = False, seed: int = 42) -> dict:
                          'metrics':metrics,'verdict':verdict,
                          'elapsed_seconds':time.perf_counter()-start})
         serialized = json.dumps(result,allow_nan=False)
-        if '/Users/' in serialized:
+        if re.search(r'(?:[A-Za-z]:[\\/]|/(?:Users|home)/)', serialized):
             raise ValueError('Local path in conjecture result')
         return result
     finally:

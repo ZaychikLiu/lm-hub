@@ -4,9 +4,9 @@ export type TabId =
   | 'results'
   | 'leaderboard'
   | 'ablations'
+  | 'arena'
   | 'scaling'
-  | 'atlas'
-  | 'docs';
+  | 'atlas';
 
 export interface LearningPoint {
   step: number;
@@ -67,9 +67,36 @@ export interface ConfigSummary {
   use_xsa: boolean;
 }
 
+export interface ParityCheckSummary {
+  passed?: boolean;
+  skipped?: boolean;
+  reason?: string;
+  finite?: boolean;
+  nontrivial?: boolean;
+  max_abs_diff?: number;
+  max_rel_diff?: number;
+  mae?: number;
+  cosine_sim?: number;
+  top20_kl?: number;
+  top1_flip_rate?: number;
+  relative_final_state_drift?: number;
+  state_drift_available?: boolean;
+  batch_size?: number;
+  note?: string;
+}
+
+export interface TripleAlignmentSummary {
+  flops_rel_err?: number;
+  active_param_ratio?: number;
+  cache_bytes_ratio?: number;
+  triple_aligned?: boolean;
+  [k: string]: unknown;
+}
+
 export interface IsoFlopRow {
   preset: string;
   config_fingerprint: string;
+  protocol_fingerprint?: string;
   config_summary?: Partial<ConfigSummary>;
   optimizer: string;
   steps: number;
@@ -92,14 +119,12 @@ export interface IsoFlopRow {
   tokens_per_sec: number;
   training_seconds: number;
   tokens_seen: number;
-  parity_preflight?: {
-    passed?: boolean;
-    max_diff?: number;
-  };
+  throughput_scope?: string;
+  parity_preflight?: ParityCheckSummary | null;
   learning_curve: LearningPoint[];
   health: HealthSnapshot;
-  calibration?: CalibrationInfo;
-  triple_alignment?: Record<string, unknown>;
+  calibration?: CalibrationInfo | null;
+  triple_alignment?: TripleAlignmentSummary | null;
 }
 
 export interface OptimizerRow {
@@ -113,6 +138,7 @@ export interface OptimizerRow {
   max_attn_logit: number;
   update_to_weight_rms: number;
   effective_rank: number;
+  throughput_scope?: string;
   learning_curve: LearningPoint[];
   health?: HealthSnapshot;
 }
@@ -120,21 +146,9 @@ export interface OptimizerRow {
 export interface ParityRow {
   preset: string;
   config_fingerprint: string;
-  chunk_vs_recurrent: {
-    passed?: boolean;
-    skipped?: boolean;
-    reason?: string;
-    max_abs_diff?: number;
-    max_rel_diff?: number;
-    note?: string;
-  };
-  batch_invariance: {
-    passed?: boolean;
-    finite?: boolean;
-    nontrivial?: boolean;
-    max_abs_diff?: number;
-  };
-  precision: Record<string, unknown>;
+  chunk_vs_recurrent: ParityCheckSummary;
+  batch_invariance: ParityCheckSummary;
+  precision: Record<string, Record<string, number>>;
 }
 
 export interface ScalingRung {
@@ -168,7 +182,18 @@ export interface ScalingModel {
     rank?: number;
     warnings?: string[];
     law?: string;
+    passed?: boolean;
   };
+}
+
+export interface MuPWidthRow {
+  width: number;
+  config_fingerprint?: string;
+  act_rms: number;
+  delta_h_rms: number;
+  logit_rms: number;
+  final_loss: number;
+  parity_preflight?: ParityCheckSummary | null;
 }
 
 export interface MuPSlope {
@@ -183,11 +208,13 @@ export interface MuPData {
   preset: string;
   steps: number;
   base_width: number;
+  tier?: string;
   parameterizations: {
-    SP: { widths: number[]; slopes: Record<string, unknown> | MuPSlope[] };
-    muP: { widths: number[]; slopes: Record<string, unknown> | MuPSlope[] };
+    SP: { widths: Array<number | MuPWidthRow>; slopes: Record<string, unknown> | MuPSlope[] };
+    muP: { widths: Array<number | MuPWidthRow>; slopes: Record<string, unknown> | MuPSlope[] };
   };
   comparison?: Record<string, unknown>;
+  measurement?: string;
   scope?: string;
 }
 
@@ -236,15 +263,30 @@ export interface SpecDecodeRow {
   speedup: number;
 }
 
+export interface PdTurnRow {
+  turn: number;
+  context_tokens: number;
+  prefill_tokens: number;
+  kv_transfer_bytes: number;
+  kv_transfer_ms: number;
+  prefill_ms: number;
+  decode_tpot_ms: number;
+  dcp_tpot_ms: number;
+  colocated_chunked_prefill_ms: number;
+  pd_disaggregation_ms: number;
+  dcp_ms: number;
+}
+
 export interface PdDisaggRow {
   input_len: number;
   prefix_hit_rate: number;
-  turns: number;
+  turns: PdTurnRow[];
   io_ratio: number;
   total_kv_transfer_bytes: number;
   total_kv_transfer_gb: number;
   total_kv_transfer_ms: number;
   best_latency_strategy: string;
+  assumptions: string[] | string;
   strategies: Record<string, Record<string, number>>;
 }
 
@@ -289,17 +331,20 @@ export interface KvWallPoint {
   max_concurrency?: number;
 }
 
+export interface KvWallBlock {
+  seq_lens: number[];
+  curves: Record<string, Array<number | KvWallPoint>>;
+  crossovers: Record<string, { equal_seq_len?: number; first_smaller_seq_len?: number } | unknown>;
+  hw_id: string;
+  model_scale: string;
+  model_weight_gb: number;
+  weights_fit: boolean;
+  assumptions: string;
+}
+
 export interface SystemsData {
-  kv_wall: {
-    seq_lens: number[];
-    curves: Record<string, Array<number | KvWallPoint>>;
-    crossovers: Record<string, unknown>;
-    hw_id: string;
-    model_scale: string;
-    model_weight_gb: number;
-    weights_fit: boolean;
-    assumptions: Record<string, unknown>;
-  };
+  kv_wall: KvWallBlock;
+  kv_wall_7b_h100?: KvWallBlock;
   prefill_crossover: Record<string, PrefillCrossoverRow[]>;
   roofline: RooflineRow[];
   pd_disaggregation: PdDisaggRow[];
@@ -326,8 +371,8 @@ export interface AblationArm {
   kv_or_state_bytes_per_token: number;
   admitted: boolean;
   comparison_status: string;
-  calibration?: CalibrationInfo;
-  triple_alignment?: Record<string, unknown>;
+  calibration?: CalibrationInfo | null;
+  triple_alignment?: TripleAlignmentSummary | null;
 }
 
 export interface AblationSuite {
@@ -356,11 +401,18 @@ export interface ConjectureLab {
   elapsed_seconds?: number;
 }
 
+export interface DlmCurveSeries {
+  train_loss?: number[];
+  val_loss?: number[];
+  val_bpb?: number[];
+  [k: string]: number[] | undefined;
+}
+
 export interface VerticalTracks {
   dlm_multiepoch: {
     epochs: number;
     steps_per_epoch: number;
-    curves: Array<Record<string, number>>;
+    curves: Record<string, DlmCurveSeries> | Array<Record<string, number>>;
     interpretation: string;
   };
   rlvr_compare: Array<{
@@ -384,12 +436,20 @@ export interface VerticalTracks {
 }
 
 export interface BenchmarkData {
-  schema: string;
-  fast: boolean;
-  protocol: Record<string, unknown>;
-  protocol_fingerprint: string;
-  protocol_scope: string;
+  schema?: string;
+  fast?: boolean;
+  protocol?: Record<string, unknown>;
+  protocol_fingerprint?: string;
+  protocol_scope?: string;
   isoflop: {
+    tier?: string;
+    anchor?: string;
+    anchor_flops_per_token?: number;
+    batch_size?: number;
+    dataset?: Record<string, unknown>;
+    preflight_tolerance?: number;
+    cumulative_tolerance?: number;
+    cost_scope?: string;
     results: IsoFlopRow[];
     baseline?: string;
     scope?: string;
@@ -401,8 +461,11 @@ export interface BenchmarkData {
     results: ParityRow[];
   };
   scaling: {
+    tier?: string;
+    seed?: number;
     results: ScalingModel[];
     scope?: string;
+    budget_scope?: string;
   };
   mup: MuPData;
   systems: SystemsData;
@@ -444,7 +507,9 @@ export interface PluginRecord {
   family?: string;
   title?: string;
   description?: string;
-  path?: string;
+  options?: Record<string, unknown>;
+  layer_multiple?: number;
+  config_fields?: Record<string, string>;
   [k: string]: unknown;
 }
 
@@ -498,4 +563,70 @@ export interface ResearchAtlas {
   };
   design_timeline: DesignMilestone[];
   engineering_rules: EngineeringRule[];
+}
+
+export interface T3BudgetSpec {
+  effective_tflops_per_gpu: number;
+  gpu_hours: number;
+  eight_gpu_days: number;
+}
+
+export interface T3Cell {
+  id: string;
+  family: string;
+  depth: number;
+  depth_label: string;
+  width: number;
+  head_dim: number;
+  seq_len: number;
+  training_flops: number;
+  status: 'open' | 'claimed' | 'published';
+  planned_budgets: Record<string, Record<'lower' | 'central' | 'higher', T3BudgetSpec>>;
+}
+
+export interface T3ScalingManifest {
+  schema: string;
+  tier: string;
+  training_flops: number;
+  protocol: string;
+  protocol_fingerprint: string;
+  record_fingerprint?: string;
+  seq_len: number;
+  head_dim: number;
+  budget_scope: string;
+  throughput_assumptions: Record<string, Record<'lower' | 'central' | 'higher', T3BudgetSpec>>;
+  cells: T3Cell[];
+}
+
+export interface ArenaCard {
+  schema: string;
+  id: string;
+  title: string;
+  tier: string;
+  status: string;
+  verification: string;
+  methodId: string;
+  runIds: string[];
+  modelHash: string;
+  protocolHash: string;
+  record_fingerprint?: string;
+  humanInvolvement: 'L0' | 'L1' | 'L2' | 'L3' | string;
+  humanInvolvementLevels: Record<string, string>;
+  researchers: Array<string | { name: string; role?: string }>;
+  llms: Array<string | { name: string; version?: string; role?: string }>;
+  frameworks: string[];
+  candidatesTrained: number;
+  formalAttempts: number;
+  gpuHours: number | null;
+  cpuHours: number | null;
+  selectionSignal: string;
+  internetUsed: boolean;
+  noveltySummary: string;
+  designCaveat: string;
+  artifacts: Record<string, string | null>;
+  verificationMetrics: {
+    flops_per_token: number;
+    params_total: number;
+    dev_bpb: number | null;
+  };
 }

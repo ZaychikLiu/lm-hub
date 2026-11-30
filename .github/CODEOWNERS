@@ -1,0 +1,9 @@
+# Protect immutable protocol, security, CI, and scaling contracts
+/lmhub/protocol/        @ZaychikLiu
+/lmhub/checks/          @ZaychikLiu
+/configs/scaling/t3.json @ZaychikLiu
+/results/runs/          @ZaychikLiu
+/evidence/              @ZaychikLiu
+/.github/               @ZaychikLiu
+/CITATION.cff           @ZaychikLiu
+/THIRD_PARTY_NOTICES.md @ZaychikLiu

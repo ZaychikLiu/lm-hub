@@ -261,6 +261,17 @@ class StandardAttentionMixer(nn.Module):
         cfg = self.config
         t, s = q.shape[-2], k.shape[-2]
         k, v = _expand_heads(k, self.n_heads), _expand_heads(v, self.n_heads)
+        standard = (self.mixer_type in {"mha", "gqa", "mqa"} and t == s
+                    and self.pe_type != "alibi" and self.inkling is None
+                    and not cfg.learnable_sink and not cfg.use_xsa
+                    and not cfg.use_softdelta and not cfg.use_diff_attn_v2
+                    and cfg.output_gate == "none" and cfg.logit_softcap == 0)
+        if cfg.backend not in {"reference", "reference_cpu", "eager"} and standard:
+            out = F.scaled_dot_product_attention(q, k, v,
+                dropout_p=cfg.dropout if self.training else 0.0, is_causal=True)
+            # Full score diagnostics would defeat the fused kernel's memory use.
+            self.last_telemetry = {}
+            return out.to(x.dtype)
         # Autocast must not silently downcast attention scores or gate cumsums.
         with torch.autocast(device_type=x.device.type, enabled=False):
             score_q = q[:, ::2] if self.query_heads != self.n_heads else q

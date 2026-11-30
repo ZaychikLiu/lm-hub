@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   AblationSuite,
   ConjectureLab,
@@ -15,30 +15,119 @@ interface AblationsViewProps {
   lang: Lang;
 }
 
-function summarizeMetricValue(v: unknown): string {
+const LABS_PER_PAGE = 8;
+
+function formatScalar(v: unknown): string {
   if (typeof v === 'number') {
     if (!Number.isFinite(v)) return '—';
-    if (Number.isInteger(v)) return String(v);
+    if (Number.isInteger(v)) return v.toLocaleString('en-US');
     return Math.abs(v) < 1e-3 && v !== 0 ? v.toExponential(2) : v.toFixed(4);
   }
   if (typeof v === 'boolean') return v ? 'true' : 'false';
-  if (typeof v === 'string') return v;
-  if (Array.isArray(v)) {
-    const nums = v.filter((x) => typeof x === 'number') as number[];
-    if (nums.length && nums.length === v.length) {
-      return `[${nums.slice(0, 3).map((x) => x.toFixed(3)).join(', ')}${nums.length > 3 ? '…' : ''}]`;
-    }
-    return `${v.length} items`;
-  }
-  if (v && typeof v === 'object') {
-    const entries = Object.entries(v as Record<string, unknown>);
-    const pairs = entries
-      .slice(0, 2)
-      .map(([k, val]) => `${k}: ${typeof val === 'number' ? val.toFixed(3) : String(val)}`);
-    return pairs.join(' · ') + (entries.length > 2 ? ' …' : '');
-  }
-  return '—';
+  if (v === null || v === undefined) return '—';
+  return String(v);
 }
+
+const Sparkline: React.FC<{ values: number[]; stroke?: string }> = ({
+  values,
+  stroke = 'var(--blue)',
+}) => {
+  const finite = values.filter(Number.isFinite);
+  if (finite.length < 2) {
+    return <span className="mono">{finite.map((x) => formatScalar(x)).join(', ') || '—'}</span>;
+  }
+  const w = 136;
+  const h = 34;
+  const lo = Math.min(...finite);
+  const hi = Math.max(...finite);
+  const span = Math.max(1e-9, hi - lo);
+  const pts = finite
+    .map((v, i) => {
+      const x = 4 + (i / (finite.length - 1)) * (w - 8);
+      const y = h - 5 - ((v - lo) / span) * (h - 10);
+      return `${x.toFixed(1)},${y.toFixed(1)}`;
+    })
+    .join(' ');
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+      <svg width={w} height={h} viewBox={`0 0 ${w} ${h}`} aria-hidden="true" style={{ flexShrink: 0 }}>
+        <polyline fill="none" stroke={stroke} strokeWidth={1.8} points={pts} />
+      </svg>
+      <span className="mono nowrap-num" style={{ fontSize: 11.5, color: 'var(--ink-soft)' }}>
+        {formatScalar(finite[0])} → {formatScalar(finite[finite.length - 1])} ({finite.length} pts)
+      </span>
+    </div>
+  );
+};
+
+/** Recursive formatter: guarantees ZERO literal "[object Object]" and ZERO float-CSV walls. */
+const MetricValueNode: React.FC<{ value: unknown; depth?: number }> = ({ value, depth = 0 }) => {
+  if (value === null || value === undefined || typeof value === 'number' || typeof value === 'boolean' || typeof value === 'string') {
+    return <span className="mono">{formatScalar(value)}</span>;
+  }
+
+  if (Array.isArray(value)) {
+    if (value.every((x) => typeof x === 'number')) {
+      const nums = value as number[];
+      if (nums.length >= 4) return <Sparkline values={nums} />;
+      return <span className="mono">[{nums.map((n) => formatScalar(n)).join(', ')}]</span>;
+    }
+    if (value.every((x) => Array.isArray(x) && (x as unknown[]).every((y) => typeof y === 'number'))) {
+      const flat = (value as number[][]).flat();
+      return (
+        <span className="mono">
+          {value.length}×{(value[0] as number[])?.length ?? 0} matrix ({formatScalar(Math.min(...flat))}..{formatScalar(Math.max(...flat))})
+        </span>
+      );
+    }
+    if (value.every((x) => typeof x === 'string' || typeof x === 'number')) {
+      return <span className="mono">{value.map((x) => String(x)).join(' · ')}</span>;
+    }
+    if (value.length > 0 && value.every((x) => x && typeof x === 'object' && !Array.isArray(x))) {
+      const rows = value as Array<Record<string, unknown>>;
+      const cols = Object.keys(rows[0]).slice(0, 4);
+      return (
+        <div className="lab-subpills">
+          {rows.slice(0, 4).map((r, i) => (
+            <span key={i} className="lab-subpill mono">
+              {cols.map((c) => `${c}=${formatScalar(r[c])}`).join(' ')}
+            </span>
+          ))}
+          {rows.length > 4 && <span className="lab-subpill">+{rows.length - 4} more</span>}
+        </div>
+      );
+    }
+    return <span className="mono">{value.length} items</span>;
+  }
+
+  if (typeof value === 'object') {
+    const entries = Object.entries(value as Record<string, unknown>);
+    if (!entries.length) return <span className="mono">{'{}'}</span>;
+    if (depth >= 2) {
+      return (
+        <div className="lab-subpills">
+          {entries.map(([k, v]) => (
+            <span key={k} className="lab-subpill mono">
+              {k}: <MetricValueNode value={v} depth={depth + 1} />
+            </span>
+          ))}
+        </div>
+      );
+    }
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+        {entries.map(([k, v]) => (
+          <div key={k} style={{ fontSize: 12, display: 'flex', flexWrap: 'wrap', gap: '4px 8px', alignItems: 'baseline' }}>
+            <span className="mono" style={{ color: 'var(--muted)' }}>{k}:</span>
+            <MetricValueNode value={v} depth={depth + 1} />
+          </div>
+        ))}
+      </div>
+    );
+  }
+
+  return <span className="mono">{String(value)}</span>;
+};
 
 export const AblationsView: React.FC<AblationsViewProps> = ({
   suitesInput,
@@ -57,6 +146,23 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
 
   const [selectedSuiteId, setSelectedSuiteId] = useState<string>(suites[0]?.suite ?? '');
   const [labCategory, setLabCategory] = useState<string>('all');
+  const [labSearch, setLabSearch] = useState('');
+  const [labPage, setLabPage] = useState(0);
+  const [armSort, setArmSort] = useState<'default' | 'val_bpb' | 'mqar_acc'>('default');
+  const [hoverArm, setHoverArm] = useState<string | null>(null);
+
+  const barWrapRef = useRef<HTMLDivElement>(null);
+  const [barWidth, setBarWidth] = useState(740);
+
+  useEffect(() => {
+    const el = barWrapRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const obs = new ResizeObserver(([entry]) => {
+      if (entry) setBarWidth(Math.max(300, Math.round(entry.contentRect.width)));
+    });
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, []);
 
   const activeSuite = suites.find((s) => s.suite === selectedSuiteId) ?? suites[0];
 
@@ -65,22 +171,43 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
     [labs],
   );
 
-  const filteredLabs = useMemo(
-    () => (labCategory === 'all' ? labs : labs.filter((l) => l.category === labCategory)),
-    [labs, labCategory],
-  );
+  const filteredLabs = useMemo(() => {
+    const q = labSearch.trim().toLowerCase();
+    return labs.filter((l) => {
+      if (labCategory !== 'all' && l.category !== labCategory) return false;
+      if (!q) return true;
+      return (
+        l.id.toLowerCase().includes(q) ||
+        l.title.toLowerCase().includes(q) ||
+        l.hypothesis.toLowerCase().includes(q) ||
+        l.verdict.toLowerCase().includes(q)
+      );
+    });
+  }, [labs, labCategory, labSearch]);
 
-  const arms = activeSuite?.results ?? [];
+  const labPageCount = Math.max(1, Math.ceil(filteredLabs.length / LABS_PER_PAGE));
+  const safeLabPage = Math.min(labPage, labPageCount - 1);
+  const visibleLabs = filteredLabs.slice(safeLabPage * LABS_PER_PAGE, (safeLabPage + 1) * LABS_PER_PAGE);
+
+  const rawArms = activeSuite?.results ?? [];
+  const arms = useMemo(() => {
+    if (armSort === 'default') return rawArms;
+    return [...rawArms].sort((a, b) =>
+      armSort === 'val_bpb' ? a.val_bpb - b.val_bpb : b.mqar_acc - a.mqar_acc,
+    );
+  }, [rawArms, armSort]);
+
   const minDelta = Math.min(0, ...arms.map((a) => a.delta_val_bpb ?? 0));
   const maxDelta = Math.max(0, ...arms.map((a) => a.delta_val_bpb ?? 0));
   const maxSpan = Math.max(0.005, maxDelta - minDelta);
 
-  const svgW = 760;
+  const svgW = Math.max(320, barWidth);
+  const narrow = svgW < 540;
   const rowH = 30;
-  const svgH = Math.max(120, 42 + arms.length * rowH);
-  const padL = 172;
-  const padR = 76;
-  const plotW = svgW - padL - padR;
+  const svgH = Math.max(120, 44 + arms.length * rowH);
+  const padL = narrow ? 118 : 176;
+  const padR = narrow ? 62 : 78;
+  const plotW = Math.max(60, svgW - padL - padR);
   const zeroX = padL + (Math.abs(minDelta) / maxSpan) * plotW;
 
   const contrasts = useMemo<Array<Record<string, unknown>>>(() => {
@@ -92,6 +219,23 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
       ...(typeof value === 'object' && value !== null ? (value as Record<string, unknown>) : { value }),
     }));
   }, [activeSuite]);
+
+  const hoveredArmObj = hoverArm ? arms.find((a) => a.arm === hoverArm) : null;
+
+  // Render DLM multi-epoch curves cleanly if shaped as Record<string, DlmCurveSeries>
+  const dlmChartData = useMemo(() => {
+    const raw = verticalTracks.dlm_multiepoch?.curves;
+    if (!raw || Array.isArray(raw)) return [];
+    return Object.entries(raw).map(([name, obj], idx) => {
+      const series = Array.isArray(obj?.val_loss)
+        ? obj.val_loss
+        : Array.isArray(obj?.train_loss)
+          ? obj.train_loss
+          : [];
+      const colors = ['var(--ink-soft)', 'var(--blue)', 'var(--purple)', 'var(--sage)'];
+      return { name, values: series, color: colors[idx % colors.length] };
+    });
+  }, [verticalTracks.dlm_multiepoch]);
 
   return (
     <section className="section-block">
@@ -108,9 +252,22 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
 
       {/* 1. Ablation Suites */}
       <div style={{ marginBottom: 24 }}>
-        <h2 style={{ margin: '0 0 10px', fontSize: 17, fontWeight: 600, color: 'var(--ink-strong)' }}>
-          {t(lang, 'suitesHeading')}
-        </h2>
+        <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginBottom: 10 }}>
+          <h2 style={{ margin: 0, fontSize: 17, fontWeight: 650, color: 'var(--ink-strong)' }}>
+            {t(lang, 'suitesHeading')}
+          </h2>
+          <div className="seg-group" role="group" aria-label="Sort ablation arms">
+            <button type="button" className={`seg-btn ${armSort === 'default' ? 'active' : ''}`} onClick={() => setArmSort('default')}>
+              Order
+            </button>
+            <button type="button" className={`seg-btn ${armSort === 'val_bpb' ? 'active' : ''}`} onClick={() => setArmSort('val_bpb')}>
+              {t(lang, 'valBpb')}
+            </button>
+            <button type="button" className={`seg-btn ${armSort === 'mqar_acc' ? 'active' : ''}`} onClick={() => setArmSort('mqar_acc')}>
+              {t(lang, 'mqarAcc')}
+            </button>
+          </div>
+        </div>
 
         <div className="chip-list" role="tablist" aria-label="Ablation suites">
           {suites.map((s) => (
@@ -128,7 +285,7 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
         </div>
 
         {activeSuite && (
-          <div className="card">
+          <div className="card" ref={barWrapRef}>
             <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: 12, marginBottom: 14 }}>
               <div>
                 <h3 style={{ margin: '0 0 4px', fontSize: 17, color: 'var(--ink-strong)' }}>
@@ -144,69 +301,88 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
               </div>
             </div>
 
-            <svg viewBox={`0 0 ${svgW} ${svgH}`} style={{ width: '100%', height: 'auto', display: 'block', marginBottom: 14 }}>
-              <line x1={zeroX} y1={18} x2={zeroX} y2={svgH - 12} stroke="var(--line-strong)" />
-              {zeroX > padL + 70 && (
-                <text x={zeroX - 6} y={13} textAnchor="end" fontSize={12} fill="var(--sage)">
-                  {t(lang, 'betterBpb')}
-                </text>
-              )}
-              {zeroX < svgW - padR - 70 && (
-                <text x={zeroX + 6} y={13} textAnchor="start" fontSize={12} fill="var(--rose)">
-                  {t(lang, 'worseBpb')}
-                </text>
-              )}
+            <div className="plot-shell">
+              <svg
+                viewBox={`0 0 ${svgW} ${svgH}`}
+                style={{ width: '100%', height: 'auto', display: 'block', marginBottom: 14 }}
+                onMouseLeave={() => setHoverArm(null)}
+              >
+                <line x1={zeroX} y1={18} x2={zeroX} y2={svgH - 12} stroke="var(--line-strong)" />
+                {zeroX > padL + 70 && (
+                  <text x={zeroX - 6} y={13} textAnchor="end" fontSize={11.5} fill="var(--sage)">
+                    {t(lang, 'betterBpb')}
+                  </text>
+                )}
+                {zeroX < svgW - padR - 70 && (
+                  <text x={zeroX + 6} y={13} textAnchor="start" fontSize={11.5} fill="var(--rose)">
+                    {t(lang, 'worseBpb')}
+                  </text>
+                )}
 
-              {arms.map((arm, idx) => {
-                const y = 26 + idx * rowH;
-                const d = arm.delta_val_bpb ?? 0;
-                const barW = Math.abs(d / maxSpan) * plotW;
-                const bx = d < 0 ? zeroX - barW : zeroX;
-                const isAnchor = arm.arm === activeSuite.anchor_arm;
-                const barColor = isAnchor ? 'var(--muted)' : d <= 0 ? 'var(--sage)' : 'var(--rose)';
-                return (
-                  <g key={arm.arm}>
-                    <text
-                      x={padL - 10}
-                      y={y + 14}
-                      textAnchor="end"
-                      fontSize={12}
-                      fontWeight={isAnchor ? 700 : 500}
-                      fill="var(--ink-strong)"
-                    >
-                      {arm.arm.length > 24 ? `${arm.arm.slice(0, 22)}…` : arm.arm}
-                    </text>
-                    <rect
-                      x={bx}
-                      y={y + 3}
-                      width={Math.max(2, barW)}
-                      height={14}
-                      rx={4}
-                      fill={barColor}
-                      opacity={0.86}
-                    />
-                    <text
-                      x={svgW - 8}
-                      y={y + 14}
-                      textAnchor="end"
-                      fontSize={12}
-                      className="mono"
-                      fill="var(--ink-soft)"
-                    >
-                      {fmtSigned(d, 4)}
-                    </text>
-                  </g>
-                );
-              })}
-            </svg>
+                {arms.map((arm, idx) => {
+                  const y = 26 + idx * rowH;
+                  const d = arm.delta_val_bpb ?? 0;
+                  const barW = Math.abs(d / maxSpan) * plotW;
+                  const bx = d < 0 ? zeroX - barW : zeroX;
+                  const isAnchor = arm.arm === activeSuite.anchor_arm;
+                  const barColor = isAnchor ? 'var(--muted)' : d <= 0 ? 'var(--sage)' : 'var(--rose)';
+                  return (
+                    <g key={arm.arm} onMouseEnter={() => setHoverArm(arm.arm)} style={{ cursor: 'pointer' }}>
+                      <text
+                        x={padL - 8}
+                        y={y + 14}
+                        textAnchor="end"
+                        fontSize={narrow ? 10.5 : 12}
+                        fontWeight={isAnchor ? 700 : 500}
+                        fill="var(--ink-strong)"
+                      >
+                        {arm.arm.length > (narrow ? 16 : 24) ? `${arm.arm.slice(0, narrow ? 14 : 22)}…` : arm.arm}
+                      </text>
+                      <rect
+                        x={bx}
+                        y={y + 3}
+                        width={Math.max(2, barW)}
+                        height={14}
+                        rx={4}
+                        fill={barColor}
+                        opacity={hoverArm && hoverArm !== arm.arm ? 0.45 : 0.88}
+                      />
+                      <text
+                        x={svgW - 6}
+                        y={y + 14}
+                        textAnchor="end"
+                        fontSize={narrow ? 10.5 : 12}
+                        className="mono"
+                        fill="var(--ink-soft)"
+                      >
+                        {fmtSigned(d, 4)}
+                      </text>
+                    </g>
+                  );
+                })}
+              </svg>
 
-            {/* Full Single-Factor Contrasts with arm vs reference_arm */}
+              {hoveredArmObj && (
+                <div className="plot-tooltip">
+                  <div className="mono" style={{ fontWeight: 650, color: 'var(--ink-strong)' }}>{hoveredArmObj.arm}</div>
+                  <div className="plot-tooltip-row">
+                    <span>{t(lang, 'valBpb')}</span>
+                    <strong className="mono">{fmtNum(hoveredArmObj.val_bpb, 4)} ({fmtSigned(hoveredArmObj.delta_val_bpb, 4)})</strong>
+                  </div>
+                  <div className="plot-tooltip-row">
+                    <span>{t(lang, 'mqarAcc')}</span>
+                    <strong className="mono">{fmtPct(hoveredArmObj.mqar_acc, 1)}</strong>
+                  </div>
+                </div>
+              )}
+            </div>
+
             {contrasts.length > 0 && (
               <div
                 className="card"
                 style={{ padding: 14, marginBottom: 14, background: 'var(--surface-tint)' }}
               >
-                <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--ink-strong)', marginBottom: 8 }}>
+                <div style={{ fontSize: 13, fontWeight: 650, color: 'var(--ink-strong)', marginBottom: 8 }}>
                   {t(lang, 'contrastsHeading')} ({contrasts.length})
                 </div>
                 <div className="three-col">
@@ -267,79 +443,150 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
         )}
       </div>
 
-      {/* 2. Verification Labs (24 Labs) */}
+      {/* 2. Verification Labs (24 Labs, Recursive Object/Sparkline Renderers + Pagination) */}
       <div style={{ marginBottom: 24 }}>
         <div className="section-head" style={{ marginBottom: 12 }}>
-          <h2 style={{ margin: 0, fontSize: 17, fontWeight: 600, color: 'var(--ink-strong)' }}>
-            {t(lang, 'labsHeading')}
-          </h2>
-          <div className="seg-group" role="tablist" aria-label="Verification lab categories">
-            {categories.map((cat) => (
-              <button
-                key={cat}
-                type="button"
-                role="tab"
-                aria-selected={labCategory === cat}
-                className={`seg-btn ${labCategory === cat ? 'active' : ''}`}
-                onClick={() => setLabCategory(cat)}
-              >
-                {cat === 'all' ? t(lang, 'categoryAll') : cat}
-              </button>
-            ))}
+          <div>
+            <h2 style={{ margin: 0, fontSize: 17, fontWeight: 650, color: 'var(--ink-strong)' }}>
+              {t(lang, 'labsHeading')}
+            </h2>
           </div>
+          <input
+            type="search"
+            className="search-input"
+            placeholder={lang === 'zh' ? '筛选验证实验室（如 rope, fp4, muon）...' : 'Filter 24 labs (e.g. rope, fp4, muon)...'}
+            value={labSearch}
+            onChange={(e) => {
+              setLabSearch(e.target.value);
+              setLabPage(0);
+            }}
+          />
         </div>
 
-        <div className="two-col">
-          {filteredLabs.map((lab) => {
-            const verdictLower = String(lab.verdict).toLowerCase();
-            const isOk =
-              verdictLower.includes('confirm') ||
-              verdictLower.includes('support') ||
-              verdictLower.includes('pass') ||
-              verdictLower.includes('verified');
-            const metricEntries = Object.entries(lab.metrics ?? {}).slice(0, 4);
-            return (
-              <article key={lab.id} className="card">
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10, marginBottom: 8 }}>
-                  <div>
-                    <span className="status-badge info" style={{ marginBottom: 6 }}>
-                      {lab.category}
-                    </span>
-                    <h3 style={{ margin: 0, fontSize: 15, color: 'var(--ink-strong)' }}>
-                      {lab.title}
-                    </h3>
-                  </div>
-                  <span className={`status-badge ${isOk ? 'ok' : 'warn'}`}>
-                    {String(lab.verdict).slice(0, 26)}
-                  </span>
-                </div>
+        <div className="chip-list" role="tablist" aria-label="Verification lab categories">
+          {categories.map((cat) => (
+            <button
+              key={cat}
+              type="button"
+              role="tab"
+              aria-selected={labCategory === cat}
+              className={`suite-chip ${labCategory === cat ? 'active' : ''}`}
+              onClick={() => {
+                setLabCategory(cat);
+                setLabPage(0);
+              }}
+            >
+              {cat === 'all' ? t(lang, 'categoryAll') : cat}
+            </button>
+          ))}
+        </div>
 
-                <div style={{ fontSize: 13, color: 'var(--ink)', marginBottom: 6 }}>
-                  <strong>{t(lang, 'hypothesisWord')}:</strong> {lab.hypothesis}
-                </div>
-                <div style={{ fontSize: 12.5, color: 'var(--ink-soft)', marginBottom: 6 }}>
-                  <strong>{t(lang, 'controlsWord')}:</strong> {lab.controls}
-                </div>
-                <div style={{ fontSize: 12.5, color: 'var(--muted)', marginBottom: 10 }}>
-                  <strong>{t(lang, 'caveatWord')}:</strong> {lab.caveat}
-                </div>
-
-                {metricEntries.length > 0 && (
-                  <div className="kv-grid">
-                    {metricEntries.map(([k, v]) => (
-                      <div key={k} className="kv-item">
-                        <span>{k}</span>
-                        <strong className="mono" style={{ fontSize: 12.5 }}>
-                          {summarizeMetricValue(v)}
-                        </strong>
+        {visibleLabs.length === 0 ? (
+          <div className="empty-state">
+            <p>{t(lang, 'noResults')}</p>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => {
+                setLabCategory('all');
+                setLabSearch('');
+                setLabPage(0);
+              }}
+            >
+              {t(lang, 'resetFilter')}
+            </button>
+          </div>
+        ) : (
+          <>
+            <div className="two-col">
+              {visibleLabs.map((lab) => {
+                const verdictStr = String(lab.verdict);
+                const verdictLower = verdictStr.toLowerCase();
+                const isOk =
+                  verdictLower.includes('confirm') ||
+                  verdictLower.includes('support') ||
+                  verdictLower.includes('pass') ||
+                  verdictLower.includes('verified') ||
+                  verdictLower.includes('demonstrated');
+                const metricEntries = Object.entries(lab.metrics ?? {});
+                return (
+                  <article key={lab.id} className="card">
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10, marginBottom: 8, flexWrap: 'wrap' }}>
+                      <div>
+                        <span className="status-badge info" style={{ marginBottom: 6 }}>
+                          {lab.category} · <span className="mono">{lab.id}</span>
+                        </span>
+                        <h3 style={{ margin: 0, fontSize: 15, color: 'var(--ink-strong)' }}>
+                          {lab.title}
+                        </h3>
                       </div>
-                    ))}
-                  </div>
-                )}
-              </article>
-            );
-          })}
-        </div>
+                      <span className={`status-badge ${isOk ? 'ok' : 'info'}`} style={{ whiteSpace: 'normal', textAlign: 'left' }}>
+                        {verdictStr}
+                      </span>
+                    </div>
+
+                    <div style={{ fontSize: 13, color: 'var(--ink)', marginBottom: 6 }}>
+                      <strong>{t(lang, 'hypothesisWord')}:</strong> {lab.hypothesis}
+                    </div>
+                    <div style={{ fontSize: 12.5, color: 'var(--ink-soft)', marginBottom: 6 }}>
+                      <strong>{t(lang, 'controlsWord')}:</strong> {lab.controls}
+                    </div>
+                    <div style={{ fontSize: 12.5, color: 'var(--muted)', marginBottom: 10 }}>
+                      <strong>{t(lang, 'caveatWord')}:</strong> {lab.caveat}
+                    </div>
+
+                    {metricEntries.length > 0 && (
+                      <div style={{ display: 'grid', gap: 8 }}>
+                        {metricEntries.map(([k, v]) => (
+                          <div key={k} className="lab-metric-card">
+                            <div className="lab-metric-label">{k}</div>
+                            <MetricValueNode value={v} />
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
+            </div>
+
+            {labPageCount > 1 && (
+              <div className="pagination-bar">
+                <span>
+                  {t(lang, 'pageWord')} {safeLabPage + 1} / {labPageCount} · {filteredLabs.length} labs
+                </span>
+                <div className="page-nums">
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={safeLabPage === 0}
+                    onClick={() => setLabPage((p) => Math.max(0, p - 1))}
+                  >
+                    {t(lang, 'prevPage')}
+                  </button>
+                  {Array.from({ length: labPageCount }, (_, idx) => (
+                    <button
+                      key={idx}
+                      type="button"
+                      className={`page-num-btn ${safeLabPage === idx ? 'active' : ''}`}
+                      onClick={() => setLabPage(idx)}
+                    >
+                      {idx + 1}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    disabled={safeLabPage >= labPageCount - 1}
+                    onClick={() => setLabPage((p) => Math.min(labPageCount - 1, p + 1))}
+                  >
+                    {t(lang, 'nextPage')}
+                  </button>
+                </div>
+              </div>
+            )}
+          </>
+        )}
       </div>
 
       {/* 3. Vertical Tracks */}
@@ -359,7 +606,44 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
               <p style={{ fontSize: 13, color: 'var(--ink-soft)', margin: '6px 0' }}>
                 {verticalTracks.dlm_multiepoch.interpretation}
               </p>
-              <div className="mono" style={{ fontSize: 12.5, color: 'var(--muted)' }}>
+              {dlmChartData.length > 0 && (() => {
+                const allVals = dlmChartData.flatMap((s) => s.values).filter(Number.isFinite);
+                if (!allVals.length) return null;
+                const lo = Math.min(...allVals);
+                const hi = Math.max(...allVals);
+                const span = Math.max(1e-6, hi - lo);
+                const cw = 360;
+                const ch = 120;
+                return (
+                  <div style={{ marginTop: 8 }}>
+                    <svg viewBox={`0 0 ${cw} ${ch}`} style={{ width: '100%', height: 'auto', display: 'block' }}>
+                      <line x1={32} y1={ch - 20} x2={cw - 10} y2={ch - 20} stroke="var(--line)" />
+                      <line x1={32} y1={10} x2={32} y2={ch - 20} stroke="var(--line)" />
+                      {dlmChartData.map((s) => {
+                        const d = s.values
+                          .map((v, i) => {
+                            const x = 32 + (i / Math.max(1, s.values.length - 1)) * (cw - 44);
+                            const y = ch - 20 - ((v - lo) / span) * (ch - 32);
+                            return `${i === 0 ? 'M' : 'L'} ${x.toFixed(1)} ${y.toFixed(1)}`;
+                          })
+                          .join(' ');
+                        return <path key={s.name} d={d} fill="none" stroke={s.color} strokeWidth={2} />;
+                      })}
+                      <text x={28} y={16} textAnchor="end" fontSize={10} fill="var(--muted)">{hi.toFixed(2)}</text>
+                      <text x={28} y={ch - 20} textAnchor="end" fontSize={10} fill="var(--muted)">{lo.toFixed(2)}</text>
+                    </svg>
+                    <div className="constellation-legend" style={{ marginTop: 4 }}>
+                      {dlmChartData.map((s) => (
+                        <span key={s.name} className="legend-dot">
+                          <i style={{ background: s.color }} />
+                          <span className="mono">{s.name}</span>
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
+              <div className="mono" style={{ fontSize: 12, color: 'var(--muted)', marginTop: 8 }}>
                 {t(lang, 'epochsLabel')}: {verticalTracks.dlm_multiepoch.epochs} · {t(lang, 'stepsPerEpochLabel')}:{' '}
                 {verticalTracks.dlm_multiepoch.steps_per_epoch}
               </div>
@@ -372,7 +656,7 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
               <p style={{ fontSize: 13, color: 'var(--ink-soft)', margin: '6px 0' }}>
                 {verticalTracks.gym_demo.note}
               </p>
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 10 }}>
                 <span className={`status-badge ${verticalTracks.gym_demo.smoke_passed ? 'ok' : 'warn'}`}>
                   {t(lang, 'smokeLabel')}: {verticalTracks.gym_demo.status}
                 </span>
@@ -380,6 +664,7 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
                   {t(lang, 'hmacLabel')}: {String(verticalTracks.gym_demo.evidence_verified)}
                 </span>
               </div>
+              <MetricValueNode value={verticalTracks.gym_demo.budget_after} />
             </div>
           </div>
 

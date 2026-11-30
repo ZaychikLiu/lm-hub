@@ -15,6 +15,7 @@ import torch
 
 from lmhub.models.registry import PRESET_META, get_preset
 from lmhub.protocol.compute import audit_model_cost
+from lmhub.optim.optimizers import SUPPORTED_OPTIMIZERS
 
 # Ordered design principles, not historical dates or community votes.
 DESIGN_TIMELINE = [
@@ -157,7 +158,7 @@ def _research_landscape() -> dict[str, Any]:
     plugins = discover_plugins()
     return {"title": "LM Hub Architecture & Systems Research Atlas",
             "preset_count": len(PRESET_META), "plugin_count": len(plugins),
-            "mixer_count": len(get_args(MixerType)), "optimizer_count": 17,
+            "mixer_count": len(get_args(MixerType)), "optimizer_count": len(SUPPORTED_OPTIMIZERS),
             "ablation_suite_count": len(ABLATION_SUITES), "conjecture_lab_count": len(CONJECTURE_LABS),
             "rule_count": len(ENGINEERING_RULES), "domain_count": len(domains), "domains": domains}
 
@@ -182,7 +183,7 @@ def _compact_benchmark(value: Any, *, root: bool = True) -> Any:
                 item = {field: item[field] for field in _CONFIG_FIELDS if field in item}
             elif key == "cost_audit":
                 item = {field: item[field] for field in _COST_FIELDS if field in item}
-            elif key == "calibration":
+            elif key == "calibration" and isinstance(item, dict):
                 item = {field: item[field] for field in
                         ("matched", "rel_error", "adjusted_field", "calibrated_width", "evaluations")
                         if field in item}
@@ -278,6 +279,9 @@ def export_observatory_data(output_dir: str | Path = "website/src/data", fast: b
     from .conjectures import run_all_conjectures
 
     benchmark = run_full_benchmark(fast=fast)
+    benchmark = {name: benchmark[name] for name in ("isoflop", "scaling", "mup", "parity", "optimizers", "systems")}
+    for section in ("isoflop", "scaling", "mup"):
+        benchmark[section] = {**benchmark[section], "tier": "T0"}
     benchmark["ablations"] = run_all_ablation_suites(fast=fast)
     benchmark["conjectures"] = run_all_conjectures(fast=fast)
     benchmark["vertical_tracks"] = run_vertical_tracks(fast=fast)
@@ -292,4 +296,17 @@ def export_observatory_data(output_dir: str | Path = "website/src/data", fast: b
     paths = (directory / "benchmark_data.json", directory / "research_atlas.json")
     for path, document in zip(paths, documents):
         path.write_text(document, encoding="utf-8")
+    repo_root = Path(__file__).resolve().parents[2]
+    t3_path = repo_root / "configs/scaling/t3.json"
+    if t3_path.is_file():
+        t3_doc = json.dumps(_sanitize(json.loads(t3_path.read_text(encoding="utf-8"))), ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
+        if "/Users/" in t3_doc:
+            raise ValueError("Local user path in t3 export")
+        (directory / "t3_scaling.json").write_text(t3_doc, encoding="utf-8")
+    arena_files = sorted((repo_root / "results/arena").glob("*.json")) if (repo_root / "results/arena").is_dir() else []
+    arena_cards = [_sanitize(json.loads(p.read_text(encoding="utf-8"))) for p in arena_files]
+    arena_doc = json.dumps(arena_cards, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
+    if "/Users/" in arena_doc:
+        raise ValueError("Local user path in arena export")
+    (directory / "arena_cards.json").write_text(arena_doc, encoding="utf-8")
     return paths

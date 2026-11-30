@@ -1,0 +1,26 @@
+name: Claim a T3 Scaling Cell
+description: Preregister intent to run a 10^20-FLOPs T3 scaling cell (2K context) before launching cluster compute.
+title: "[Scaling] "
+labels: ["scaling"]
+body:
+  - type: input
+    id: cell_id
+    attributes:
+      label: T3 Cell ID (from configs/scaling/t3.json)
+      placeholder: "e.g. dense-T3-L16 or kda-dsa-T3-L20"
+    validations:
+      required: true
+  - type: input
+    id: protocol
+    attributes:
+      label: Protocol Identifier
+      value: "nextt-scale-2k-v1"
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Planned Training Setup & Checksum Verification
+      description: Confirm pinned dataset/tokenizer manifests, hardware tier, and planned resume checkpoints (do not include private hostnames or local paths).
+    validations:
+      required: true

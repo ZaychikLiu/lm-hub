@@ -1,25 +1,19 @@
-# LM Hub Documentation
+# LM Hub Documentation Site
 
-LM Hub is an open, modular framework and compute-matched observatory for comparing sequence mixers, positional encodings, residual highways, normalization strategies, sparse MoE routing, looped recurrence, optimizers, scaling laws, and serving ceilings under one shared protocol.
+Bilingual English and Simplified Chinese documentation built with [Astro Starlight](https://starlight.astro.build/) and deployed under `/lm-hub/docs/`.
 
-## Documentation Map
+## Commands
 
-| Section | Guide | What It Covers |
-|---|---|---|
-| **Getting Started** | [Quick Start](getting-started/quick-start.md) | Installation, pytest checks, CLI inspection, and observatory export |
-| **Protocol** | [Protocol Overview](protocol/overview.md) | IsoFLOP admission rules, baselines, and benchmark fairness guarantees |
-| **Protocol** | [Compute Calibration & Audits](protocol/compute.md) | Exact FLOPs hooks, 1%/2% admission tolerances, and parameter accounting |
-| **Methods** | [Model Zoo (129 Presets)](methods/zoo.md) | Complete taxonomy across 10 architecture families and 12 domains |
-| **Methods** | [Drop-in Plugins](methods/plugins.md) | `PLUGIN_CLASS` contract and the 8 reference plugins |
-| **Experiments** | [Controlled Ablations (10 Suites)](experiments/ablations.md) | Triple-aligned ablation matrices including `AttnRes 2x2x2` |
-| **Experiments** | [Verification Labs (24 Labs)](experiments/verification-labs.md) | Controlled hypothesis tests across numerics, optimizers, MoE, DLM & RLVR |
-| **Systems** | [Roofline, KV Wall & Parallelism](systems/roofline-and-parallelism.md) | Prefill/decode crossovers, HBM ceilings, speculative decoding & 3D+ sharding |
-| **Guides** | [Engineering Playbook (31 Rules)](guides/engineering-playbook.md) | Seven design principles and 31 verified stability/systems rules |
-| **Arena** | [Signed Research Gym](arena/gym.md) | Budget-enforced autonomous agent experiments with HMAC receipts |
+```bash
+# Regenerate auto-synced tables, 129-preset zoo, 24 labs, 31 rules & SVG charts
+python3 docs/scripts/generate.py
+python3 docs/scripts/generate.py --check
 
-## Key Visuals
+# Build static Starlight documentation site (output: docs/dist/)
+cd docs
+npm ci
+DOCS_BASE=/lm-hub/docs/ OBSERVATORY_URL=/lm-hub/ npm run build
+```
 
-- [System Overview Banner](../assets/banner.svg)
-- [Five-Axis Modular Diagram](../assets/five_axis_architecture.svg)
-- [Sequence Mixer Taxonomy](../assets/mixer_taxonomy.svg)
-- [Residual Highways & Optimizers](../assets/residual_and_optim.svg)
+- English sources live under `src/content/docs/`; Simplified Chinese counterparts live at identical paths under `src/content/docs/zh-cn/`.
+- `docs/scripts/generate.py --check` enforces 1:1 EN ↔ `zh-cn/` route parity and zero drift across generated docs, SVG charts, and `README*.md` summary tables.

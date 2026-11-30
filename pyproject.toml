@@ -4,20 +4,30 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lmhub"
-version = "0.1.0"
+version = "0.2.0"
 description = "Full-stack modular LLM architecture, optimization, ablation, scaling, and ML systems benchmark observatory."
 readme = "README.md"
 license = { text = "MIT" }
-requires-python = ">=3.10"
+requires-python = ">=3.10,<3.14"
 dependencies = [
     "torch>=2.2.0",
     "numpy>=1.24.0",
 ]
 
+[project.urls]
+Homepage = "https://zaychikliu.github.io/lm-hub/"
+Repository = "https://github.com/ZaychikLiu/lm-hub"
+Documentation = "https://github.com/ZaychikLiu/lm-hub/tree/main/docs"
+Issues = "https://github.com/ZaychikLiu/lm-hub/issues"
+
 [project.optional-dependencies]
-dev = [
-    "pytest>=8.0.0",
-]
+cpu = ["torch>=2.2.0"]
+gpu = ["torch>=2.6.0", "triton>=3.0; platform_system == 'Linux'"]
+distributed = ["torch>=2.6.0", "accelerate>=1.0"]
+tpu = ["torch-xla>=2.6; platform_system == 'Linux'"]
+data = ["pyarrow>=15.0", "datasets>=2.18"]
+tracking = ["wandb>=0.16"]
+dev = ["pytest>=8.0", "pytest-xdist>=3.5"]
 
 [project.scripts]
 lmhub = "lmhub.cli:main"
@@ -28,3 +38,5 @@ include = ["lmhub*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = ["slow: longer integration tests", "gpu: requires CUDA", "tpu: requires TPU runtime"]
+norecursedirs = [".agent-work", "local", "scratch", "website", "docs", "node_modules", ".venv"]

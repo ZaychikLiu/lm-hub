@@ -49,6 +49,7 @@ class ShardDataset(IterableDataset):
         self.binary_dtype, self.chunk_size = dtypes[binary_dtype], chunk_size
         self.text_key, self.tokens_key = text_key, tokens_key
         self.rank, self.world_size = rank, world_size
+        self._cursor = 0
 
     def _record(self, record):
         if not isinstance(record, Mapping):
@@ -63,7 +64,59 @@ class ShardDataset(IterableDataset):
             raise ValueError(f"Record requires string {self.text_key!r} or list {self.tokens_key!r}")
         return self.tokenizer.encode(text)
 
+    def _stream_identity(self):
+        digest = hashlib.sha256()
+        for path in self.shards:
+            content = hashlib.sha256()
+            with path.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    content.update(chunk)
+            digest.update(content.digest())
+        return {"shards_hash": digest.hexdigest(), "rank": self.rank,
+                "world_size": self.world_size, "binary_dtype": self.binary_dtype,
+                "chunk_size": self.chunk_size, "text_key": self.text_key,
+                "tokens_key": self.tokens_key,
+                "tokenizer_hash": getattr(self.tokenizer, "fingerprint", None)}
+
+    def state_dict(self):
+        """Persist the next document for a single-process iterator.
+
+        Checkpointable consumers must use num_workers=0; worker-local cursors
+        cannot represent prefetched records owned by a parent DataLoader.
+        """
+        from torch.utils.data import get_worker_info
+        if get_worker_info() is not None:
+            raise RuntimeError("Checkpoint cursors require num_workers=0")
+        return {"version": 1, "cursor": self._cursor, **self._stream_identity()}
+
+    def load_state_dict(self, state):
+        if state.get("version") != 1 or any(state.get(k) != v for k, v in self._stream_identity().items()):
+            raise ValueError("Incompatible shard stream state")
+        cursor = state.get("cursor")
+        if isinstance(cursor, bool) or not isinstance(cursor, int) or cursor < 0:
+            raise ValueError("Invalid shard stream cursor")
+        self._cursor = cursor
+
     def __iter__(self):
+        from torch.utils.data import get_worker_info
+        if get_worker_info() is not None:
+            if self._cursor:
+                raise RuntimeError("Checkpoint cursors require num_workers=0")
+            yield from self._records()
+            return
+        start = self._cursor
+        count = 0
+        for index, record in enumerate(self._records()):
+            count = index + 1
+            if index < start:
+                continue
+            self._cursor = index + 1
+            yield record
+        if start > count:
+            raise ValueError("Shard stream cursor exceeds available records")
+        self._cursor = 0
+
+    def _records(self):
         import json
         # torch is a core dependency, but avoid loading it just to import data.
         from torch.utils.data import get_worker_info
@@ -174,6 +227,7 @@ class SplitManager:
             self._manifests[name] = tuple(sorted((Path(p).resolve() for p in paths), key=str))
             if not self._manifests[name]:
                 raise ValueError(f"Empty {name} manifest")
+        self._digest_cache = {}
         self.validate()
 
     def validate(self):
@@ -183,12 +237,20 @@ class SplitManager:
                 stat = path.stat()
                 if not path.is_file():
                     raise ValueError("Shard must be a file")
-                digest = hashlib.sha256()
-                with path.open("rb") as stream:
-                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                        digest.update(chunk)
+                signature = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+                cached = self._digest_cache.get(path)
+                if cached is None or cached[0] != signature:
+                    digest = hashlib.sha256()
+                    with path.open("rb") as stream:
+                        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                            digest.update(chunk)
+                    after = path.stat()
+                    if signature != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+                        raise ValueError("Shard changed during validation")
+                    cached = (signature, digest.hexdigest())
+                    self._digest_cache[path] = cached
                 for seen, key in ((seen_paths, path), (seen_inodes, (stat.st_dev, stat.st_ino)),
-                                  (seen_hashes, digest.hexdigest())):
+                                  (seen_hashes, cached[1])):
                     if key in seen:
                         raise ValueError(f"Shard overlap/duplicate between {seen[key]} and {name}")
                     seen[key] = name

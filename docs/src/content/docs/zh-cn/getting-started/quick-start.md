@@ -1,0 +1,61 @@
+---
+title: 快速上手
+description: 执行算力审计、分块/递归一致性校验、可断点续训运行、验证实验室与观测台数据导出。
+---
+
+## 1. 算力审计、校准与一致性检查
+
+```bash
+python3 -m lmhub list
+python3 -m lmhub audit --preset hybrid_kda_mla_3_1
+python3 -m lmhub calibrate --preset moe_aux_free --anchor dense_gqa --tol 0.01
+python3 -m lmhub parity --preset stable_gdn2
+python3 -m lmhub plugins --audit
+```
+
+## 2. 确定性微基准、消融矩阵与验证实验室
+
+```bash
+python3 -m lmhub conjectures --all --fast
+python3 -m lmhub conjectures --lab stable_gdn2_sqrt_t_bound
+python3 -m lmhub ablate --suite residual_highways --fast
+python3 -m lmhub bench --fast --out results/bench.json
+```
+
+## 3. 可断点续训训练、评估与生成
+
+```bash
+OMP_NUM_THREADS=1 python3 -m lmhub train \
+  --preset dense_gqa --backend cpu --width 32 --seq-len 32 --steps 60 \
+  --output runs/example
+
+python3 -m lmhub eval --checkpoint runs/example/checkpoints/step-60 --probes
+python3 -m lmhub generate --checkpoint runs/example/checkpoints/step-60 --tokens 1,2,3 --max-new-tokens 16
+```
+
+多卡训练启动示例：
+
+```bash
+NPROC_PER_NODE=2 bash launch/train_ddp.sh --preset dense_gqa --output runs/ddp
+NPROC_PER_NODE=2 bash launch/train_fsdp2.sh --preset dense_gqa --output runs/fsdp
+bash launch/watchdog.sh --preset dense_gqa --output runs/restartable
+```
+
+## 4. 分析系统边界与垂直赛道
+
+```bash
+python3 -m lmhub roofline --hw b200_sxm --arch mla --seq-len 32768
+python3 -m lmhub parallelism --n-gpus 64 --params-total 671 --params-active 37 --ep 8
+python3 -m lmhub mup-check --preset dense_gqa
+python3 -m lmhub dlm-demo --fast
+python3 -m lmhub rl-demo --algorithm grpo
+python3 -m lmhub gym-demo
+```
+
+## 5. 合规检查与观测台导出
+
+```bash
+python3 -m lmhub check-public
+python3 -m lmhub export-run --check
+python3 -m lmhub export-site --out-dir website/src/data
+```

@@ -1,9 +1,26 @@
 import React, { useEffect, useRef } from 'react';
-import type { IsoFlopRow, Lang, PresetRecord, Theme } from '../lib/types';
+import type { ArenaCard, IsoFlopRow, Lang, PresetRecord, Theme } from '../lib/types';
 import { familyLabel, t } from '../lib/i18n';
 import { toneForFamily } from '../lib/palette';
 import { fmtBytes, fmtCount, fmtFlops, fmtNum, fmtPct } from '../lib/math';
 import { ArchDiagram } from './ArchDiagram';
+
+function useModalLock(isOpen: boolean, closeRef: React.RefObject<HTMLButtonElement | null>, onClose: () => void) {
+  useEffect(() => {
+    if (!isOpen) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    closeRef.current?.focus();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose();
+    };
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [isOpen, closeRef, onClose]);
+}
 
 interface ModelDrawerProps {
   preset: PresetRecord | null;
@@ -23,16 +40,7 @@ export const ModelDrawer: React.FC<ModelDrawerProps> = ({
   onLoadInComposer,
 }) => {
   const closeRef = useRef<HTMLButtonElement>(null);
-
-  useEffect(() => {
-    if (!preset) return;
-    closeRef.current?.focus();
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [preset, onClose]);
+  useModalLock(Boolean(preset), closeRef, onClose);
 
   if (!preset) return null;
   const tone = toneForFamily(preset.family, theme);
@@ -62,9 +70,12 @@ export const ModelDrawer: React.FC<ModelDrawerProps> = ({
         <p style={{ margin: '0 0 14px', fontSize: 14.5, color: 'var(--ink)' }}>{preset.tagline}</p>
 
         <div className="card" style={{ padding: 12, marginBottom: 14 }}>
-          <ArchDiagram config={cfg} accent={tone.ink} />
+          <ArchDiagram config={cfg} family={preset.family} accent={tone.ink} />
         </div>
 
+        <div style={{ fontSize: 12, fontWeight: 650, color: 'var(--muted)', marginBottom: 6 }}>
+          Static Preflight Cost Audit (d={cfg.d_model}, L={cfg.n_layers}, zero weight alloc)
+        </div>
         <div className="kv-grid" style={{ marginBottom: 14 }}>
           <div className="kv-item">
             <span>{t(lang, 'paramsTotal')}</span>
@@ -88,8 +99,8 @@ export const ModelDrawer: React.FC<ModelDrawerProps> = ({
 
         {run && (
           <div className="card" style={{ padding: 14, marginBottom: 14 }}>
-            <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink-strong)', marginBottom: 8 }}>
-              {lang === 'zh' ? 'IsoFLOP 实测指标' : 'Measured IsoFLOP Telemetry'}
+            <div style={{ fontSize: 12.5, fontWeight: 650, color: 'var(--ink-strong)', marginBottom: 8 }}>
+              {lang === 'zh' ? 'T0 IsoFLOP 实测指标（d=32 校准运行）' : 'T0 Measured IsoFLOP Telemetry (calibrated micro run)'}
             </div>
             <div className="kv-grid">
               <div className="kv-item">
@@ -113,11 +124,11 @@ export const ModelDrawer: React.FC<ModelDrawerProps> = ({
         )}
 
         <div className="card" style={{ padding: 14, marginBottom: 14 }}>
-          <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--ink-strong)', marginBottom: 4 }}>
+          <div style={{ fontSize: 12.5, fontWeight: 650, color: 'var(--ink-strong)', marginBottom: 4 }}>
             {lang === 'zh' ? '核心机制' : 'Key Mechanism'}
           </div>
           <p style={{ margin: '0 0 10px', fontSize: 13.5, color: 'var(--ink-soft)' }}>{preset.key_mechanism}</p>
-          <div style={{ fontSize: 12.5, fontWeight: 600, color: 'var(--rose)', marginBottom: 4 }}>
+          <div style={{ fontSize: 12.5, fontWeight: 650, color: 'var(--rose)', marginBottom: 4 }}>
             {lang === 'zh' ? '工程边界与注意事项' : 'Design Caveat'}
           </div>
           <p style={{ margin: 0, fontSize: 13.5, color: 'var(--ink-soft)' }}>{preset.design_caveat}</p>
@@ -189,16 +200,7 @@ export const ExperimentModal: React.FC<ExperimentModalProps> = ({
   onOpenDrawer,
 }) => {
   const closeRef = useRef<HTMLButtonElement>(null);
-
-  useEffect(() => {
-    if (!run) return;
-    closeRef.current?.focus();
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [run, onClose]);
+  useModalLock(Boolean(run), closeRef, onClose);
 
   if (!run) return null;
 
@@ -210,7 +212,7 @@ export const ExperimentModal: React.FC<ExperimentModalProps> = ({
   const maxStep = Math.max(1, ...(curve.map((p) => p.step)));
 
   const w = 620;
-  const h = 210;
+  const h = 198;
   const pad = { l: 48, r: 16, t: 16, b: 28 };
   const mapX = (s: number) => pad.l + (s / maxStep) * (w - pad.l - pad.r);
   const mapY = (v: number) =>
@@ -219,6 +221,10 @@ export const ExperimentModal: React.FC<ExperimentModalProps> = ({
   const pathFor = (pts: typeof curve) =>
     pts.map((p, i) => `${i === 0 ? 'M' : 'L'} ${mapX(p.step).toFixed(1)} ${mapY(p.val_bpb).toFixed(1)}`).join(' ');
 
+  const hl = run.health;
+  const alerts = hl?.alerts ?? [];
+  const triple = run.triple_alignment as Record<string, unknown> | null | undefined;
+
   return (
     <div className="modal-backdrop" onClick={onClose} role="dialog" aria-modal="true" aria-label={run.preset}>
       <div className="modal-dialog" onClick={(e) => e.stopPropagation()}>
@@ -226,7 +232,7 @@ export const ExperimentModal: React.FC<ExperimentModalProps> = ({
           <div>
             <h3>{preset?.title ?? run.preset}</h3>
             <div className="mono" style={{ fontSize: 12.5, color: 'var(--muted)' }}>
-              {run.preset} · {run.optimizer} · #{run.config_fingerprint.slice(0, 10)}
+              {run.preset} · {run.optimizer} · d={run.config_summary?.d_model ?? 32} · #{run.config_fingerprint.slice(0, 10)}
             </div>
           </div>
           <button ref={closeRef} type="button" className="close-btn" onClick={onClose} aria-label={t(lang, 'closeWord')}>
@@ -235,8 +241,8 @@ export const ExperimentModal: React.FC<ExperimentModalProps> = ({
         </div>
 
         <div className="card" style={{ padding: 14, marginBottom: 14 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12.5, marginBottom: 6 }}>
-            <strong>{t(lang, 'valBpb')} vs {t(lang, 'baselineAnchor')}</strong>
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12.5, marginBottom: 6, flexWrap: 'wrap', gap: 6 }}>
+            <strong>{t(lang, 'valBpb')} vs {t(lang, 'baselineAnchor')} (T0 Micro-CPU · {run.steps} steps)</strong>
             <span className="mono">
               ΔFLOPs: {fmtPct(run.rel_flops_err, 2)} · cum {fmtPct(run.cumulative_flops_err, 2)}
             </span>
@@ -259,7 +265,7 @@ export const ExperimentModal: React.FC<ExperimentModalProps> = ({
           </svg>
         </div>
 
-        <div className="kv-grid" style={{ marginBottom: 14 }}>
+        <div className="kv-grid" style={{ marginBottom: 12 }}>
           <div className="kv-item">
             <span>{t(lang, 'valBpb')} / {t(lang, 'valLoss')}</span>
             <strong>{fmtNum(run.val_bpb, 3)} · {fmtNum(run.val_loss, 3)}</strong>
@@ -269,17 +275,57 @@ export const ExperimentModal: React.FC<ExperimentModalProps> = ({
             <strong>{fmtPct(run.mqar_acc, 1)} · {fmtPct(run.induction_acc, 1)}</strong>
           </div>
           <div className="kv-item">
-            <span>{t(lang, 'paramsTotal')} / {t(lang, 'paramsActive')}</span>
+            <span>Calibrated T0 {t(lang, 'paramsTotal')} / {t(lang, 'paramsActive')}</span>
             <strong>{fmtCount(run.params_total)} · {fmtCount(run.params_active)}</strong>
           </div>
           <div className="kv-item">
-            <span>Max Attn Logit / Effective Rank</span>
-            <strong>{fmtNum(run.health?.max_attn_logit, 2)} · {fmtNum(run.health?.effective_rank, 1)}</strong>
+            <span>Calibrated {t(lang, 'kvPerTok')} / {t(lang, 'fixedState')}</span>
+            <strong>{fmtBytes(run.kv_or_state_bytes_per_token)} · {fmtBytes(run.fixed_state_bytes)}</strong>
+          </div>
+        </div>
+
+        {triple && (
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
+            <span className={`status-badge ${triple.triple_aligned ? 'ok' : 'info'}`}>
+              Triple alignment: {String(triple.triple_aligned ?? false)}
+            </span>
+            {triple.active_param_ratio !== undefined && (
+              <span className="status-badge info">active_param_ratio={fmtNum(Number(triple.active_param_ratio), 2)}</span>
+            )}
+            {triple.cache_bytes_ratio !== undefined && (
+              <span className="status-badge info">cache_bytes_ratio={fmtNum(Number(triple.cache_bytes_ratio), 2)}</span>
+            )}
+          </div>
+        )}
+
+        <div className="card" style={{ padding: 12, marginBottom: 12, background: 'var(--surface-tint)' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+            <strong style={{ fontSize: 13 }}>14-Metric Health Snapshot</strong>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              {alerts.length ? (
+                alerts.map((al) => (
+                  <span key={al} className="status-badge warn">{al}</span>
+                ))
+              ) : (
+                <span className="status-badge ok">{t(lang, 'nominalLabel')}</span>
+              )}
+            </div>
+          </div>
+          <div className="three-col" style={{ gap: 6, fontSize: 12 }}>
+            <div>grad_norm: <strong className="mono">{fmtNum(hl?.grad_norm, 2)}</strong></div>
+            <div>lm_head_grad: <strong className="mono">{fmtNum(hl?.lm_head_grad_norm, 2)}</strong></div>
+            <div>upd/W RMS: <strong className="mono">{fmtNum(hl?.update_to_weight_rms, 4)}</strong></div>
+            <div>max_attn_logit: <strong className="mono">{fmtNum(hl?.max_attn_logit, 2)}</strong></div>
+            <div>attn_entropy: <strong className="mono">{fmtNum(hl?.attn_entropy, 2)}</strong></div>
+            <div>hidden_rms_max: <strong className="mono">{fmtNum(hl?.hidden_rms_max, 2)}</strong></div>
+            <div>absmax/RMS: <strong className="mono">{fmtNum(hl?.absmax_to_rms, 2)}</strong></div>
+            <div>effective_rank: <strong className="mono">{fmtNum(hl?.effective_rank, 1)}</strong></div>
+            <div>nll_p99: <strong className="mono">{fmtNum(hl?.nll_p99, 2)}</strong></div>
           </div>
         </div>
 
         {run.calibration && (
-          <div style={{ fontSize: 12.5, color: 'var(--ink-soft)', marginBottom: 16 }}>
+          <div style={{ fontSize: 12.5, color: 'var(--ink-soft)', marginBottom: 14 }}>
             Calibration: <span className="mono">{run.calibration.adjusted_field}={run.calibration.calibrated_width}</span> (rel error{' '}
             {fmtPct(run.calibration.rel_error, 2)}, {run.admitted ? 'admitted' : 'not admitted'}).
           </div>
@@ -294,7 +340,7 @@ export const ExperimentModal: React.FC<ExperimentModalProps> = ({
               onOpenDrawer(run.preset);
             }}
           >
-            {lang === 'zh' ? '查看模型档案' : 'Open Model Card'}
+            {lang === 'zh' ? '查看完整预设档案 (d=128)' : 'Open Catalog Preset (d=128)'}
           </button>
           <button type="button" className="btn-primary" onClick={onClose}>
             {t(lang, 'closeWord')}
@@ -321,16 +367,7 @@ export const ProtocolModal: React.FC<ProtocolModalProps> = ({
   onClose,
 }) => {
   const closeRef = useRef<HTMLButtonElement>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    closeRef.current?.focus();
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+  useModalLock(open, closeRef, onClose);
 
   if (!open) return null;
 
@@ -374,8 +411,109 @@ export const ProtocolModal: React.FC<ProtocolModalProps> = ({
           </li>
         </ul>
 
-        <div className="card" style={{ padding: 12, fontSize: 12.5, color: 'var(--muted)' }}>
+        <div className="card" style={{ padding: 12, fontSize: 12.5, color: 'var(--muted)', marginBottom: 14 }}>
           {scope}
+        </div>
+
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <a className="btn-secondary" href="./docs/protocol/overview/">
+            Full Protocol Docs ↗
+          </a>
+          <button type="button" className="btn-primary" onClick={onClose}>
+            {t(lang, 'closeWord')}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+interface DisclosureModalProps {
+  card: ArenaCard | null;
+  lang: Lang;
+  onClose: () => void;
+  onOpenDrawer: (presetName: string) => void;
+}
+
+export const DisclosureModal: React.FC<DisclosureModalProps> = ({
+  card,
+  lang,
+  onClose,
+  onOpenDrawer,
+}) => {
+  const closeRef = useRef<HTMLButtonElement>(null);
+  useModalLock(Boolean(card), closeRef, onClose);
+
+  if (!card) return null;
+
+  return (
+    <div className="modal-backdrop" onClick={onClose} role="dialog" aria-modal="true" aria-label={card.title}>
+      <div className="modal-dialog" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-head">
+          <div>
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 6 }}>
+              <span className="status-badge open">{card.tier}</span>
+              <span className="status-badge ok">{card.status}</span>
+              <span className="status-badge info">{card.humanInvolvement}</span>
+            </div>
+            <h3>{card.title}</h3>
+            <div className="mono" style={{ fontSize: 12, color: 'var(--muted)' }}>
+              {card.methodId} · modelHash #{card.modelHash} · protocol #{card.protocolHash.slice(0, 12)}
+            </div>
+          </div>
+          <button ref={closeRef} type="button" className="close-btn" onClick={onClose} aria-label={t(lang, 'closeWord')}>
+            ×
+          </button>
+        </div>
+
+        <p style={{ margin: '0 0 12px', fontSize: 14, color: 'var(--ink)' }}>{card.noveltySummary}</p>
+
+        <div className="kv-grid" style={{ marginBottom: 14 }}>
+          <div className="kv-item">
+            <span>{t(lang, 'flopsPerTok')}</span>
+            <strong>{fmtFlops(card.verificationMetrics.flops_per_token)}</strong>
+          </div>
+          <div className="kv-item">
+            <span>{t(lang, 'paramsTotal')}</span>
+            <strong>{fmtCount(card.verificationMetrics.params_total)}</strong>
+          </div>
+          <div className="kv-item">
+            <span>Selection Signal</span>
+            <strong className="mono">{card.selectionSignal}</strong>
+          </div>
+          <div className="kv-item">
+            <span>Candidates / Formal</span>
+            <strong className="mono">{card.candidatesTrained} / {card.formalAttempts}</strong>
+          </div>
+        </div>
+
+        <div className="card" style={{ padding: 12, marginBottom: 14, background: 'var(--surface-tint)', fontSize: 12.5, color: 'var(--ink-soft)' }}>
+          <strong style={{ color: 'var(--rose)' }}>Caveat:</strong> {card.designCaveat}
+        </div>
+
+        <div className="kv-grid" style={{ marginBottom: 16 }}>
+          {Object.entries(card.artifacts ?? {}).map(([k, v]) => (
+            <div key={k} className="kv-item">
+              <span>artifact:{k}</span>
+              <strong className="mono" style={{ fontSize: 12 }}>{v ?? 'none'}</strong>
+            </div>
+          ))}
+        </div>
+
+        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => {
+              onClose();
+              onOpenDrawer(card.methodId);
+            }}
+          >
+            Open Model Card
+          </button>
+          <button type="button" className="btn-primary" onClick={onClose}>
+            {t(lang, 'closeWord')}
+          </button>
         </div>
       </div>
     </div>

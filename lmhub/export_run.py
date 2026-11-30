@@ -1,0 +1,205 @@
+"""Immutable portable evidence records and cross-artifact verification."""
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+from .audit_run import audit_run, digest, read_json, stable_cost
+
+
+def sealed(payload):
+    return {**payload, 'record_fingerprint': digest(payload)}
+
+
+def write_record(path, payload):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    encoded = json.dumps(sealed(payload), indent=2, sort_keys=True, allow_nan=False) + '\n'
+    with path.open('x', encoding='utf-8') as stream:
+        stream.write(encoded)
+
+
+def record(run_dir, *, run_id, title, method_id, audit_path, out_dir='results/runs', tier=None):
+    """Freeze a verified run; T0 explicitly permits diagnostic/incomplete evidence."""
+    if not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,95}', run_id):
+        raise ValueError('Invalid run identifier')
+    root = Path(run_dir)
+    report = audit_run(root)
+    supplied = read_json(audit_path)
+    if report != supplied:
+        raise ValueError('Audit does not match current artifacts')
+    provenance = read_json(root / 'provenance.json')
+    status = read_json(root / 'run_status.json')
+    if tier != 'T0' and (not report['passed'] or status['status'] != 'complete' or provenance['mode'] != 'formal'):
+        raise ValueError('Only explicit T0 records may contain diagnostic or incomplete runs')
+    payload = dict(schema='lmhub-run-ledger-v1', id=run_id, title=title, method_id=method_id,
+                   tier=tier or provenance['tier'], status=status['status'], mode=provenance['mode'],
+                   config=provenance['config'], config_fingerprint=provenance['model_hash'],
+                   protocol=provenance['protocol'], protocol_kind='trainer', protocol_fingerprint=provenance['protocol_hash'],
+                   source_fingerprint=provenance['source_fingerprint'], audit=report,
+                   cost_proof=stable_cost(provenance['cost_audit']))
+    for name, filename in (('budget', 'budget.json'), ('metrics', 'bpb_final.json')):
+        if (root / filename).exists():
+            payload[name] = read_json(root / filename)
+    snapshot_files = ('provenance.json', 'run_status.json', 'budget.json', 'bpb_final.json')
+    if all((root / name).exists() for name in snapshot_files) and (root / 'metrics.jsonl').exists():
+        payload['artifact_snapshot'] = [read_json(root / name) for name in snapshot_files] + [[json.loads(line) for line in (root / 'metrics.jsonl').read_text().splitlines() if line.strip()]]
+    _portable(payload)
+    write_record(Path(out_dir) / (run_id + '.json'), payload)
+    return sealed(payload)
+
+
+def _portable(value):
+    from lmhub.checks.public import scan_text
+    encoded = json.dumps(value, allow_nan=False)
+    findings = scan_text(encoded)
+    if findings:
+        raise ValueError('Non-public content')
+    # Identity fields are never part of public evidence contracts.
+    def walk(item):
+        if isinstance(item, dict):
+            if set(item) & {'hostname', 'username', 'host', 'machine', 'cwd', 'absolute_path'}:
+                raise ValueError('Private identity field')
+            for child in item.values():
+                walk(child)
+        elif isinstance(item, list):
+            for child in item:
+                walk(child)
+    walk(value)
+
+
+def check(root='.'):
+    """Validate every public ledger, including seals, live source and cost proofs."""
+    import hashlib
+    from lmhub.models.config import LMConfig
+    from lmhub.protocol.compute import audit_model_cost
+    from lmhub.protocol.fingerprint import method_source_fingerprint
+    from lmhub.protocol.spec import Protocol
+    root = Path(root)
+    errors, checked = [], []
+    paths = sorted({path for pattern in ('results/runs/*.json', 'results/methods/*.json',
+        'results/arena/*.json', 'evidence/audits/*.json', 'evidence/costs/*.json', 'configs/scaling/t3.json')
+        for path in root.glob(pattern)})
+    required = ('results/runs', 'results/methods', 'results/arena', 'evidence/audits', 'evidence/costs')
+    if not (root / 'configs/scaling/t3.json').is_file() or any(not list((root / directory).glob('*.json')) for directory in required):
+        errors.append('missing_public_artifacts')
+    for path in paths:
+        label = path.relative_to(root).as_posix()
+        try:
+            item = read_json(path)
+            _portable(item)
+            seal = item.pop('record_fingerprint')
+            if seal != digest(item):
+                raise ValueError('Record changed')
+            required_fields = {
+                'lmhub-run-ledger-v1': ('id', 'tier', 'status', 'config', 'cost_proof'),
+                'lmhub-method-index-v1': ('methods',),
+                'lmhub-arena-card-v1': ('id', 'modelHash', 'protocolHash', 'humanInvolvement', 'artifacts'),
+                'lmhub-benchmark-audit-v1': ('id', 'passed', 'checks', 'config', 'metrics'),
+                'lmhub-run-audit-v1': ('passed', 'errors', 'checks', 'config_fingerprint', 'artifact_fingerprint'),
+                'lmhub-cost-proof-v1': ('config', 'cost_proof', 'anchor_flops_per_token'),
+                'lmhub-t3-scaling-v1': ('cells', 'training_flops', 'throughput_assumptions'),
+            }
+            if item.get('schema') not in required_fields or any(k not in item for k in required_fields[item['schema']]):
+                raise ValueError('Unknown or incomplete schema')
+            entries = item.get('methods', [item])
+            if not entries:
+                raise ValueError('Empty methods')
+            for entry in entries:
+                if 'config' in entry:
+                    config = LMConfig.from_dict(entry['config'])
+                    if config.fingerprint != entry['config_fingerprint']:
+                        raise ValueError('Config mismatch')
+                    proof = entry['cost_proof']
+                    actual = stable_cost(audit_model_cost(config, seq_len=proof['seq_len'], batch_size=proof['batch_size'],
+                                                         optimizer_step_tokens=proof['optimizer_step_tokens']))
+                    if proof != actual:
+                        raise ValueError('Cost proof mismatch')
+                    # Trace costs first so lazy model imports cannot enter the source trace.
+                    if entry['source_fingerprint'] != method_source_fingerprint(config):
+                        raise ValueError('Source mismatch')
+                if isinstance(entry.get('protocol'), dict):
+                    protocol_hash = (hashlib.sha256(json.dumps(entry['protocol'], sort_keys=True).encode()).hexdigest()
+                        if entry.get('protocol_kind') == 'trainer' else Protocol(**entry['protocol']).fingerprint)
+                    if protocol_hash != entry['protocol_fingerprint']:
+                        raise ValueError('Protocol mismatch')
+                if entry.get('benchmark_section'):
+                    benchmark = read_json(root / 'website/src/data/benchmark_data.json')
+                    row = next(row for row in benchmark[entry['benchmark_section']]['results'] if row['preset'] == entry['method_id'])
+                    if entry['benchmark_row_fingerprint'] != digest(row):
+                        raise ValueError('Benchmark mismatch')
+                    if any(row[key] != value for key, value in entry['metrics'].items()):
+                        raise ValueError('Metric mismatch')
+            if 'audit_artifact' in item:
+                reference = Path(item['audit_artifact'])
+                if reference.is_absolute() or '..' in reference.parts:
+                    raise ValueError('Unsafe reference')
+                audit = read_json(root / reference)
+                audit.pop('record_fingerprint')
+                if digest(audit) != item['audit_fingerprint'] or any(audit[k] != item[k] for k in ('config_fingerprint', 'protocol_fingerprint', 'source_fingerprint', 'cost_proof', 'metrics')):
+                    raise ValueError('Audit link mismatch')
+            if 'audit' in item:
+                audit = item['audit']
+                if 'artifact_fingerprint' not in audit:
+                    if item['tier'] != 'T0' or audit['passed'] or not audit['errors']:
+                        raise ValueError('Incomplete audit requires diagnostic disclosure')
+                else:
+                    if any(audit[key] != item[key] for key in ('config_fingerprint', 'protocol_fingerprint', 'source_fingerprint')) or audit['cost_proof_fingerprint'] != digest(item['cost_proof']):
+                        raise ValueError('Embedded audit mismatch')
+                    if audit['passed'] != (not audit['errors']) or audit['passed'] != all(audit['checks'].values()):
+                        raise ValueError('Audit decision mismatch')
+                    if item['tier'] != 'T0' and (not audit['passed'] or item['status'] != 'complete' or item['mode'] != 'formal'):
+                        raise ValueError('Diagnostic admission mismatch')
+                    snapshot = item['artifact_snapshot']
+                    if digest(snapshot) != audit['artifact_fingerprint']:
+                        raise ValueError('Snapshot mismatch')
+                    provenance, status, budget, metrics, events = snapshot
+                    if provenance['config'] != item['config'] or provenance['protocol'] != item['protocol'] or provenance['source_fingerprint'] != item['source_fingerprint'] or stable_cost(provenance['cost_audit']) != item['cost_proof']:
+                        raise ValueError('Snapshot provenance mismatch')
+                    if status['status'] != item['status'] or provenance['mode'] != item['mode'] or budget != item['budget'] or metrics != item['metrics']:
+                        raise ValueError('Snapshot outcome mismatch')
+                    if audit['passed']:
+                        expected_tokens = budget['step'] * item['cost_proof']['optimizer_step_tokens']
+                        expected_flops = expected_tokens * item['cost_proof']['flops_per_token_by_optimizer']['adamw']
+                        if budget['tokens'] != expected_tokens or abs(budget['cumulative_flops']/expected_flops-1) > .02 or metrics != events[-1]['validation']:
+                            raise ValueError('Run totals mismatch')
+            if item['schema'] in ('lmhub-run-audit-v1', 'lmhub-benchmark-audit-v1'):
+                if not isinstance(item['passed'], bool) or item['passed'] != all(item['checks'].values()) or not item['checks'] or ('errors' in item and item['passed'] != (not item['errors'])):
+                    raise ValueError('Audit decision mismatch')
+            if item['schema'] == 'lmhub-cost-proof-v1' and item['anchor_flops_per_token'] != item['cost_proof']['flops_per_token']:
+                raise ValueError('Anchor mismatch')
+            if item['schema'] == 'lmhub-arena-card-v1':
+                method = next(m for m in read_json(root / 'results/methods/index.json')['methods'] if m['id'] == item['methodId'])
+                if item['modelHash'] != method['config_fingerprint'] or item['protocolHash'] != method['protocol_fingerprint']:
+                    raise ValueError('Arena fingerprint mismatch')
+                expected_metrics = {'flops_per_token': method['cost_proof']['flops_per_token'], 'params_total': method['cost_proof']['params_total'], 'dev_bpb': None}
+                if item['verification'] != 'cost-only' or item['verificationMetrics'] != expected_metrics or item['runIds'] or item['candidatesTrained'] != 0 or item['formalAttempts'] != 0 or item['humanInvolvement'] not in ('L0', 'L1', 'L2', 'L3'):
+                    raise ValueError('Arena disclosure mismatch')
+            if item['schema'] == 'lmhub-t3-scaling-v1':
+                import math
+                from lmhub.protocol.spec import PROTOCOLS
+                if item['protocol'] != 'nextt-scale-2k-v1' or item['protocol_fingerprint'] != PROTOCOLS[item['protocol']].fingerprint or item['training_flops'] != 10**20:
+                    raise ValueError('Scaling protocol mismatch')
+                for hardware in ('a100_80gb', 'h200_sxm'):
+                    for level in ('lower', 'central', 'higher'):
+                        budget = item['throughput_assumptions'][hardware][level]
+                        if any(not isinstance(v, (int, float)) or v <= 0 or not math.isfinite(v) for v in budget.values()):
+                            raise ValueError('Invalid throughput assumption')
+                        hours = 10**20 / (budget['effective_tflops_per_gpu'] * 1e12 * 3600)
+                        if not math.isclose(hours, budget['gpu_hours'], rel_tol=1e-12) or not math.isclose(hours/192, budget['eight_gpu_days'], rel_tol=1e-12):
+                            raise ValueError('Scaling budget mismatch')
+                    rates = [item['throughput_assumptions'][hardware][level]['effective_tflops_per_gpu'] for level in ('lower', 'central', 'higher')]
+                    if rates != sorted(rates):
+                        raise ValueError('Throughput ordering mismatch')
+                cells = item['cells']
+                if any(c['planned_budgets'] != item['throughput_assumptions'] or c['training_flops'] != 10**20 for c in cells):
+                    raise ValueError('Cell budget mismatch')
+                if len(cells) != 16 or {(c['family'], c['depth']) for c in cells} != {(f, d) for f in ('dense', 'moe', 'kda-dsa', 'looped') for d in (16, 20, 28, 32)}:
+                    raise ValueError('Scaling cells mismatch')
+                if any(c['status'] != 'open' or c['width'] != 64*c['depth'] or c['seq_len'] != 2048 or c['head_dim'] != 128 for c in cells):
+                    raise ValueError('Scaling contract mismatch')
+            checked.append(label)
+        except (OSError, ValueError, KeyError, TypeError, StopIteration, RuntimeError, AttributeError, IndexError, ZeroDivisionError, OverflowError):
+            errors.append(label + ': invalid evidence')
+    return {'schema': 'lmhub-evidence-check-v1', 'passed': not errors, 'checked': checked, 'errors': errors}

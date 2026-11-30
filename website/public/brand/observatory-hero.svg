@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 420" width="1440" height="420" aria-hidden="true">
+  <defs>
+    <linearGradient id="sky" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#E7F0F7" stop-opacity="0.9"/>
+      <stop offset="50%" stop-color="#F5F0F7" stop-opacity="0.88"/>
+      <stop offset="100%" stop-color="#F9ECEF" stop-opacity="0.92"/>
+    </linearGradient>
+    <radialGradient id="nebulaA" cx="26%" cy="32%" r="42%">
+      <stop offset="0%" stop-color="#526B85" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#526B85" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="nebulaB" cx="78%" cy="62%" r="44%">
+      <stop offset="0%" stop-color="#A45F6B" stop-opacity="0.15"/>
+      <stop offset="100%" stop-color="#A45F6B" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="nebulaC" cx="56%" cy="22%" r="32%">
+      <stop offset="0%" stop-color="#74638C" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#74638C" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="domeWash" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#526B85" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#74638C" stop-opacity="0.08"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1440" height="420" fill="url(#sky)"/>
+  <rect width="1440" height="420" fill="url(#nebulaA)"/>
+  <rect width="1440" height="420" fill="url(#nebulaB)"/>
+  <rect width="1440" height="420" fill="url(#nebulaC)"/>
+
+  <!-- Celestial grid arcs -->
+  <g fill="none" stroke="#526B85" stroke-opacity="0.12" stroke-width="1">
+    <circle cx="1140" cy="210" r="145" stroke-dasharray="4 6"/>
+    <circle cx="1140" cy="210" r="230" stroke-dasharray="3 7"/>
+    <circle cx="1140" cy="210" r="325" stroke-dasharray="2 8"/>
+    <path d="M 60 360 Q 420 260 880 350 T 1410 290"/>
+  </g>
+
+  <!-- Constellation star links -->
+  <g stroke="#74638C" stroke-opacity="0.24" stroke-width="1.2">
+    <line x1="180" y1="90" x2="290" y2="62"/>
+    <line x1="290" y1="62" x2="415" y2="115"/>
+    <line x1="415" y1="115" x2="520" y2="74"/>
+    <line x1="940" y1="78" x2="1065" y2="122"/>
+    <line x1="1065" y1="122" x2="1195" y2="85"/>
+    <line x1="1195" y1="85" x2="1310" y2="145"/>
+  </g>
+  <g fill="#526B85" fill-opacity="0.35">
+    <circle cx="180" cy="90" r="2.8"/>
+    <circle cx="290" cy="62" r="3.4"/>
+    <circle cx="415" cy="115" r="2.4"/>
+    <circle cx="520" cy="74" r="3.1"/>
+    <circle cx="940" cy="78" r="2.6"/>
+    <circle cx="1065" cy="122" r="3.2"/>
+    <circle cx="1195" cy="85" r="3.6"/>
+    <circle cx="1310" cy="145" r="2.5"/>
+    <circle cx="72" cy="180" r="1.8"/>
+    <circle cx="640" cy="54" r="2.1"/>
+    <circle cx="790" cy="142" r="1.9"/>
+    <circle cx="1370" cy="64" r="2.2"/>
+  </g>
+
+  <!-- Subtle observatory dome silhouette -->
+  <g transform="translate(88, 286)">
+    <path d="M 0 134 L 164 134 L 154 78 A 74 74 0 0 0 10 78 Z" fill="url(#domeWash)"/>
+    <path d="M 76 16 L 146 -18 L 154 -4 L 84 30 Z" fill="#526B85" fill-opacity="0.22"/>
+  </g>
+</svg>

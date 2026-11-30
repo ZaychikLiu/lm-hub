@@ -81,6 +81,38 @@ export function deltaVsBaselineAtStep(
   return val - baseVal;
 }
 
+export interface RankedRun {
+  run: IsoFlopRow;
+  rank: number;
+  score: number;
+}
+
+/** Standard competition ranking (1, 1, 3) within tie tolerance. */
+export function rankWithTies(
+  rows: IsoFlopRow[],
+  metric: 'val_bpb' | 'mqar_acc' | 'induction_acc',
+  step?: number,
+  tieTol = 1e-9,
+): RankedRun[] {
+  const lowerIsBetter = metric === 'val_bpb';
+  const scored = rows.map((run) => ({
+    run,
+    score: metricValueAtStep(run, metric, step),
+  }));
+  scored.sort((a, b) => {
+    const d = lowerIsBetter ? a.score - b.score : b.score - a.score;
+    if (Math.abs(d) > tieTol) return d;
+    return a.run.preset.localeCompare(b.run.preset);
+  });
+  let currentRank = 1;
+  return scored.map((item, idx) => {
+    if (idx > 0 && Math.abs(item.score - scored[idx - 1].score) > tieTol) {
+      currentRank = idx + 1;
+    }
+    return { run: item.run, rank: currentRank, score: item.score };
+  });
+}
+
 export function computeSharedDomain(
   rows: IsoFlopRow[],
   metric: CurveMetric,
@@ -109,12 +141,6 @@ export function computeSharedDomain(
   if (!Number.isFinite(lo) || !Number.isFinite(hi)) return [0, 1];
   const span = Math.max(1e-6, hi - lo);
   return [lo - span * padFraction, hi + span * padFraction];
-}
-
-export function signedSqrtSpread(val: number, center: number, power = 0.78): number {
-  const d = val - center;
-  const sign = d >= 0 ? 1 : -1;
-  return center + sign * Math.pow(Math.abs(d), power);
 }
 
 export interface PlacedLabel {
@@ -156,7 +182,7 @@ export function placeScatterLabels(
   }));
 
   const out = new Map<string, PlacedLabel>();
-  const charW = 6.9;
+  const charW = 6.7;
   const labelH = 14;
 
   for (const pt of sorted) {
@@ -193,7 +219,6 @@ export function placeScatterLabels(
         anchor: 'middle',
         box: { x1: pt.px - textW / 2, y1: pt.py + pt.r + 4, x2: pt.px + textW / 2, y2: pt.py + pt.r + 18 },
       },
-      // Diagonal offset fallbacks with leader lines for dense horizontal baselines
       {
         x: pt.px + 18,
         y: pt.py - 22,
@@ -252,7 +277,7 @@ export interface ComposerEstimate {
   attnSharePct: number;
 }
 
-const LINEAR_MIXERS = new Set([
+export const LINEAR_MIXERS = new Set([
   'deltanet',
   'deltaproduct',
   'gdn',
@@ -278,15 +303,38 @@ const LINEAR_MIXERS = new Set([
   'elu_norm',
   'elu_qknorm',
   'log_linear',
-  'mom_sse',
-  'ham_lola',
+  'mom',
+  'ham',
+  'cyfa',
+  'kla',
+  'eda',
+  'lightning',
+  'mlstm',
+  'lfm2_conv',
+  'fox',
+  'cobs',
+  'gau_relu2',
 ]);
 
+const MULTI_STREAM_RESIDUALS: Record<string, number> = {
+  hc: 4,
+  simple_hc: 4,
+  mhc: 4,
+  mhc_lite: 4,
+  go_mhc: 4,
+  xhc: 4,
+  mhar: 4,
+  msar: 3,
+  moda: 2,
+  attnres: 2,
+  block_attnres: 2,
+  lr_attnres: 2,
+  unet_skip: 2,
+  whitematter: 2,
+};
+
 /**
- * Analytical 5-axis estimator aligned with lmhub/protocol/compute.py & lmhub/models/lm.py:
- * - Tied token embeddings by default (counted once in params; only lm_head incurs 6*vocab*d FLOPs).
- * - Causal SDPA fwd+bwd incurs 6 * H * hd * s_eff FLOPs per token per executed layer.
- * - FP32 (4 B/elem) state & KV accounting to match audited benchmark units.
+ * Analytical 5-axis estimator aligned with lmhub/protocol/compute.py & lmhub/models/lm.py.
  */
 export function estimateArchitectureCost(
   cfg: Partial<ConfigSummary> & { seq_len?: number; loop_repeats?: number },
@@ -306,7 +354,6 @@ export function estimateArchitectureCost(
   const loopMode = cfg.loop_mode ?? 'none';
   const repeats = loopMode === 'none' ? 1 : Math.max(1, cfg.loop_repeats ?? 2);
 
-  // Mixer projections per layer
   const qProj = d * H * hd;
   const latentDim = Math.max(32, Math.floor(d / 4));
   const kvProj =
@@ -315,16 +362,14 @@ export function estimateArchitectureCost(
   const mixerExtra = LINEAR_MIXERS.has(mixer) ? 3 * d * H + d * 4 : 0;
   const mixerParamsLayer = qProj + kvProj + outProj + mixerExtra;
 
-  // FFN projections per layer
-  const ffnMult = ffn === 'gelu' || ffn === 'relu2' ? 2 : 3;
+  const ffnMult = ffn === 'relu2' ? 2 : 3;
   const convExtra = ffn === 'conv_swiglu' ? 4 * dff : 0;
   const singleExpertFfn = ffnMult * d * dff + convExtra;
   const isMoe = ffn === 'moe' || ffn === 'latent_moe';
   const ffnParamsTotalLayer = isMoe ? E * singleExpertFfn + d * E : singleExpertFfn;
   const ffnParamsActiveLayer = isMoe ? K * singleExpertFfn + d * E : singleExpertFfn;
 
-  const residualMult =
-    cfg.residual === 'hc' || cfg.residual === 'mhc' || cfg.residual === 'mhar' ? 4 : 1;
+  const residualMult = MULTI_STREAM_RESIDUALS[cfg.residual ?? 'prenorm'] ?? 1;
   const normParamsLayer = 2 * d * residualMult;
   const memParams = cfg.memory_aug && cfg.memory_aug !== 'none' ? 4 * d * 256 : 0;
 
@@ -334,15 +379,20 @@ export function estimateArchitectureCost(
   const paramsActive =
     embedTiedParams + L * (mixerParamsLayer + ffnParamsActiveLayer + normParamsLayer) + memParams;
 
-  // Training FLOPs/tok: gather=0, lm_head=6*vocab*d, blocks=6*repeats*active_block_params
   const blockActiveParams = L * (mixerParamsLayer + ffnParamsActiveLayer + normParamsLayer);
   const baseLinearFlops = 6 * (embedTiedParams + repeats * blockActiveParams + memParams);
 
-  // Sequence-dependent kernel FLOPs/tok (exact causal 6 * H * hd * sEff per executed layer)
   let kernelFlops = 0;
   if (mixer === 'swa') {
     kernelFlops = L * repeats * 6 * H * hd * Math.min(S, 512);
-  } else if (mixer === 'dsa' || mixer === 'nsa' || mixer === 'moba' || mixer === 'qsa') {
+  } else if (
+    mixer === 'dsa' ||
+    mixer === 'nsa' ||
+    mixer === 'moba' ||
+    mixer === 'qsa' ||
+    mixer === 'seer' ||
+    mixer === 'hysparse2'
+  ) {
     kernelFlops = L * repeats * 6 * H * hd * Math.min(S, Math.max(64, Math.round(S * 0.25)));
   } else if (LINEAR_MIXERS.has(mixer)) {
     const chunk = Math.min(S, cfg.chunk_size ?? 16);
@@ -359,7 +409,6 @@ export function estimateArchitectureCost(
 
   const flopsPerToken = baseLinearFlops + kernelFlops;
 
-  // FP32 (4 B/elem) state & KV footprint
   let kvBytesPerToken = 0;
   let fixedStateBytes = 0;
   const recurrentPerLayer = H * hd * hd * 4;
@@ -368,7 +417,7 @@ export function estimateArchitectureCost(
     kvBytesPerToken = L * (latentDim + 32) * 4;
   } else if (mixer === 'yoco' || mixer === 'yoco_pp') {
     const half = Math.max(1, Math.floor(L / 2));
-    kvBytesPerToken = 2 * Hkv * hd * 4; // single shared cross-KV cache
+    kvBytesPerToken = 2 * Hkv * hd * 4;
     fixedStateBytes = half * recurrentPerLayer;
   } else if (LINEAR_MIXERS.has(mixer)) {
     kvBytesPerToken = 0;

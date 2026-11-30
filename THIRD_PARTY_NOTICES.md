@@ -1,0 +1,16 @@
+# Third-Party Notices and Attribution
+
+LM Hub is released under the [MIT License](LICENSE).
+
+## Design & Ecosystem Inspiration
+
+- **NextTransformer** (Interactive & Active AI, MIT License) — LM Hub's Observatory information architecture, `method.json` manifest-only plugin discovery pattern, per-method execution source fingerprinting design, `T3` `10^20`-FLOPs scaling ladder schema, Arena L0–L3 autonomy disclosure structure, and Starlight bilingual docs organization are directly inspired by NextTransformer (<https://github.com/Interactive-Active-AI/NextTransformer>).
+
+## Clean-Room Reference Implementations
+
+- Architecture presets, linear/fast-weight mixers, sparse attention patterns, residual connections, looped-depth modules, MoE routing rules, optimizers, and verification labs under `lmhub/` are original, clean-room PyTorch reference implementations written from public academic papers cited by `arXiv` identifier in `docs/methods/sources.md` and `lmhub/models/registry.py`. They do not bundle proprietary weights or copied third-party CUDA/Triton kernels.
+
+## Core Software Stack
+
+- **Python runtime**: PyTorch, NumPy, pytest (each governed by its respective OSI-approved license).
+- **Observatory & Docs**: React, Vite, TypeScript, Lucide React (`lucide-react`), Zod (`zod`), Astro (`astro`), and Starlight (`@astrojs/starlight`), governed by their respective MIT/ISC licenses.

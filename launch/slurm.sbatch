@@ -6,13 +6,8 @@
 #SBATCH --cpus-per-task=8
 #SBATCH --time=01:00:00
 #SBATCH --output=lmhub-%j.log
-# Submit from repository root: sbatch launch/slurm.sbatch training.py [args...]
-# Override both --gpus-per-node and NPROC_PER_NODE for multi-GPU nodes.
+# Submit from repository root: sbatch launch/slurm.sbatch --preset dense_gqa
 set -euo pipefail
-if [[ $# -eq 0 ]]; then
-  echo 'Pass an FSDP2-aware training entrypoint to sbatch.' >&2
-  exit 2
-fi
 export NNODES="${SLURM_NNODES:-1}"
 export NPROC_PER_NODE="${NPROC_PER_NODE:-1}"
 export MASTER_ADDR
