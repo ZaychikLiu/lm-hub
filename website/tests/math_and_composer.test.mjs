@@ -39,3 +39,65 @@ test('LINEAR_MIXERS covers all specialized linear mixer slugs and estimateArchit
   assert.ok(derfEst.paramsTotal > gqaBase.paramsTotal);
   assert.ok(remoeEst.paramsActive > moeBase.paramsActive);
 });
+
+test('hybrid scheduling uses exact layer positions and NoPE MLA cache dimensions', () => {
+  const cfg = { d_model: 128, n_heads: 4, n_kv_heads: 2, head_dim: 32, n_layers: 6, mixer: 'kda', pe: 'nope', kv_lora_rank: 24, hybrid_global_every: 4, hybrid_global_mixer: 'mla', hybrid_global_pe: 'nope' };
+  const scheduled = estimateArchitectureCost(cfg);
+  const explicit = estimateArchitectureCost({ ...cfg, layer_mixers: ['kda', 'kda', 'kda', 'mla', 'kda', 'kda'] });
+  assert.deepEqual(scheduled, explicit);
+  assert.equal(scheduled.kvOrStateBytesPerToken, 24 * 4);
+  assert.equal(scheduled.fixedStateBytes, 5 * 4 * 32 * 32 * 4);
+  const short = estimateArchitectureCost({ ...cfg, n_layers: 3 });
+  assert.equal(short.kvOrStateBytesPerToken, 0, 'no global layer before the fourth position');
+  const loop = estimateArchitectureCost({ ...cfg, loop_mode: 'prc', loop_repeats: 3 });
+  assert.equal(loop.kvOrStateBytesPerToken, 3 * 24 * 4);
+});
+
+test('SiTU, MUDD and speedrun knobs account for architecture changes', () => {
+  const cfg = { d_model: 128, n_layers: 4, n_heads: 4, n_kv_heads: 2, head_dim: 32, vocab_size: 256 };
+  const base = estimateArchitectureCost(cfg);
+  assert.equal(estimateArchitectureCost({ ...cfg, ffn: 'situ_glu' }).paramsTotal, base.paramsTotal);
+  assert.equal(estimateArchitectureCost({ ...cfg, pe: 'half_truncated_rope' }).paramsTotal, base.paramsTotal);
+  const mudd = estimateArchitectureCost({ ...cfg, residual: 'mudd' });
+  assert.equal(mudd.paramsTotal - base.paramsTotal, 4 * 2 * 9 * 129);
+  const speed = estimateArchitectureCost({ ...cfg, use_value_embed: true, value_embed_pattern: 'ends', use_smear: true, use_backout: true });
+  assert.equal(speed.paramsTotal - base.paramsTotal, 2 * 256 * 2 * 32 + 2 * 128);
+  const moe = { ...cfg, ffn: 'latent_moe', moe_num_experts: 8, moe_top_k: 2, moe_num_shared: 0, moe_expert_dim: 64, moe_latent_dim: 32 };
+  assert.equal(estimateArchitectureCost({ ...moe, moe_expert_ffn: 'situ_glu' }).paramsTotal, estimateArchitectureCost({ ...moe, moe_expert_ffn: 'swiglu' }).paramsTotal);
+  assert.ok(estimateArchitectureCost({ ...moe, moe_expert_ffn: 'relu2' }).paramsTotal < estimateArchitectureCost(moe).paramsTotal);
+  assert.ok(estimateArchitectureCost({ ...moe, moe_num_shared: 1 }).paramsTotal > estimateArchitectureCost(moe).paramsTotal);
+});
+
+test('invalid numeric form inputs always produce finite nonnegative estimates', () => {
+  const keys = ['d_model', 'n_layers', 'n_heads', 'n_kv_heads', 'head_dim', 'd_ff', 'seq_len', 'vocab_size', 'chunk_size', 'loop_repeats', 'moe_num_experts', 'moe_top_k', 'moe_expert_dim', 'moe_latent_dim', 'kv_lora_rank', 'q_lora_rank', 'rope_head_dim', 'hybrid_global_every', 'window_size'];
+  for (const value of [NaN, Infinity, -Infinity, -100, 0, Number.MAX_VALUE]) {
+    const input = Object.fromEntries(keys.map((key) => [key, value]));
+    const estimate = estimateArchitectureCost({ ...input, ffn: 'latent_moe', mixer: 'mla', loop_mode: 'prc' });
+    for (const [key, result] of Object.entries(estimate)) assert.ok(Number.isFinite(result) && result >= 0, `${key} with ${value}`);
+  }
+});
+
+test('YOCO cache follows the portable dense self-decoder and midpoint alias', () => {
+  const cfg = { d_model: 128, n_layers: 4, n_heads: 4, n_kv_heads: 2, head_dim: 32 };
+  const perLayerKv = 8 * 2 * 32;
+  const yoco = estimateArchitectureCost({ ...cfg, mixer: 'yoco' });
+  const plus = estimateArchitectureCost({ ...cfg, mixer: 'yoco_pp' });
+  assert.equal(yoco.fixedStateBytes, 0, 'portable self-decoder is dense attention');
+  assert.equal(yoco.kvOrStateBytesPerToken, 2 * perLayerKv);
+  assert.equal(plus.fixedStateBytes, 0);
+  assert.equal(plus.kvOrStateBytesPerToken, 4 * perLayerKv, 'YOCO++ materializes local residual KV');
+  const loop = estimateArchitectureCost({ ...cfg, mixer: 'yoco', loop_mode: 'yoco_u', loop_repeats: 3 });
+  assert.equal(loop.effectiveDepth, 8);
+  assert.equal(loop.kvOrStateBytesPerToken, yoco.kvOrStateBytesPerToken);
+  assert.equal(loop.fixedStateBytes, 0);
+});
+
+test('paired heads double attention work while key offsets only rearrange keys', () => {
+  const cfg = { d_model: 128, n_layers: 4, n_heads: 4, n_kv_heads: 2, head_dim: 32, seq_len: 128, mixer: 'gqa' };
+  const plain = estimateArchitectureCost(cfg);
+  const paired = estimateArchitectureCost({ ...cfg, paired_heads: true });
+  assert.equal(paired.paramsTotal, plain.paramsTotal);
+  assert.equal(paired.kvOrStateBytesPerToken, plain.kvOrStateBytesPerToken);
+  assert.equal(paired.flopsPerToken - plain.flopsPerToken, 4 * 6 * 4 * 32 * 128);
+  assert.deepEqual(estimateArchitectureCost({ ...cfg, key_offset: true }), plain);
+});

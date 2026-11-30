@@ -61,17 +61,17 @@ def test_parity_detects_headings_and_exact_or_lower_bound_metadata(tmp_path, mon
     website = tmp_path / 'website'
     website.mkdir()
     metadata = website / 'index.html'
-    metadata.write_text('<title>201 Architectures, 32 Labs</title><meta content="150+ architecture presets">')
-    data = {'research_atlas.json': {'presets': [{}] * 201},
-            'benchmark_data.json': {'conjectures': {'labs': [{}] * 32}, 'ablations': {'suites': {}}}}
+    metadata.write_text('<title>212 Architectures, 36 Labs</title><meta content="150+ architecture presets">')
+    data = {'research_atlas.json': {'presets': [{}] * 212},
+            'benchmark_data.json': {'conjectures': {'labs': [{}] * 36}, 'ablations': {'suites': {}}}}
     monkeypatch.setattr(generator, 'ROOT', tmp_path)
     monkeypatch.setattr(generator, 'DOCS', docs)
     monkeypatch.setattr(generator, 'load_json', data.__getitem__)
     assert generator.check_parity() == []
     (zh / 'sample.md').write_text('No section yet\n')
-    metadata.write_text('<title>202 Architectures, 33 Labs</title>')
+    metadata.write_text('<title>213 Architectures, 37 Labs</title>')
     errors = generator.check_parity()
     assert any('Heading parity' in error for error in errors)
     assert sum('metadata count mismatch' in error for error in errors) == 2
-    metadata.write_text('<title>202+ Architectures</title>')
+    metadata.write_text('<title>213+ Architectures</title>')
     assert any('metadata count mismatch' in error for error in generator.check_parity())

@@ -66,3 +66,9 @@ These are analytical regimes, not measured L2 residency. Multi-request batching 
 ## Evidence and checks
 
 Use [depth alignment](https://zaychikliu.github.io/lm-hub/#ablations?suite=loop_depth_triple_aligned) and [balancing](https://zaychikliu.github.io/lm-hub/#ablations?suite=moe_balancing) suites. Check router gradients, load histograms, finite losses, tied parameter identity, and whether exited token states remain unchanged. Dense reference execution can preserve exited states without physically skipping their compute. T0 synthetic curves diagnose mechanisms; communication equations are analytical estimates; open T3 cells are planned scaling experiments.
+
+## K3 composition and unnormalized selected gates
+
+The local `k3` composition follows the [K3 architecture discussion](https://spaces.ac.cn/archives/11848): KDA with periodic MLA, NoPE, LatentMoE, SiTU-GLU, bottleneck RMSNorm, Quantile Balancing (QB), and block attention residuals. SiTU-GLU bounds both intermediate branches with defaults `β1=4`, `β2=25`; bottleneck normalization is applied before the projection back to model width. Report these components separately when designing ablations. The compact preset does not reproduce K3's model size, global histogram implementation of QB, data, or checkpoint.
+
+`moe_no_renorm` sets `moe_renorm=False`: selection starts from all-expert softmax probabilities and retains the selected values without dividing by their top-k sum. The selected mass can therefore be below one, coupling output magnitude to router confidence. The usual renormalized path forces selected weights to sum to one. These semantics follow local `macro/moe.py`. Compare gate mass, expert load, router gradients and residual RMS under an otherwise fixed model.

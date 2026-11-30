@@ -110,6 +110,159 @@ class Muon(torch.optim.Optimizer):
         return loss
 
 
+# Six-map cascade from https://github.com/KellerJordan/modded-nanogpt/pull/360 .
+_ANVIL_MAPS = (
+    (3.923798038567, -6.095026865488, 3.905234618423),
+    (3.278126713798, -3.328923386476, 0.989127286973),
+    (3.505298394150, -5.137358782410, 1.968325560615),
+    (2.815058591845, -3.685181239622, 1.417196497642),
+    (2.245503932403, -2.443826979899, 0.963091710461),
+    (2.256537145403, -2.166840097229, 0.929501253245),
+)
+ANVIL_MAPS = _ANVIL_MAPS
+
+
+class Anvil(torch.optim.Optimizer):
+    """Portable FP32 twin-rail cascade with slow-rail cautious decay.
+
+    The slow rail accumulates from the first update; its blend engages at
+    ``engage_step``. Defaults use the requested short warmup, not the PR schedule.
+    """
+    def __init__(self, params, lr=1e-3, weight_decay=0.01, fast_beta=0.85,
+                 slow_beta=0.98, fast_weight=0.4385, engage_step=10,
+                 momentum=0.95, nesterov=True, frobenius_margin=1.05,
+                 scale_mode="moonlight", eps=1e-8):
+        if (not all(math.isfinite(x) for x in (lr, weight_decay, eps, frobenius_margin))
+                or lr < 0 or weight_decay < 0 or eps <= 0 or frobenius_margin < 1
+                or not all(0 <= b < 1 for b in (fast_beta, slow_beta, momentum))
+                or not 0 <= fast_weight <= 1 or not isinstance(engage_step, int)
+                or engage_step < 0 or scale_mode not in {"moonlight", "spectral_mup"}):
+            raise ValueError("Invalid Anvil settings")
+        super().__init__(params, dict(lr=lr, weight_decay=weight_decay, fast_beta=fast_beta,
+            slow_beta=slow_beta, fast_weight=fast_weight, engage_step=engage_step,
+            momentum=momentum, nesterov=nesterov, frobenius_margin=frobenius_margin,
+            scale_mode=scale_mode, eps=eps))
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+        for group in self.param_groups:
+            for p in group['params']:
+                if p.grad is None or p.numel() == 0:
+                    continue
+                if p.ndim != 2 or p.grad.is_sparse:
+                    raise ValueError("Anvil requires dense matrix gradients")
+                with torch.autocast(device_type=p.device.type, enabled=False):
+                    g, state = p.grad.float(), self.state[p]
+                    state['step'] = state.get('step', 0) + 1
+                    for key, beta in (('fast', group['fast_beta']), ('slow', group['slow_beta'])):
+                        state[key] = state.get(key, torch.zeros_like(g)).float()
+                        state[key].lerp_(g, 1 - beta)
+                    weight = group['fast_weight'] if state['step'] >= group['engage_step'] else 1.0
+                    velocity = weight * state['fast'] + (1 - weight) * state['slow']
+                    x = g.lerp(velocity, group['momentum']) if group['nesterov'] else velocity
+                    transposed = x.shape[0] > x.shape[1]
+                    x = x.T if transposed else x
+                    x = x / (group['frobenius_margin'] * x.norm() + group['eps'])
+                    for a, b, c in _ANVIL_MAPS:
+                        gram = x @ x.T
+                        x = a * x + (b * gram + c * (gram @ gram)) @ x
+                    update = x.T if transposed else x
+                    m, n = p.shape
+                    scale = 0.2 * math.sqrt(max(m, n)) if group['scale_mode'] == 'moonlight' else math.sqrt(max(1., m / n))
+                    # Decay only weights whose sign agrees with slow momentum.
+                    decay = p.float() * (p.float() * state['slow'] > 0)
+                    p.add_(decay.to(p.dtype), alpha=-group['lr'] * group['weight_decay'])
+                    p.add_(update.to(p.dtype), alpha=-group['lr'] * scale)
+        return loss
+
+
+def _scqr(A: Tensor, eps: float = 1e-7) -> Tensor:
+    """FP32 shifted Cholesky QR, with reduced QR for unstable Gram matrices."""
+    if A.ndim != 2 or min(A.shape) == 0 or A.shape[0] < A.shape[1] or not math.isfinite(eps) or eps <= 0:
+        raise ValueError("Expected nonempty tall matrix and positive eps")
+    with torch.autocast(device_type=A.device.type, enabled=False):
+        a = A.float()
+        # Fake/meta execution has no data on which to select a numerical fallback.
+        from torch._subclasses.fake_tensor import is_fake
+        if is_fake(a) or a.device.type == 'meta':
+            return torch.linalg.qr(a, mode='reduced').Q
+        if not torch.isfinite(a).all():
+            raise ValueError("Cholesky QR requires finite input")
+        a = a / a.norm().clamp_min(torch.finfo(a.dtype).tiny)
+        eye = torch.eye(a.shape[1], device=a.device, dtype=a.dtype)
+        gram = a.T @ a
+        shift = eps * gram.diagonal().mean().clamp_min(torch.finfo(a.dtype).eps)
+        lower, info = torch.linalg.cholesky_ex(gram + shift * eye)
+        if info == 0:
+            q = torch.linalg.solve_triangular(lower, a.T, upper=False).T
+            if torch.isfinite(q).all() and (q.T @ q - eye).abs().max() <= 1e-4:
+                return q
+        q, r = torch.linalg.qr(a, mode='reduced')
+        return q * torch.where(r.diagonal() < 0, -1., 1.)
+
+
+class StreamingMuon(torch.optim.Optimizer):
+    """Cached FP32 subspace iteration and QR polar approximation.
+
+    Full rank is the default; a truncated subspace is an approximation, not
+    an exact SVD polar factor. Zero momentum produces no matrix update.
+    """
+    def __init__(self, params, lr=1e-3, weight_decay=0.01, momentum=0.95,
+                 nesterov=True, subspace_rank=None, scale_mode="moonlight", eps=1e-7):
+        if (not all(math.isfinite(x) for x in (lr, weight_decay, eps))
+                or lr < 0 or weight_decay < 0 or eps <= 0 or not 0 <= momentum < 1
+                or (subspace_rank is not None and (not isinstance(subspace_rank, int) or subspace_rank < 1))
+                or scale_mode not in {"moonlight", "spectral_mup"}):
+            raise ValueError("Invalid StreamingMuon settings")
+        super().__init__(params, dict(lr=lr, weight_decay=weight_decay, momentum=momentum,
+            nesterov=nesterov, subspace_rank=subspace_rank, scale_mode=scale_mode, eps=eps))
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+        for group in self.param_groups:
+            for p in group['params']:
+                if p.grad is None or p.numel() == 0:
+                    continue
+                if p.ndim != 2 or p.grad.is_sparse:
+                    raise ValueError("StreamingMuon requires dense matrix gradients")
+                with torch.autocast(device_type=p.device.type, enabled=False):
+                    g, state = p.grad.float(), self.state[p]
+                    state['momentum_buffer'] = state.get('momentum_buffer', torch.zeros_like(g)).float()
+                    buf = state['momentum_buffer']
+                    buf.lerp_(g, 1 - group['momentum'])
+                    x = g.lerp(buf, group['momentum']) if group['nesterov'] else buf
+                    transposed = x.shape[0] < x.shape[1]
+                    x = x.T if transposed else x
+                    x = x / x.norm().clamp_min(torch.finfo(x.dtype).tiny)
+                    rank = max(1, min(group['subspace_rank'] or min(x.shape), *x.shape))
+                    v = state.get('V')
+                    if v is None:
+                        v = torch.linalg.qr(torch.randn(x.shape[1], rank, device=x.device,
+                                                       dtype=x.dtype), mode='reduced').Q
+                    c = _scqr(x @ v.float(), group['eps'])
+                    v = _scqr(x.T @ c, group['eps'])
+                    state['V'] = v
+                    projected = x @ v
+                    u = _scqr(projected, group['eps'])
+                    # QR completes null columns arbitrarily: never update on them.
+                    active = (u * projected).sum(dim=0).abs() > group['eps']
+                    update = (u * active) @ v.T
+                    update = update.T if transposed else update
+                    m, n = p.shape
+                    scale = .2 * math.sqrt(max(m, n)) if group['scale_mode'] == 'moonlight' else math.sqrt(max(1., m / n))
+                    p.mul_(1 - group['lr'] * group['weight_decay'])
+                    p.add_(update.to(p.dtype), alpha=-group['lr'] * scale)
+        return loss
+
+
 class CautiousMuon(Muon):
     """Mask polar momentum by gradient agreement, with exact active-count scaling."""
     def __init__(self, params, **kwargs):
@@ -810,7 +963,7 @@ class MuonClip(HybridOptimizer):
         self._bounds.clear()
 
 
-SUPPORTED_OPTIMIZERS = ("adamw", "muon_hybrid", "normuon_hybrid", "cautious_adamw", "hyperball_hybrid",
+SUPPORTED_OPTIMIZERS = ("adamw", "muon_hybrid", "normuon_hybrid", "anvil_hybrid", "streaming_muon", "cautious_adamw", "hyperball_hybrid",
                  "soap_hybrid", "dion_hybrid", "mars_hybrid", "sso_hybrid",
                  "galore_hybrid", "lion", "schedule_free", "contra_soft_muon",
                  "transport_muon", "muonr_hybrid", "polar_adamw", "scion_hybrid",
@@ -859,12 +1012,13 @@ def build_optimizer(model, name="muon_hybrid", lr=1e-3, weight_decay=0.01, group
         matrix, layout = _matrix_group_layout(model, matrix, group_mode)
     if matrix:
         if name in {"contra_soft_muon", "transport_muon", "muonr_hybrid", "polar_adamw",
-                    "scion_hybrid", "echelon_hybrid", "adam_atan2"}:
+                    "scion_hybrid", "echelon_hybrid", "adam_atan2", "anvil_hybrid", "streaming_muon"}:
             import inspect
             cls = {"contra_soft_muon": ScheduledMuon, "transport_muon": TransportMuon,
                    "muonr_hybrid": MuonR, "polar_adamw": PolarAdamW,
                    "scion_hybrid": Scion, "echelon_hybrid": Echelon,
-                   "adam_atan2": AdamAtan2}[name]
+                   "adam_atan2": AdamAtan2, "anvil_hybrid": Anvil,
+                   "streaming_muon": StreamingMuon}[name]
             allowed = set(inspect.signature(cls.__init__).parameters) - {"self", "params", "lr", "weight_decay"}
             selected = {k: v for k, v in kwargs.items() if k in allowed}
             decay = 0. if name in {"muonr_hybrid", "scion_hybrid"} else weight_decay
@@ -1130,13 +1284,92 @@ class AdamAtan2(_ReferenceOptimizer):
                            (v / (1 - b2 ** state['step'])).sqrt())
 
 
-def stiefel_tangent_projection(W, G, max_iters=200, tol=1e-5):
+def msign(M: Tensor, *, method: str = "svd", eps: float = 1e-12) -> Tensor:
+    """FP64 SVD polar sign with zero contribution from numerical nullspaces."""
+    if (M.ndim != 2 or min(M.shape) == 0 or not M.is_floating_point()
+            or method != 'svd' or not math.isfinite(eps) or eps <= 0):
+        raise ValueError("Expected a nonempty floating matrix, svd method and positive eps")
+    source = M.cpu() if M.device.type == 'mps' else M
+    with torch.autocast(device_type=source.device.type, enabled=False):
+        x = source.double()
+        if not torch.isfinite(x).all():
+            raise ValueError("Matrix sign requires finite input")
+        u, s, vh = torch.linalg.svd(x, full_matrices=False)
+        mask = s > eps * max(M.shape) * s.amax()
+        return ((u * mask) @ vh).to(device=M.device, dtype=M.dtype)
+
+
+def _exact_msign_skew(S: Tensor) -> Tensor:
+    sign = msign(S)
+    return (sign - sign.T) * .5
+
+
+def _stiefel_inputs(W, G, tol):
+    if (W.ndim != 2 or W.shape != G.shape or min(W.shape) == 0
+            or W.shape[0] < W.shape[1] or not W.is_floating_point()
+            or not G.is_floating_point() or W.device != G.device
+            or not math.isfinite(tol) or tol <= 0):
+        raise ValueError("Expected matching tall floating matrices and positive tolerance")
+    device = 'cpu' if W.device.type == 'mps' else W.device
+    w, g = W.detach().to(device=device, dtype=torch.float64), G.detach().to(device=device, dtype=torch.float64)
+    eye = torch.eye(w.shape[1], device=w.device, dtype=w.dtype)
+    if not torch.isfinite(g).all() or not torch.allclose(w.T @ w, eye, atol=tol, rtol=tol):
+        raise ValueError("W must have orthonormal columns and G must be finite")
+    return w, g
+
+
+def stiefel_tangent_projection_analytic(W: Tensor, G: Tensor, *, use_qr: bool = True,
+                                        tol: float = 1e-4) -> Tensor:
+    """Skew-sign tangent map; tall matrices reduce the SVD to 2m by 2m.
+
+    This agrees with the spectral steepest tangent direction for square W;
+    it need not solve the nuclear-norm dual for rectangular W.
+    """
+    w, g = _stiefel_inputs(W, G, tol)
+    with torch.autocast(device_type=w.device.type, enabled=False):
+        n, m = w.shape
+        if use_qr and n > 2 * m:
+            q, r = torch.linalg.qr(torch.cat((g, w), dim=1), mode='reduced')
+            eye = torch.eye(m, device=w.device, dtype=w.dtype)
+            zero = torch.zeros_like(eye)
+            j = torch.cat((torch.cat((zero, eye), dim=1), torch.cat((-eye, zero), dim=1)), dim=0)
+            s = .5 * (r @ j @ r.T)
+            s = .5 * (s - s.T)
+            phi = q @ (_exact_msign_skew(s) @ (q.T @ w))
+        else:
+            gw = g @ w.T
+            phi = _exact_msign_skew(.5 * (gw - gw.T)) @ w
+    return phi.to(device=W.device, dtype=W.dtype)
+
+
+def stiefel_retract(W: Tensor, phi: Tensor, lr: float, *, tol: float = 1e-5) -> Tensor:
+    """Use scalar retraction when valid, otherwise exact full-rank polar repair."""
+    if not math.isfinite(lr) or lr < 0:
+        raise ValueError("lr must be finite and nonnegative")
+    w, direction = _stiefel_inputs(W, phi, max(tol, 1e-4))
+    if not math.isfinite(tol) or tol <= 0:
+        raise ValueError("tol must be finite and positive")
+    with torch.autocast(device_type=w.device.type, enabled=False):
+        candidate = w - lr * direction
+        result = candidate / math.hypot(1., lr)
+        eye = torch.eye(w.shape[1], device=w.device, dtype=w.dtype)
+        if (result.T @ result - eye).norm() > tol:
+            u, _, vh = torch.linalg.svd(candidate, full_matrices=False)
+            result = u @ vh
+    return result.to(device=W.device, dtype=W.dtype)
+
+
+def stiefel_tangent_projection(W, G, max_iters=200, tol=1e-5, method="dual"):
     """Solve symmetric nuclear-norm dual; return its tangent polar subgradient.
 
     W must have orthonormal columns. A smoothed nuclear norm handles singular
     dual optima, where the polar subgradient is not uniquely determined.
     Raises on a nonconverged dual rather than silently returning a nontangent map.
     """
+    if method == 'analytic':
+        return stiefel_tangent_projection_analytic(W, G, tol=tol)
+    if method != 'dual':
+        raise ValueError("Unknown Stiefel method")
     if W.ndim != 2 or W.shape != G.shape or W.shape[0] < W.shape[1] or max_iters < 1 or tol <= 0:
         raise ValueError("Expected matching tall matrices and positive solver settings")
     device, dtype = W.device, W.dtype
@@ -1146,7 +1379,10 @@ def stiefel_tangent_projection(W, G, max_iters=200, tol=1e-5):
     scale = g.norm().clamp_min(1e-30)
     g = g / scale
     with torch.enable_grad():
-        dual = torch.zeros(w.shape[1], w.shape[1], dtype=w.dtype, requires_grad=True)
+        # For square W the symmetric part cancels at the exact dual optimum.
+        # Starting there also avoids L-BFGS instability at odd-rank skew optima.
+        initial = -(w.T @ g + g.T @ w) / 2 if w.shape[0] == w.shape[1] else torch.zeros(w.shape[1], w.shape[1], dtype=w.dtype)
+        dual = initial.detach().requires_grad_(True)
         optimizer = torch.optim.LBFGS([dual], max_iter=max_iters, tolerance_grad=tol * 0.01,
                                      tolerance_change=1e-14, line_search_fn='strong_wolfe')
         smooth = min(1e-6, tol * 0.01)

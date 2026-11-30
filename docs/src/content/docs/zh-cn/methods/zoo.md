@@ -1,9 +1,9 @@
 ---
-title: 模型预设目录（201 个架构）
-description: 按 10 大家族分类的 201 个规范五轴架构预设清单。
+title: 模型预设目录（212 个架构）
+description: 按 10 大家族分类的 212 个规范五轴架构预设清单。
 ---
 
-本页由 `website/src/data/research_atlas.json` 自动生成，覆盖全部 **10 个架构家族、201 个规范预设**。在[观测台图谱](https://zaychikliu.github.io/lm-hub/#atlas)可按家族筛选、预览架构图或载入五轴设计器。
+本页由 `website/src/data/research_atlas.json` 自动生成，覆盖全部 **10 个架构家族、212 个规范预设**。在[观测台图谱](https://zaychikliu.github.io/lm-hub/#atlas)可按家族筛选、预览架构图或载入五轴设计器。
 
 ## 稠密基线 (`baseline`, 4)
 
@@ -14,7 +14,7 @@ description: 按 10 大家族分类的 201 个规范五轴架构预设清单。
 | [`dense_mha`](https://zaychikliu.github.io/lm-hub/#atlas?preset=dense_mha) (Dense MHA) | `mha` / `rope` / `prenorm` / `swiglu` / `none` | A full multi-head attention baseline. | [arXiv:1706.03762](https://arxiv.org/abs/1706.03762) |
 | [`mha_no_ve`](https://zaychikliu.github.io/lm-hub/#atlas?preset=mha_no_ve) (MHA No Ve) | `mha` / `rope` / `prenorm` / `swiglu` / `none` | Full multi-head attention without value embeddings. | — |
 
-## 线性 / 状态空间 (`linear`, 36)
+## 线性 / 状态空间 (`linear`, 38)
 
 | 预设 (`id`) | 核心轴 (`mixer` / `pe` / `residual` / `ffn` / `loop`) | 关键机制 | arXiv |
 |---|---|---|---|
@@ -51,6 +51,8 @@ description: 按 10 大家族分类的 201 个规范五轴架构预设清单。
 | [`rodimus`](https://zaychikliu.github.io/lm-hub/#atlas?preset=rodimus) (Rodimus) | `rodimus` / `nope` / `prenorm` / `swiglu` / `none` | rodimus causal recurrent token mixing. | — |
 | [`rwkv7`](https://zaychikliu.github.io/lm-hub/#atlas?preset=rwkv7) (RWKV-7) | `rwkv7` / `nope` / `prenorm` / `swiglu` / `none` | rwkv7 causal recurrent token mixing. | [arXiv:2503.14456](https://arxiv.org/abs/2503.14456) |
 | [`stable_gdn2`](https://zaychikliu.github.io/lm-hub/#atlas?preset=stable_gdn2) (Stable Gated DeltaNet-2) | `stable_gdn2` / `nope` / `prenorm` / `swiglu` / `none` | Symmetric erase with decay-constrained recurrent writes. | [arXiv:2611.34051](https://arxiv.org/abs/2611.34051) |
+| [`stable_gdn2_dclamp`](https://zaychikliu.github.io/lm-hub/#atlas?preset=stable_gdn2_dclamp) (Stable GDN-2 Dclamp) | `stable_gdn2` / `nope` / `prenorm` / `swiglu` / `none` | Asymmetric delta updates with a spectral decay clamp. | — |
+| [`stable_gdn2_jproj`](https://zaychikliu.github.io/lm-hub/#atlas?preset=stable_gdn2_jproj) (Stable GDN-2 Jproj) | `stable_gdn2` / `nope` / `prenorm` / `swiglu` / `none` | Asymmetric delta updates with erasure-preserving j projection. | — |
 | [`titans`](https://zaychikliu.github.io/lm-hub/#atlas?preset=titans) (Titans) | `titans` / `nope` / `prenorm` / `swiglu` / `none` | titans causal recurrent token mixing. | [arXiv:2501.00663](https://arxiv.org/abs/2501.00663) |
 | [`ttt_linear`](https://zaychikliu.github.io/lm-hub/#atlas?preset=ttt_linear) (Ttt Linear) | `ttt_linear` / `nope` / `prenorm` / `swiglu` / `none` | ttt_linear causal recurrent token mixing. | — |
 | [`ttt_mlp`](https://zaychikliu.github.io/lm-hub/#atlas?preset=ttt_mlp) (Ttt Mlp) | `ttt_mlp` / `nope` / `prenorm` / `swiglu` / `none` | ttt_mlp causal recurrent token mixing. | — |
@@ -73,7 +75,7 @@ description: 按 10 大家族分类的 201 个规范五轴架构预设清单。
 | [`qsa`](https://zaychikliu.github.io/lm-hub/#atlas?preset=qsa) (Qsa) | `qsa` / `rope` / `prenorm` / `swiglu` / `none` | qsa causal context selection. | — |
 | [`seer`](https://zaychikliu.github.io/lm-hub/#atlas?preset=seer) (Seer) | `seer` / `rope` / `prenorm` / `swiglu` / `none` | seer causal context selection. | — |
 
-## 混合架构 (`hybrid`, 18)
+## 混合架构 (`hybrid`, 19)
 
 | 预设 (`id`) | 核心轴 (`mixer` / `pe` / `residual` / `ffn` / `loop`) | 关键机制 | arXiv |
 |---|---|---|---|
@@ -88,6 +90,7 @@ description: 按 10 大家族分类的 201 个规范五轴架构预设清单。
 | [`hybrid_titans_swa`](https://zaychikliu.github.io/lm-hub/#atlas?preset=hybrid_titans_swa) (Hybrid Titans SWA) | `titans` / `nope` / `prenorm` / `swiglu` / `none` | Periodic attention supplements recurrent token mixing; a mechanism study rather than checkpoint reproduction. | — |
 | [`hymba`](https://zaychikliu.github.io/lm-hub/#atlas?preset=hymba) (Hymba) | `hymba` / `rope` / `prenorm` / `swiglu` / `none` | Parallel attention and state-space heads with causal prefix meta tokens. | [arXiv:2411.13676](https://arxiv.org/abs/2411.13676) |
 | [`jamba_mamba2_hybrid`](https://zaychikliu.github.io/lm-hub/#atlas?preset=jamba_mamba2_hybrid) (Jamba Mamba2 Hybrid) | `mamba2` / `nope` / `prenorm` / `moe` / `none` | Periodic attention supplements recurrent token mixing; a mechanism study rather than checkpoint reproduction. | — |
+| [`k3`](https://zaychikliu.github.io/lm-hub/#atlas?preset=k3) (K3) | `kda` / `nope` / `block_attnres` / `latent_moe` / `none` | KDA and MLA with bounded latent experts. | — |
 | [`kda_hybrid`](https://zaychikliu.github.io/lm-hub/#atlas?preset=kda_hybrid) (KDA Hybrid) | `kda` / `nope` / `prenorm` / `swiglu` / `none` | Three recurrent layers followed by latent attention. | — |
 | [`minimax_lightning_hybrid`](https://zaychikliu.github.io/lm-hub/#atlas?preset=minimax_lightning_hybrid) (Minimax Lightning Hybrid) | `lightning` / `nope` / `prenorm` / `moe` / `none` | Periodic attention supplements recurrent token mixing; a mechanism study rather than checkpoint reproduction. | — |
 | [`moba_hybrid`](https://zaychikliu.github.io/lm-hub/#atlas?preset=moba_hybrid) (Moba Hybrid) | `moba` / `rope` / `prenorm` / `swiglu` / `none` | Block-routed attention followed by a full attention layer. | — |
@@ -150,7 +153,7 @@ description: 按 10 大家族分类的 201 个规范五轴架构预设清单。
 | [`loop_yoco_u_moe`](https://zaychikliu.github.io/lm-hub/#atlas?preset=loop_yoco_u_moe) (Loop Yoco U MoE) | `yoco` / `rope` / `prenorm` / `moe` / `yoco_u` | Repeated self decoding with one shared cross-decoder cache. | [arXiv:2604.01220](https://arxiv.org/abs/2604.01220) |
 | [`t3_looped_moe`](https://zaychikliu.github.io/lm-hub/#atlas?preset=t3_looped_moe) (T3 Looped MoE) | `mha` / `rope` / `prenorm` / `moe` / `prc` | Shared expert core repeated between independent endpoints. | — |
 
-## 残差通道 (`residual`, 27)
+## 残差通道 (`residual`, 29)
 
 | 预设 (`id`) | 核心轴 (`mixer` / `pe` / `residual` / `ffn` / `loop`) | 关键机制 | arXiv |
 |---|---|---|---|
@@ -172,6 +175,8 @@ description: 按 10 大家族分类的 201 个规范五轴架构预设清单。
 | [`model_carving`](https://zaychikliu.github.io/lm-hub/#atlas?preset=model_carving) (Model Carving) | `gqa` / `rope` / `prenorm` / `swiglu` / `none` | Learn static sublayer gates with a sparsity penalty. | [arXiv:2611.27962](https://arxiv.org/abs/2611.27962) |
 | [`model_carving_attnres`](https://zaychikliu.github.io/lm-hub/#atlas?preset=model_carving_attnres) (Model Carving + Block AttnRes) | `gqa` / `rope` / `block_attnres` / `swiglu` / `none` | Static sublayer gates with grouped depth attention. | [arXiv:2611.27962](https://arxiv.org/abs/2611.27962) |
 | [`msar`](https://zaychikliu.github.io/lm-hub/#atlas?preset=msar) (Msar) | `gqa` / `rope` / `msar` / `swiglu` / `none` | msar depth information routing. | — |
+| [`mudd_gqa`](https://zaychikliu.github.io/lm-hub/#atlas?preset=mudd_gqa) (Mudd GQA) | `gqa` / `rope` / `mudd` / `swiglu` / `none` | Multiway dynamic dense skip connections with grouped-query attention. | [arXiv:2502.12170](https://arxiv.org/abs/2502.12170) |
+| [`nanogpt_speedrun`](https://zaychikliu.github.io/lm-hub/#atlas?preset=nanogpt_speedrun) (NanoGPT Speedrun Synthesis) | `gqa` / `half_truncated_rope` / `mudd` / `relu2` / `none` | A compact synthesis of public speedrun mechanisms. | — |
 | [`ngpt`](https://zaychikliu.github.io/lm-hub/#atlas?preset=ngpt) (Ngpt) | `gqa` / `rope` / `ngpt` / `swiglu` / `none` | ngpt depth information routing. | — |
 | [`perinorm_gqa`](https://zaychikliu.github.io/lm-hub/#atlas?preset=perinorm_gqa) (Perinorm GQA) | `gqa` / `rope` / `perinorm` / `swiglu` / `none` | Grouped-query attention with an explicit residual-path study. | — |
 | [`residual_standard`](https://zaychikliu.github.io/lm-hub/#atlas?preset=residual_standard) (Residual Standard) | `gqa` / `rope` / `prenorm` / `swiglu` / `none` | Standard pre-normalized residual addition. | — |
@@ -182,7 +187,7 @@ description: 按 10 大家族分类的 201 个规范五轴架构预设清单。
 | [`whitematter`](https://zaychikliu.github.io/lm-hub/#atlas?preset=whitematter) (Whitematter) | `gqa` / `rope` / `whitematter` / `swiglu` / `none` | whitematter depth information routing. | — |
 | [`xhc`](https://zaychikliu.github.io/lm-hub/#atlas?preset=xhc) (Xhc) | `gqa` / `rope` / `xhc` / `swiglu` / `none` | xhc depth information routing. | — |
 
-## 混合专家 (`moe`, 18)
+## 混合专家 (`moe`, 19)
 
 | 预设 (`id`) | 核心轴 (`mixer` / `pe` / `residual` / `ffn` / `loop`) | 关键机制 | arXiv |
 |---|---|---|---|
@@ -198,6 +203,7 @@ description: 按 10 大家族分类的 201 个规范五轴架构预设清单。
 | [`moe_mhc`](https://zaychikliu.github.io/lm-hub/#atlas?preset=moe_mhc) (MoE mHC) | `gqa` / `rope` / `mhc` / `moe` / `none` | Compact expert-routing mechanism study; not a published checkpoint recipe. | — |
 | [`moe_mqb`](https://zaychikliu.github.io/lm-hub/#atlas?preset=moe_mqb) (MoE Mqb) | `gqa` / `rope` / `prenorm` / `moe` / `none` | Sparse expert dispatch with mqb balancing. | — |
 | [`moe_mtp`](https://zaychikliu.github.io/lm-hub/#atlas?preset=moe_mtp) (MoE MTP) | `gqa` / `rope` / `prenorm` / `moe` / `none` | Compact expert-routing mechanism study; not a published checkpoint recipe. | — |
+| [`moe_no_renorm`](https://zaychikliu.github.io/lm-hub/#atlas?preset=moe_no_renorm) (MoE No Renorm) | `gqa` / `rope` / `prenorm` / `moe` / `none` | Top-k softmax gates retain their selected probability mass. | — |
 | [`moe_quantile`](https://zaychikliu.github.io/lm-hub/#atlas?preset=moe_quantile) (MoE Quantile) | `gqa` / `rope` / `prenorm` / `moe` / `none` | Sparse expert dispatch with quantile balancing. | — |
 | [`moe_shared_pool`](https://zaychikliu.github.io/lm-hub/#atlas?preset=moe_shared_pool) (MoE Shared Pool) | `gqa` / `rope` / `prenorm` / `moe` / `none` | Experts shared between transformer layers. | — |
 | [`moe_zero_top_p`](https://zaychikliu.github.io/lm-hub/#atlas?preset=moe_zero_top_p) (MoE Zero Top P) | `gqa` / `rope` / `prenorm` / `moe` / `none` | Sparse expert dispatch with zero_expert_top_p balancing. | — |
@@ -223,7 +229,7 @@ description: 按 10 大家族分类的 201 个规范五轴架构预设清单。
 | [`sps_gqa`](https://zaychikliu.github.io/lm-hub/#atlas?preset=sps_gqa) (Sps GQA) | `gqa` / `rope` / `prenorm` / `swiglu` / `none` | Separate prediction stream with grouped-query attention. | — |
 | [`xgram_gqa`](https://zaychikliu.github.io/lm-hub/#atlas?preset=xgram_gqa) (Xgram GQA) | `gqa` / `rope` / `prenorm` / `swiglu` / `none` | Grouped-query attention with xgram external memory. | — |
 
-## 位置与修饰算子 (`others`, 28)
+## 位置与修饰算子 (`others`, 33)
 
 | 预设 (`id`) | 核心轴 (`mixer` / `pe` / `residual` / `ffn` / `loop`) | 关键机制 | arXiv |
 |---|---|---|---|
@@ -242,16 +248,21 @@ description: 按 10 大家族分类的 201 个规范五轴架构预设清单。
 | [`gated_attention_headwise`](https://zaychikliu.github.io/lm-hub/#atlas?preset=gated_attention_headwise) (Gated Attention Headwise) | `gqa` / `rope` / `prenorm` / `swiglu` / `none` | One attention output gate per head. | — |
 | [`gau_relu2`](https://zaychikliu.github.io/lm-hub/#atlas?preset=gau_relu2) (Gau Relu2) | `gau_relu2` / `rope` / `prenorm` / `swiglu` / `none` | gau_relu2 attention mechanism ablation. | — |
 | [`grape_gqa`](https://zaychikliu.github.io/lm-hub/#atlas?preset=grape_gqa) (Grape GQA) | `gqa` / `grape` / `prenorm` / `swiglu` / `none` | Grouped-query attention with grape positions. | — |
+| [`half_trunc_rope_gqa`](https://zaychikliu.github.io/lm-hub/#atlas?preset=half_trunc_rope_gqa) (Half Trunc RoPE GQA) | `gqa` / `half_truncated_rope` / `prenorm` / `swiglu` / `none` | Half-truncated rotary positions with grouped-query attention. | — |
 | [`hysparse2`](https://zaychikliu.github.io/lm-hub/#atlas?preset=hysparse2) (Hysparse2) | `hysparse2` / `rope` / `prenorm` / `swiglu` / `none` | hysparse2 attention mechanism ablation. | — |
 | [`inkling_rel`](https://zaychikliu.github.io/lm-hub/#atlas?preset=inkling_rel) (Inkling Rel) | `inkling_rel` / `nope` / `prenorm` / `swiglu` / `none` | Query-dependent learned relative positional attention. | — |
+| [`isru_softcap_gqa`](https://zaychikliu.github.io/lm-hub/#atlas?preset=isru_softcap_gqa) (Isru Softcap GQA) | `gqa` / `rope` / `prenorm` / `swiglu` / `none` | Inverse-square-root softcapping of language-model logits. | — |
 | [`lfm2_conv`](https://zaychikliu.github.io/lm-hub/#atlas?preset=lfm2_conv) (Lfm2 Conv) | `lfm2_conv` / `rope` / `prenorm` / `swiglu` / `none` | lfm2_conv attention mechanism ablation. | — |
 | [`multimax`](https://zaychikliu.github.io/lm-hub/#atlas?preset=multimax) (Multimax) | `multimax` / `rope` / `prenorm` / `swiglu` / `none` | multimax attention mechanism ablation. | — |
+| [`paired_head_gqa`](https://zaychikliu.github.io/lm-hub/#atlas?preset=paired_head_gqa) (Paired Head GQA) | `gqa` / `rope` / `prenorm` / `swiglu` / `none` | Paired query heads and key offsets with grouped-query attention. | — |
 | [`param_free_rms_gqa`](https://zaychikliu.github.io/lm-hub/#atlas?preset=param_free_rms_gqa) (Param Free Rms GQA) | `gqa` / `rope` / `prenorm` / `swiglu` / `none` | Grouped-query attention with an explicit normalization study. | — |
 | [`partial_rope_gqa`](https://zaychikliu.github.io/lm-hub/#atlas?preset=partial_rope_gqa) (Partial RoPE GQA) | `gqa` / `partial_rope` / `prenorm` / `swiglu` / `none` | Grouped-query attention with an explicit positional encoding study. | [arXiv:2104.09864](https://arxiv.org/abs/2104.09864) |
 | [`rope2d_gqa`](https://zaychikliu.github.io/lm-hub/#atlas?preset=rope2d_gqa) (Rope2d GQA) | `gqa` / `rope_2d` / `prenorm` / `swiglu` / `none` | Grouped-query attention with rope_2d positions. | — |
 | [`row_l2_attn`](https://zaychikliu.github.io/lm-hub/#atlas?preset=row_l2_attn) (Row L2 Attn) | `row_l2_attn` / `rope` / `prenorm` / `swiglu` / `none` | row_l2_attn attention mechanism ablation. | — |
 | [`seednorm_gqa`](https://zaychikliu.github.io/lm-hub/#atlas?preset=seednorm_gqa) (Seednorm GQA) | `gqa` / `rope` / `prenorm` / `swiglu` / `none` | Grouped-query attention with an explicit normalization study. | — |
+| [`situ_glu_gqa`](https://zaychikliu.github.io/lm-hub/#atlas?preset=situ_glu_gqa) (Situ Glu GQA) | `gqa` / `rope` / `prenorm` / `situ_glu` / `none` | Bounded SiTU-GLU feed-forward activations with grouped-query attention. | — |
 | [`swa`](https://zaychikliu.github.io/lm-hub/#atlas?preset=swa) (SWA) | `swa` / `rope` / `prenorm` / `swiglu` / `none` | swa attention mechanism ablation. | — |
+| [`tsallis_fy_gqa`](https://zaychikliu.github.io/lm-hub/#atlas?preset=tsallis_fy_gqa) (Tsallis Fy GQA) | `gqa` / `rope` / `prenorm` / `swiglu` / `none` | Tsallis Fenchel-Young language loss with alpha 1.5. | — |
 | [`wall_attn`](https://zaychikliu.github.io/lm-hub/#atlas?preset=wall_attn) (Wall Attn) | `wall_attn` / `rope` / `prenorm` / `swiglu` / `none` | wall_attn attention mechanism ablation. | — |
 | [`xsa`](https://zaychikliu.github.io/lm-hub/#atlas?preset=xsa) (Xsa) | `gqa` / `rope` / `prenorm` / `swiglu` / `none` | Remove the self-value projection in FP32. | — |
 | [`yarn_gqa`](https://zaychikliu.github.io/lm-hub/#atlas?preset=yarn_gqa) (YaRN GQA) | `gqa` / `yarn` / `prenorm` / `swiglu` / `none` | Grouped-query attention with an explicit positional encoding study. | [arXiv:2309.00071](https://arxiv.org/abs/2309.00071) |

@@ -5,14 +5,14 @@ description: 优化器、精度与训练目标 reference mechanisms, interfaces,
 
 优化器、精度和训练目标独立于架构。比较机制时应同时记录三者。公开接口位于 `lmhub/optim/optimizers.py`、`optim/precision.py`、`rl/algorithms.py` 和 `dlm/diffusion.py`。[比较优化器](https://zaychikliu.github.io/lm-hub/#ablations?suite=optimizer_comparison)。
 
-## 22 个优化器选项
+## 24 个优化器选项
 
 `build_optimizer(model, name, lr, weight_decay, group_mode)` 分发下列 `SUPPORTED_OPTIMIZERS`。这些名称指当前实现与混合组合，不表示已复现各论文的完整训练配方。
 
 | 系列 | 注册名称 |
 |---|---|
 | 自适应与符号更新 | `adamw`, `cautious_adamw`, `ademamix`, `lion`, `schedule_free`, `adam_atan2` |
-| 极分解与矩阵更新 | `muon_hybrid`, `normuon_hybrid`, `cautious_muon`, `muon_clip`, `contra_soft_muon`, `transport_muon`, `muonr_hybrid`, `polar_adamw` |
+| 极分解与矩阵更新 | `muon_hybrid`, `normuon_hybrid`, `cautious_muon`, `muon_clip`, `contra_soft_muon`, `transport_muon`, `muonr_hybrid`, `polar_adamw`, `anvil_hybrid`, `streaming_muon` |
 | 预条件与低秩 | `soap_hybrid`, `dion_hybrid`, `mars_hybrid`, `sso_hybrid`, `galore_hybrid` |
 | 约束与谱更新 | `hyperball_hybrid`, `scion_hybrid`, `echelon_hybrid` |
 
@@ -113,3 +113,30 @@ L_GMPO = −mean_valid-responses(A_i r_i)
 记录架构、优化器角色映射、学习率、衰减、精度模拟、目标归约方式、token 数与随机种子。等价 FP32 路径要求 `max_abs_diff < 1e-4`，近似路径需要单独报告误差与质量。明确区分 T0 合成诊断、分片预训练、解析系统估计和计划中的 T3 规模结果。
 
 可用 `NMSE = sum((Q(x)−x)^2) / max(sum(x^2), ε)` 衡量归一化失真，并单独统计有限格式边界上的饱和。MX 格式共享二次幂块 scale，本地 NVFP4 则用 E4M3 与张量 scale 表示块 scale。这些模拟用于分析数值误差，不测量加速器打包、吞吐或能耗。
+
+## ANVIL、流式更新与缩放方式
+
+`anvil_hybrid` 将符合条件的矩阵交给本地 `Anvil`。快慢两条 EMA 从第一步开始积累，在可配置的预热后混合。混合方向除以 `frobenius_margin × ||M||_F + ε`，再经过六次 minimax 五次多项式映射。权重与慢动量同号时才执行谨慎权重衰减。[modded-nanogpt PR #360](https://github.com/KellerJordan/modded-nanogpt/pull/360) 的 ANVIL2 作者是 Deven Pietrzak。本地 FP32 实现默认预热更短，不复现该纪录的内核和调度。
+
+`streaming_muon` 跨步缓存右子空间，交替对 `M V` 和 `Mᵀ Q` 做 QR，再构造 `U Vᵀ`。SCQR 使用带偏移的 Cholesky 分解与三角求解，分解或正交性检查失败时回退到标准 QR。默认使用满秩；截断子空间和每步一次迭代仍属于对收敛极分解的近似。[流式迭代入门](https://spaces.ac.cn/archives/11654)和 [SCQR 改进](https://spaces.ac.cn/archives/11697)给出背景，后者注明 @YouJiacheng 与 Kimi 对计算顺序优化的贡献。本地参考未实现其中全部调度优化。
+
+对形状为 `(m, n) = (out, in)` 的 PyTorch 权重，`scale_mode='moonlight'` 使用 `0.2 sqrt(max(m,n))`，`spectral_mup` 使用 `sqrt(max(1,m/n))`。后者虽然在本地命名为 `spectral_mup`，实际保留了 KellerJordan 官方版的下限；不截断的 MuP 是 `sqrt(m/n)`。[缩放分析](https://spaces.ac.cn/archives/11772)区分了这些方式。实验应同时记录缩放模式和学习率。
+
+[Adam 等 beta 讨论](https://spaces.ac.cn/archives/11593)提供了测试 `β1=β2` 的动机，不能据此声称它普遍最优。epsilon 可忽略时，对整个梯度序列乘同一个正数会在 Adam 的矩比值中抵消，beta 不相等也具有这个性质。随时间变化的缩放属于另一种干预，单凭 beta 相等不能推出对任意梯度调度都不变。
+
+## Stiefel 解析映射
+
+本地解析函数对列正交的 `W ∈ R^(n×m)` 构造 `A = (G Wᵀ − W Gᵀ)/2` 和 `Φ = msign(A) W`。当 `n > 2m` 时，对 `[G,W]` 做 reduced QR，将反对称矩阵运算缩到最多 `2m × 2m`。参见 [Stiefel 解析讨论](https://spaces.ac.cn/archives/11864)。应分别检查 `WᵀΦ + ΦᵀW` 和回缩后的正交性。本地源码明确限制其与谱最速下降的等价范围。矩形情形的 skew-sign 映射未必求解核范数对偶问题，对偶求解器仍是单独路径。
+
+## Softcap 与适当评分目标
+
+本地 ISRU softcap 在 `c > 0` 时为 `c z / sqrt(z²+c²)`，将 logits 限幅，其尾部导数按多项式衰减；tanh 版本为 `c tanh(z/c)`。`isru_softcap_gqa` 用于数值机制参考。
+
+[交叉熵之外的 LM Loss](https://spaces.ac.cn/archives/11854)从学习分布与配套输出激活讨论目标选择。本地 `lmhub/losses.py` 提供球面、Rényi 和 Tsallis Fenchel–Young 目标。当 `1 < α <= 2` 时，Tsallis 使用 entmax 概率 `q`，正熵项为 `Hα(q) = (1−Σqᵢ^α)/(α(α−1))`。
+
+```text
+L(z,y) = <q,z> + Hα(q) − z_y
+∇_z L = q − one_hot(y)
+```
+
+熵项符号影响目标与梯度。该目标需要配套的概率映射。应比较校准和下游质量，另行用相同方法计算验证集 NLL；不同评分规则的原始损失不能直接比较。

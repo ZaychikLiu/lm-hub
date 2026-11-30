@@ -4,6 +4,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { spawnSync } from 'node:child_process';
 import {
+  ConfigSummarySchema,
   parseArenaCards,
   parseBenchmarkData,
   parseResearchAtlas,
@@ -69,4 +70,50 @@ test('nested measured fields reject non-finite values', () => {
   const raw = readJson('benchmark_data.json');
   raw.systems.roofline[0].prefill_ai = Infinity;
   assert.throws(() => parseBenchmarkData(raw));
+});
+
+
+test('catalog matches the current 212 architectures, 24 optimizers and 36 labs', () => {
+  const atlas = parseResearchAtlas(readJson('research_atlas.json'));
+  const benchmark = parseBenchmarkData(readJson('benchmark_data.json'));
+  assert.equal(atlas.preset_count, 212);
+  assert.equal(atlas.landscape.optimizer_count, 24);
+  assert.equal(atlas.landscape.conjecture_lab_count, 36);
+  assert.equal(benchmark.conjectures.lab_count, 36);
+  for (const name of ['k3', 'nanogpt_speedrun', 'situ_glu_gqa', 'mudd_gqa', 'half_trunc_rope_gqa', 'isru_softcap_gqa', 'tsallis_fy_gqa', 'paired_head_gqa', 'stable_gdn2_dclamp', 'stable_gdn2_jproj', 'moe_no_renorm']) {
+    const preset = atlas.presets.find((p) => p.name === name);
+    assert.ok(preset, name);
+    assert.equal(preset.cost_audit_complete, true, name);
+    assert.ok(preset.cost_audit.params_total > 0, name);
+  }
+});
+
+test('new config fields are validated rather than silently passed through', () => {
+  const schema = ConfigSummarySchema.partial();
+  assert.equal(schema.parse({ softcap_mode: 'isru', lm_loss_mode: 'tsallis_fy', lm_loss_alpha: 1.5, stable_gdn2_mode: 'j_proj', value_embed_pattern: 'ends', moe_expert_ffn: 'situ_glu' }).softcap_mode, 'isru');
+  for (const bad of [{ softcap_mode: 'unknown' }, { lm_loss_mode: 'unknown' }, { stable_gdn2_mode: 'unknown' }, { value_embed_pattern: 'unknown' }, { paired_heads: 'true' }, { moe_renorm: 0 }, { lm_loss_alpha: Infinity }, { situ_beta1: NaN }]) {
+    assert.equal(schema.safeParse(bad).success, false);
+  }
+});
+
+test('frontend optimizer choices and exported catalog agree with backend registrations', async () => {
+  const { COMPOSER_OPTIMIZERS } = await import('../src/lib/composerConfig.ts');
+  const result = spawnSync('python3', ['-B', '-c', `
+import ast, json
+from lmhub.models.registry import PRESETS
+
+def assignment(filename, name):
+    tree = ast.parse(open(filename).read())
+    return next(node.value for node in tree.body if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets))
+optimizers = ast.literal_eval(assignment('lmhub/optim/optimizers.py', 'SUPPORTED_OPTIMIZERS'))
+presets = ast.literal_eval(assignment('lmhub/experiments/runner.py', 'DEFAULT_PRESETS'))
+labs = assignment('lmhub/experiments/conjectures.py', '_SPECS')
+print(json.dumps({'optimizers': optimizers, 'default_presets': presets, 'labs': len(labs.elts), 'presets': list(PRESETS)}))
+`], { cwd: path.resolve(ROOT, '..'), encoding: 'utf8', env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
+  assert.equal(result.status, 0, result.stderr);
+  const backend = JSON.parse(result.stdout);
+  assert.deepEqual([...COMPOSER_OPTIMIZERS], backend.optimizers);
+  assert.equal(backend.default_presets.length, 55);
+  assert.equal(backend.labs, 36);
+  assert.deepEqual(readJson('research_atlas.json').presets.map((p) => p.name).sort(), backend.presets.sort());
 });

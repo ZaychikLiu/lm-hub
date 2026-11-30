@@ -158,5 +158,16 @@
   "ouro_entropy_weight": 0.01,
   "act_ponder_weight": 0.01,
   "circle_max_steps": 0,
-  "loopformer_mod_bound": 0.5
+  "loopformer_mod_bound": 0.5,
+  "softcap_mode": "tanh",
+  "lm_loss_mode": "cross_entropy",
+  "lm_loss_alpha": 1.5,
+  "stable_gdn2_mode": "symmetric",
+  "key_offset": false,
+  "paired_heads": false,
+  "value_embed_pattern": "all",
+  "situ_beta1": 4.0,
+  "situ_beta2": 25.0,
+  "moe_bottleneck_norm": false,
+  "moe_renorm": true
 }

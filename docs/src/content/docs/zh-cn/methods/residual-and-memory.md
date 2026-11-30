@@ -72,3 +72,11 @@ m = Σ_((i,j)∈TopK) softmax(score)_(i,j) V_(i,j)
 ## 实验与解释
 
 可比较[残差与循环 MoE](https://zaychikliu.github.io/lm-hub/#ablations?suite=residual_highways_x_looped_moe)和[记忆混合](https://zaychikliu.github.io/lm-hub/#ablations?suite=cross_axis_hybrid_and_memory_loop_moe)。检查流形状、因果前缀、门控梯度、表索引和 FP32 等价路径误差低于 `1e-4`。报告额外深度来源激活、记忆表参数和检索计算。T0 合成结果不能证明广泛的推理或语言质量提升。
+
+## MUDD 与 speedrun 组合
+
+本地 `residual='mudd'` 从最新状态的 RMS 归一化结果预测带符号的深度源权重，将加权和加回最新状态。预测器零初始化，对应恒等路径。[PR #259](https://github.com/KellerJordan/modded-nanogpt/pull/259) 在 speedrun 最后两层引入 MUDDFormer 连接；[PR #315](https://github.com/KellerJordan/modded-nanogpt/pull/315) 加入 MUDD 生成的门控和轻量 DC。本地深度混合器未复现其中全部注意力门控路径。
+
+[modded-nanogpt 仓库](https://github.com/KellerJordan/modded-nanogpt)记录了包括 @YouJiacheng 在内的注意力和位置机制贡献。本地 `half_truncated_rope` 旋转一半坐标对，其余频率为零。Partial Key Offset（`key_offset=True`）将 key 的后半维度向后移一个因果 token。Paired-Head Attention（`paired_heads=True`）让相邻两个头共同访问允许 token 的两个头，要求头数为偶数。
+
+`nanogpt_speedrun` 组合 MUDD、Half-Truncated RoPE、ReLU²、Q/K/V 归一化、Smear、Backout、XSA、ISRU 与 value embedding。`value_embed_pattern='ends'` 在深度至少为六时应用于前三层和后三层，更浅时只用于首尾两层。Partial Key Offset 与 Paired-Head Attention 是独立开关，该组合未启用它们。这些可移植组合不能证明 speedrun 计时或预训练质量。

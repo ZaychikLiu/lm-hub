@@ -45,6 +45,41 @@ export interface CalibrationInfo {
 }
 
 export interface ConfigSummary {
+  softcap_mode?: 'tanh' | 'isru';
+  lm_loss_mode?: 'cross_entropy' | 'spherical' | 'renyi' | 'tsallis_fy';
+  stable_gdn2_mode?: 'symmetric' | 'd_clamp' | 'j_proj';
+  value_embed_pattern?: 'all' | 'ends';
+  moe_expert_ffn?: 'swiglu' | 'relu2' | 'conv_swiglu' | 'situ_glu';
+  layer_mixers?: string[];
+  hybrid_global_mixer?: string;
+  hybrid_global_pe?: string;
+  lm_loss_alpha?: number;
+  situ_beta1?: number;
+  situ_beta2?: number;
+  logit_softcap?: number;
+  rope_base?: number;
+  hybrid_global_every?: number;
+  vocab_size?: number;
+  kv_lora_rank?: number;
+  q_lora_rank?: number;
+  rope_head_dim?: number;
+  moe_num_shared?: number;
+  window_size?: number;
+  engram_table_size?: number;
+  engram_dim?: number;
+  engram_ngram?: number;
+  dsa_indexer_dim?: number;
+  key_offset?: boolean;
+  paired_heads?: boolean;
+  moe_bottleneck_norm?: boolean;
+  moe_renorm?: boolean;
+  qk_norm?: boolean;
+  v_norm?: boolean;
+  use_value_embed?: boolean;
+  use_smear?: boolean;
+  use_backout?: boolean;
+  tie_embeddings?: boolean;
+  attnres_separate_sublayers?: boolean;
   d_model: number;
   n_layers: number;
   n_heads: number;
@@ -504,6 +539,7 @@ export interface BenchmarkData {
 }
 
 export interface PresetRecord {
+  public_url?: string;
   name: string;
   family: string;
   title: string;

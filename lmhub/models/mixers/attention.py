@@ -80,9 +80,31 @@ def _value_like(value: Tensor, target: Tensor) -> Tensor:
     return value
 
 
+def _has_value_embed(config: LMConfig, layer_idx: int) -> bool:
+    if not config.use_value_embed:
+        return False
+    if getattr(config, "value_embed_pattern", "all") == "all":
+        return True
+    if config.n_layers >= 6:
+        return layer_idx < 3 or layer_idx >= config.n_layers - 3
+    return layer_idx == 0 or layer_idx == config.n_layers - 1
+
+
+def _apply_softcap(scores: Tensor, cfg: LMConfig) -> Tensor:
+    cap = cfg.logit_softcap
+    if cap <= 0:
+        return scores
+    if getattr(cfg, "softcap_mode", "tanh") == "isru":
+        return cap * scores * torch.rsqrt(scores.square() + cap * cap)
+    return cap * torch.tanh(scores / cap)
+
+
 def _rope(config: LMConfig, dim: int, pe_type: str):
     if pe_type in ("nope", "alibi"):
         return None
+    if pe_type == "half_truncated_rope":
+        return RotaryEmbedding(dim, base=config.rope_base,
+                               yarn_scale=config.yarn_scale, half_truncated=True)
     if pe_type == "rope_2d":
         return RoPE2D(dim, base=config.rope_base, grid_width=max(1, config.window_size))
     if pe_type == "grape":
@@ -119,6 +141,8 @@ class StandardAttentionMixer(nn.Module):
         self.config, self.layer_idx = config, layer_idx
         self.mixer_type, self.pe_type = mixer_type, pe_type
         self.n_heads, self.head_dim = config.n_heads, config.head_dim
+        if getattr(config, "paired_heads", False) and self.n_heads % 2:
+            raise ValueError("Paired-head attention requires an even number of heads")
         if mixer_type == "lfm2_conv":
             self.conv_in = nn.Linear(config.d_model, 3 * config.d_model, bias=False)
             self.short_conv = CausalShortConv1d(config.d_model, config.conv_kernel_size)
@@ -150,7 +174,7 @@ class StandardAttentionMixer(nn.Module):
         self.forget_proj = nn.Linear(config.d_model, self.n_heads) if mixer_type == "fox" else None
         self.q2_proj = nn.Linear(config.d_model, self.n_heads * self.head_dim, bias=False) if config.use_softdelta else None
         self.delta_logit = nn.Parameter(torch.zeros(self.n_heads)) if config.use_softdelta else None
-        self.value_embed = nn.Embedding(config.vocab_size, self.n_kv_heads * self.head_dim) if config.use_value_embed else None
+        self.value_embed = nn.Embedding(config.vocab_size, self.n_kv_heads * self.head_dim) if _has_value_embed(config, layer_idx) else None
         self.inkling = InklingRelPosBias(config.d_model, self.n_heads,
             d_rel=getattr(config, "inkling_d_rel", 16), rel_extent=getattr(config, "inkling_rel_extent", 128),
             scale_by_sqrt_d=getattr(config, "inkling_scale_by_sqrt_d", False)) if mixer_type == "inkling_rel" else None
@@ -206,6 +230,10 @@ class StandardAttentionMixer(nn.Module):
         else:
             k, v = shared_kv
         q, k = _apply_position(self.rotary, q, k, shared_kv is not None)
+        if getattr(self.config, "key_offset", False) and shared_kv is None:
+            split = self.head_dim // 2
+            k_tail_shifted = F.pad(k[..., :-1, split:], (0, 0, 1, 0))
+            k = torch.cat((k[..., :split], k_tail_shifted), dim=-1)
         return q, k, v
 
     def _summary_attention(self, x, q, k, v, scores, causal):
@@ -260,15 +288,54 @@ class StandardAttentionMixer(nn.Module):
         gate = F.linear(x.float(), self.branch_gate.weight.float(), self.branch_gate.bias.float()).transpose(1, 2).sigmoid().unsqueeze(-1)
         return local_out * (1 - gate) + memory_out * gate
 
+    def _attend_paired(self, x: Tensor, q: Tensor, k: Tensor, v: Tensor):
+        """Adjacent heads share attention over both heads of each causal token."""
+        cfg = self.config
+        b, h, t, d = q.shape
+        if h != self.n_heads or k.shape != q.shape or v.shape != q.shape:
+            raise ValueError("Paired-head attention requires matching expanded Q/K/V shapes")
+        pairs = h // 2
+
+        def interleave(z):
+            return z.reshape(b, pairs, 2, t, d).transpose(2, 3).reshape(b, pairs, 2 * t, d)
+
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            qp, kp, vp = (interleave(z.float()) for z in (q, k, v))
+            scores = qp @ kp.transpose(-1, -2) / math.sqrt(d)
+            token = torch.arange(2 * t, device=q.device) // 2
+            distance = token[:, None] - token[None, :]
+            mask = distance >= 0
+            if self.mixer_type == "swa":
+                mask = mask & (distance < cfg.window_size)
+            scores = _apply_softcap(scores, cfg).masked_fill(~mask, -torch.inf)
+            probs = scores.softmax(-1)
+            out_p = F.dropout(probs, cfg.dropout, self.training) @ vp
+            out = out_p.reshape(b, pairs, t, 2, d).transpose(2, 3).reshape(b, h, t, d)
+            if cfg.use_xsa:
+                out = apply_xsa(out, v.float())
+            with torch.no_grad():
+                self.last_telemetry = {
+                    "max_attn_logit": _safe_float(scores.amax()),
+                    "attn_entropy": _safe_float(-(probs * probs.clamp_min(1e-30).log()).sum(-1).mean()),
+                    "qk_norm_rms": _safe_float(((q.float().square().mean() + k.float().square().mean()) / 2).sqrt()),
+                }
+        return out.to(x.dtype)
+
     def _attend(self, x: Tensor, q: Tensor, k: Tensor, v: Tensor):
         cfg = self.config
         t, s = q.shape[-2], k.shape[-2]
         k, v = _expand_heads(k, self.n_heads), _expand_heads(v, self.n_heads)
+        if getattr(cfg, "paired_heads", False):
+            if self.n_heads % 2:
+                raise ValueError("Paired-head attention requires an even number of heads")
+            if t == s:
+                return self._attend_paired(x, q, k, v)
         standard = (self.mixer_type in {"mha", "gqa", "mqa"} and t == s
                     and self.pe_type != "alibi" and self.inkling is None
                     and not cfg.learnable_sink and not cfg.use_xsa
                     and not cfg.use_softdelta and not cfg.use_diff_attn_v2
-                    and cfg.output_gate == "none" and cfg.logit_softcap == 0)
+                    and cfg.output_gate == "none" and cfg.logit_softcap == 0
+                    and not getattr(cfg, "paired_heads", False))
         if cfg.backend not in {"reference", "reference_cpu", "eager"} and standard:
             out = F.scaled_dot_product_attention(q, k, v,
                 dropout_p=cfg.dropout if self.training else 0.0, is_causal=True)
@@ -308,8 +375,7 @@ class StandardAttentionMixer(nn.Module):
                 scores = slopes[1] * scores + (slopes[0] - slopes[1]) * (scores - low).clamp(max=0) + (slopes[2] - slopes[1]) * (scores - high).clamp(min=0)
             if self.pe_type == "alibi":
                 scores = scores + build_alibi_bias(self.n_heads, s, x.device, torch.float32)[..., -t:, :]
-            if cfg.logit_softcap > 0:
-                scores = cfg.logit_softcap * torch.tanh(scores / cfg.logit_softcap)
+            scores = _apply_softcap(scores, cfg)
             scores = scores.masked_fill(~mask, -torch.inf)
             lse = torch.logsumexp(scores, dim=-1, keepdim=True) if self.sink_bias is not None else None
             summary = self.mixer_type in {"csa2", "ksa", "maglev", "nha"}
@@ -423,7 +489,7 @@ class MLAMixer(nn.Module):
         self.k_norm = RMSNorm(d, config.norm_eps) if config.mla_qk_norm else nn.Identity()
         self.out_proj = nn.Linear(h * vd, config.d_model, bias=False)
         self.output_gate = OutputGate(config.d_model, h, vd, config.output_gate)
-        self.value_embed = nn.Embedding(config.vocab_size, config.n_kv_heads * vd) if config.use_value_embed else None
+        self.value_embed = nn.Embedding(config.vocab_size, config.n_kv_heads * vd) if _has_value_embed(config, layer_idx) else None
         self.last_telemetry = {}
 
     def set_step(self, step: int) -> None:
@@ -462,8 +528,7 @@ class MLAMixer(nn.Module):
             scores = scores / math.sqrt(self.head_dim + self.rope_dim)
             if self.pe_type == "alibi":
                 scores = scores + build_alibi_bias(self.n_heads, s, x.device, torch.float32)[..., -t:, :]
-            if cfg.logit_softcap > 0:
-                scores = cfg.logit_softcap * torch.tanh(scores / cfg.logit_softcap)
+            scores = _apply_softcap(scores, cfg)
             causal = torch.arange(s, device=x.device)[None, :] <= (torch.arange(t, device=x.device) + s - t)[:, None]
             scores = scores.masked_fill(~causal, -torch.inf)
             p = torch.softmax(scores, -1)
@@ -614,9 +679,7 @@ class TPAMixer(nn.Module):
             scores = q.float() @ k.float().transpose(-1, -2) / math.sqrt(self.head_dim)
             if self.pe_type == "alibi":
                 scores = scores + build_alibi_bias(self.n_heads, s, x.device, torch.float32)[..., -t:, :]
-            if self.config.logit_softcap > 0:
-                cap = self.config.logit_softcap
-                scores = cap * torch.tanh(scores / cap)
+            scores = _apply_softcap(scores, self.config)
             mask = torch.arange(s, device=x.device)[None, :] <= (torch.arange(t, device=x.device) + s - t)[:, None]
             scores = scores.masked_fill(~mask, -torch.inf)
             weights = scores.softmax(-1)

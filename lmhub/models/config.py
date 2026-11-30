@@ -78,10 +78,10 @@ MixerType = Literal[
     "eda", "lightning", "nha", "csa2", "ksa", "orthros", "maglev", "mlstm",
 ]
 
-PEType = Literal["rope", "partial_rope", "yarn", "nope", "fope", "alibi", "grape", "drope", "rope_2d"]
+PEType = Literal["rope", "partial_rope", "yarn", "nope", "fope", "alibi", "grape", "drope", "rope_2d", "half_truncated_rope"]
 NormType = Literal["rmsnorm", "zero_centered_rmsnorm", "gated_norm", "dyt", "layernorm", "param_free_rmsnorm", "seednorm", "avnorm", "derf"]
 ResidualType = Literal[
-    "denseformer", "laurel",
+    "denseformer", "laurel", "mudd",
     "prenorm",
     "postnorm",
     "deepnorm",
@@ -103,7 +103,7 @@ ResidualType = Literal[
     "post_ln_revival",
     "unet_skip", "mhar", "lr_attnres", "whitematter", "sandwich", "ddl",
 ]
-FFNType = Literal["swiglu", "conv_swiglu", "relu2", "moe", "latent_moe"]
+FFNType = Literal["situ_glu", "swiglu", "conv_swiglu", "relu2", "moe", "latent_moe"]
 RouterBalanceType = Literal[
     "relu_routing",
     "aux_loss",
@@ -295,7 +295,7 @@ class LMConfig:
     attnres_separate_sublayers: bool = True
     loop_untie_attnres_queries: bool = False
     moe_expert_choice_causal: bool = False
-    moe_expert_ffn: Literal["swiglu", "relu2", "conv_swiglu"] = "swiglu"
+    moe_expert_ffn: Literal["swiglu", "relu2", "conv_swiglu", "situ_glu"] = "swiglu"
     moe_num_zero_experts: int = 1
     mom_num_memories: int = 4
     mom_top_k: int = 2
@@ -322,6 +322,18 @@ class LMConfig:
     act_ponder_weight: float = 0.01
     circle_max_steps: int = 0
     loopformer_mod_bound: float = 0.5
+
+    softcap_mode: Literal["tanh", "isru"] = "tanh"
+    lm_loss_mode: Literal["cross_entropy", "spherical", "renyi", "tsallis_fy"] = "cross_entropy"
+    lm_loss_alpha: float = 1.5
+    stable_gdn2_mode: Literal["symmetric", "d_clamp", "j_proj"] = "symmetric"
+    key_offset: bool = False
+    paired_heads: bool = False
+    value_embed_pattern: Literal["all", "ends"] = "all"
+    situ_beta1: float = 4.0
+    situ_beta2: float = 25.0
+    moe_bottleneck_norm: bool = False
+    moe_renorm: bool = True
 
     def resolved_layer_mixers(self) -> tuple[str, ...]:
         """Return the concrete mixer type for each transformer layer."""
@@ -378,6 +390,24 @@ class LMConfig:
         return replace(self, **kwargs)
 
     def validate(self) -> None:
+        if self.softcap_mode not in ("tanh", "isru"):
+            raise ValueError("Unknown softcap_mode")
+        if self.lm_loss_mode not in ("cross_entropy", "spherical", "renyi", "tsallis_fy"):
+            raise ValueError("Unknown lm_loss_mode")
+        if self.lm_loss_mode == "spherical" and not self.lm_loss_alpha > 1.0:
+            raise ValueError("spherical requires lm_loss_alpha > 1")
+        if self.lm_loss_mode == "tsallis_fy" and not 1.0 < self.lm_loss_alpha <= 2.0:
+            raise ValueError("tsallis_fy requires 1 < lm_loss_alpha <= 2")
+        if self.lm_loss_mode == "renyi" and not 0.0 < self.lm_loss_alpha < 1.0:
+            raise ValueError("renyi requires 0 < lm_loss_alpha < 1")
+        if self.stable_gdn2_mode not in ("symmetric", "d_clamp", "j_proj"):
+            raise ValueError("Unknown stable_gdn2_mode")
+        if self.value_embed_pattern not in ("all", "ends"):
+            raise ValueError("Unknown value_embed_pattern")
+        if not (self.situ_beta1 > 0 and self.situ_beta2 > 0):
+            raise ValueError("situ_beta1 and situ_beta2 must be positive")
+        if self.paired_heads and self.n_heads % 2 != 0:
+            raise ValueError("paired_heads requires even n_heads")
         if self.d_model % self.n_heads != 0 and self.mixer not in ("mla", "yoco", "yoco_pp"):
             raise ValueError(f"d_model ({self.d_model}) must be divisible by n_heads ({self.n_heads})")
         if self.n_heads % self.n_kv_heads != 0:
@@ -400,8 +430,8 @@ class LMConfig:
             raise ValueError("Invalid zero-expert nucleus routing configuration")
         if self.huginn_backprop_loops < 0 or self.huginn_mean <= 0 or self.huginn_sigma < 0:
             raise ValueError("Invalid Huginn recurrence configuration")
-        if self.moe_expert_ffn not in ("swiglu", "relu2", "conv_swiglu"):
-            raise ValueError("moe_expert_ffn must be swiglu, relu2, or conv_swiglu")
+        if self.moe_expert_ffn not in ("swiglu", "relu2", "conv_swiglu", "situ_glu"):
+            raise ValueError("moe_expert_ffn must be swiglu, relu2, conv_swiglu, or situ_glu")
         if self.attnres_init_mode not in ("zero", "prev_focus"):
             raise ValueError("Unknown attnres_init_mode")
         if self.residual_combine not in ("mean", "sum"):

@@ -27,7 +27,8 @@ export const ArchDiagram: React.FC<ArchDiagramProps> = ({
   const residual = config.residual ?? 'prenorm';
   const memory = config.memory_aug ?? 'none';
 
-  const isLinear = family === 'linear' || LINEAR_MIXERS.has(mixer);
+  const hasHybridLayout = (config.hybrid_global_every ?? 0) > 0 || new Set(config.layer_mixers ?? []).size > 1;
+  const isLinear = !hasHybridLayout && family !== 'hybrid' && (family === 'linear' || LINEAR_MIXERS.has(mixer));
   const isSparse =
     family === 'sparse' ||
     mixer === 'dsa' ||
@@ -37,13 +38,13 @@ export const ArchDiagram: React.FC<ArchDiagramProps> = ({
     mixer === 'moba' ||
     mixer === 'hysparse2';
   const isHybrid =
-    family === 'hybrid' || mixer.startsWith('hybrid') || mixer === 'yoco' || mixer === 'yoco_pp';
+    hasHybridLayout || family === 'hybrid' || mixer.startsWith('hybrid') || mixer === 'yoco' || mixer === 'yoco_pp';
   const isLooped = family === 'looped' || loopMode !== 'none';
   const isMoe = family === 'moe' || ffn === 'moe' || ffn === 'latent_moe';
   const isLatent = mixer === 'mla';
   const isMultiStream =
     family === 'residual' ||
-    ['hc', 'mhc', 'mhc_lite', 'go_mhc', 'simple_hc', 'attnres', 'block_attnres', 'lr_attnres', 'mhar', 'msar'].includes(residual);
+    ['mudd', 'hc', 'mhc', 'mhc_lite', 'go_mhc', 'simple_hc', 'attnres', 'block_attnres', 'lr_attnres', 'mhar', 'msar'].includes(residual);
 
   if (compact) {
     const vw = 280;

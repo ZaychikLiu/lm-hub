@@ -5,14 +5,14 @@ description: Optimizers, Precision & Training Objectives reference mechanisms, i
 
 Optimizer, precision, and training objective are orthogonal to architecture. A mechanism comparison must record all three. The public interfaces live in `lmhub/optim/optimizers.py`, `optim/precision.py`, `rl/algorithms.py`, and `dlm/diffusion.py`. [Compare optimizers](https://zaychikliu.github.io/lm-hub/#ablations?suite=optimizer_comparison).
 
-## The 22 optimizer choices
+## The 24 optimizer choices
 
 `build_optimizer(model, name, lr, weight_decay, group_mode)` dispatches the following `SUPPORTED_OPTIMIZERS`. Names describe local implementations and hybrid compositions, not a claim that every original training recipe has been reproduced.
 
 | Family | Registered choices |
 |---|---|
 | Adaptive and sign | `adamw`, `cautious_adamw`, `ademamix`, `lion`, `schedule_free`, `adam_atan2` |
-| Polar and matrix | `muon_hybrid`, `normuon_hybrid`, `cautious_muon`, `muon_clip`, `contra_soft_muon`, `transport_muon`, `muonr_hybrid`, `polar_adamw` |
+| Polar and matrix | `muon_hybrid`, `normuon_hybrid`, `cautious_muon`, `muon_clip`, `contra_soft_muon`, `transport_muon`, `muonr_hybrid`, `polar_adamw`, `anvil_hybrid`, `streaming_muon` |
 | Preconditioned and low-rank | `soap_hybrid`, `dion_hybrid`, `mars_hybrid`, `sso_hybrid`, `galore_hybrid` |
 | Constrained and spectral | `hyperball_hybrid`, `scion_hybrid`, `echelon_hybrid` |
 
@@ -113,3 +113,30 @@ Its ratio bounds are `[exp(−ε), exp(ε)]`. This differs from clipping a respo
 Record architecture, optimizer role map, learning rate, decay, precision simulation, objective reduction, tokens, and random seed. Equivalent FP32 paths require `max_abs_diff < 1e-4`; approximations require their own error and quality reports. Keep T0 synthetic diagnostics, shard pretraining, analytical systems estimates, and planned T3 scaling results explicitly separate.
 
 A useful normalized distortion statistic is `NMSE = sum((Q(x)−x)^2) / max(sum(x^2), ε)`; separately count saturation at the finite format limits. MX formats share a power-of-two block scale, while NVFP4 here quantizes block scales through E4M3 plus a tensor scale. These simulations characterize numerical error; they do not measure accelerator packing, throughput, or energy.
+
+## ANVIL, streaming updates, and scale conventions
+
+`anvil_hybrid` routes eligible matrices to local `Anvil`. Fast and slow EMA rails are accumulated from the first step; their blend engages after a configurable warmup. The blended direction passes through six minimax quintic maps after division by `frobenius_margin × ||M||_F + ε`. Slow-momentum sign agreement controls cautious weight decay. [modded-nanogpt PR #360](https://github.com/KellerJordan/modded-nanogpt/pull/360) documents ANVIL2 by Deven Pietrzak; this portable FP32 implementation uses a shorter default warmup and does not reproduce that record's kernels or schedule.
+
+`streaming_muon` caches a right subspace across steps. Its local update alternates QR operations on `M V` and `Mᵀ Q`, then forms `U Vᵀ`. SCQR uses shifted Cholesky and triangular solves, with standard QR fallback when factorization or orthogonality checks fail. Full rank is the default; truncation and one streaming iteration remain approximations to a converged polar factor. See the [streaming introduction](https://spaces.ac.cn/archives/11654) and [SCQR refinements](https://spaces.ac.cn/archives/11697), which credit @YouJiacheng and Kimi for a computation-order improvement. The local reference does not implement all those scheduling optimizations.
+
+For a PyTorch weight of shape `(m, n) = (out, in)`, local `scale_mode='moonlight'` uses `0.2 sqrt(max(m,n))`; `spectral_mup` uses `sqrt(max(1,m/n))`. Despite its local name, the latter includes the official KellerJordan floor, whereas unfloored MuP uses `sqrt(m/n)`. The [scaling analysis](https://spaces.ac.cn/archives/11772) distinguishes these conventions. Record the mode with the learning rate.
+
+The [equal-beta Adam discussion](https://spaces.ac.cn/archives/11593) motivates testing `β1=β2`; it is not a universal optimum claim. Constant positive gradient rescaling cancels in Adam's moment ratio when epsilon is negligible, including with unequal betas. Time-varying scaling is a different intervention, so equality of betas alone does not establish invariance to arbitrary gradient schedules.
+
+## Analytic Stiefel map
+
+The local analytic helper forms `A = (G Wᵀ − W Gᵀ)/2` and `Φ = msign(A) W` for column-orthonormal `W ∈ R^(n×m)`. If `n > 2m`, reduced QR of `[G,W]` moves the skew matrix calculation into at most `2m × 2m`. See the [Stiefel analytic treatment](https://spaces.ac.cn/archives/11864). Check `WᵀΦ + ΦᵀW` and retraction orthogonality separately. Local source explicitly limits equivalence to spectral steepest descent: the rectangular skew-sign map need not solve the nuclear-norm dual problem; the dual solver remains a separate path.
+
+## Softcaps and proper scoring objectives
+
+Local ISRU softcapping is `c z / sqrt(z²+c²)` for positive cap `c`. It bounds logits with polynomial tail derivatives, while tanh softcapping uses `c tanh(z/c)`. The local `isru_softcap_gqa` preset is a numerical reference.
+
+[Alternatives to cross-entropy](https://spaces.ac.cn/archives/11854) frame LM losses through distribution learning and the matching output activation. Local `lmhub/losses.py` provides spherical, Rényi, and Tsallis Fenchel–Young objectives. For `1 < α <= 2`, Tsallis uses entmax probabilities `q` and positive entropy `Hα(q) = (1−Σqᵢ^α)/(α(α−1))`:
+
+```text
+L(z,y) = <q,z> + Hα(q) − z_y
+∇_z L = q − one_hot(y)
+```
+
+The entropy sign matters. This is a matched probability-link objective, not softmax cross-entropy with a renamed scalar. Compare calibration and downstream quality, and evaluate common held-out NLL separately; raw losses across scoring rules are not comparable.

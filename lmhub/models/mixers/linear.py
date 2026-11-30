@@ -551,8 +551,43 @@ class LinearAttentionMixer(nn.Module):
             j = k + delta
             beta = beta / self.config.beta_max
         if kind == "stable_gdn2":
-            j = F.normalize(project("j"), p=2, dim=-1)
-            beta = beta.clamp_max(1.95)
+            mode = getattr(self.config, "stable_gdn2_mode", "symmetric")
+            if mode not in ("symmetric", "d_clamp", "j_proj"):
+                raise ValueError(f"Unknown stable_gdn2_mode: {mode}")
+            if mode == "symmetric":
+                j = F.normalize(project("j"), p=2, dim=-1)
+                beta = beta.clamp_max(1.95)
+            else:
+                # Closed-form rank-one contraction: https://spaces.ac.cn/archives/11945
+                j_unit = F.normalize(project("j"), p=2, dim=-1)
+                k = F.normalize(k, p=2, dim=-1)
+                beta_val = beta.clamp_max(self.config.beta_max)
+                u = beta_val * j_unit
+                c = (u * k).sum(-1, keepdim=True)
+                u_norm = (u.square().sum(-1, keepdim=True) + 1e-12).sqrt()
+                if mode == "d_clamp":
+                    rho = 0.5 * (u_norm + (u_norm.square() - 4.0 * c + 4.0).clamp_min(1e-12).sqrt())
+                    rho = rho.clamp_min(1.0)
+                    log_a = torch.minimum(log_a, -rho.log())
+                    j = j_unit
+                else:
+                    lam = log_a.exp().clamp_min(1e-6)
+                    inverse_lam = lam.reciprocal()
+                    # Preserving c is feasible only when |1-c| <= 1/lam.
+                    # Negative c can violate this even with beta <= 1.95.
+                    c_eff = torch.minimum(torch.maximum(c, 1.0 - inverse_lam), 1.0 + inverse_lam)
+                    tau = ((c_eff - 1.0) * lam + inverse_lam).clamp_min(c_eff.abs())
+                    u_perp = u - c * k
+                    u_perp_sq = u_perp.square().sum(-1, keepdim=True)
+                    slack = (tau.square() - c_eff.square()).clamp_min(0.0)
+                    ratio = slack / u_perp_sq.clamp_min(1e-12)
+                    active = (u_perp_sq > 1e-12) & (slack > 0)
+                    # Never evaluate sqrt at zero, including an inactive branch.
+                    scale_t = torch.where(active, ratio, torch.ones_like(ratio)).sqrt().clamp_max(1.0)
+                    scale_t = torch.where(active, scale_t, torch.zeros_like(scale_t))
+                    u_star = c_eff * k + scale_t * u_perp
+                    j = u_star / beta_val.clamp_min(1e-6)
+                beta = beta_val
         if kind == "ttt_linear":
             beta = torch.full_like(beta, self.config.ttt_lr)
         if self.qkvo_rope is not None:
@@ -571,6 +606,8 @@ class LinearAttentionMixer(nn.Module):
         momentum = torch.zeros_like(state)
         outputs = []
         delta_rule = self.mixer_type in {"deltanet", "gdn", "kda", "gdn2", "stable_gdn2", "ttt_linear"}
+        stable_symmetric = (self.mixer_type == "stable_gdn2"
+                            and getattr(self.config, "stable_gdn2_mode", "symmetric") == "symmetric")
         for i in range(t):
             if self.mixer_type == "titans":
                 error = v[:, :, i] - torch.einsum("bhd,bhdv->bhv", k[:, :, i], state)
@@ -580,7 +617,7 @@ class LinearAttentionMixer(nn.Module):
             else:
                 state = log_a[:, :, i].exp().unsqueeze(-1) * state
                 value = v[:, :, i]
-                if self.mixer_type == "stable_gdn2":
+                if stable_symmetric:
                     # Symmetric erase is non-expansive; independent writes consume
                     # the decay budget. For bounded values, ||S_T|| <= M sqrt(T).
                     erase = beta[:, :, i] * torch.einsum("bhd,bhdv->bhv", k[:, :, i], state)
@@ -605,6 +642,8 @@ class LinearAttentionMixer(nn.Module):
         outputs = []
         chunk = min(self.config.chunk_size, 32) if self.mixer_type == "kda" else self.config.chunk_size
         delta_rule = self.mixer_type in {"deltanet", "gdn", "kda", "gdn2", "stable_gdn2", "ttt_linear"}
+        stable_symmetric = (self.mixer_type == "stable_gdn2"
+                            and getattr(self.config, "stable_gdn2_mode", "symmetric") == "symmetric")
         for start in range(0, t, chunk):
             stop = min(start + chunk, t)
             qc, kc, vc, jc = (z[:, :, start:stop] for z in (q, k, v, j))
@@ -617,8 +656,7 @@ class LinearAttentionMixer(nn.Module):
             weights = diff.masked_fill(~causal[None, None, :, :, None], 0).exp()
             weights = weights * causal[None, None, :, :, None]
             propagated = prefix.exp().unsqueeze(-1) * state.unsqueeze(2)
-            stable = self.mixer_type == "stable_gdn2"
-            if stable:
+            if stable_symmetric:
                 u_decay = -torch.expm1(2 * log_a[:, :, start:stop])
                 scale = torch.where(u_decay > 0, u_decay.clamp_min(1e-12).sqrt(), torch.zeros_like(u_decay))
                 external = vc * scale * (bc / self.config.beta_max)
@@ -631,7 +669,7 @@ class LinearAttentionMixer(nn.Module):
                 lower = (interaction * bc).tril(diagonal=-1)
                 identity = torch.eye(n, device=q.device, dtype=torch.float32)
                 rhs = bc * (vc - torch.einsum("bhid,bhidv->bhiv", kc, propagated))
-                if stable:
+                if stable_symmetric:
                     cross = torch.einsum("bhid,bhijd,bhjd->bhij", kc, weights, write_keys)
                     rhs = -bc * (torch.einsum("bhid,bhidv->bhiv", kc, propagated)
                                  + cross.tril(diagonal=-1) @ external)
@@ -651,12 +689,12 @@ class LinearAttentionMixer(nn.Module):
                 writes = vc
             attention = torch.einsum("bhid,bhijd,bhjd->bhij", qc, weights, jc)
             outputs.append(torch.einsum("bhid,bhidv->bhiv", qc, propagated) + attention @ writes)
-            if stable:
+            if stable_symmetric:
                 direct = torch.einsum("bhid,bhijd,bhjd->bhij", qc, weights, write_keys)
                 outputs[-1] = outputs[-1] + direct @ external
             terminal_keys = weights[:, :, -1] * jc
             state = propagated[:, :, -1] + torch.einsum("bhjd,bhjv->bhdv", terminal_keys, writes)
-            if stable:
+            if stable_symmetric:
                 state = state + torch.einsum("bhjd,bhjv->bhdv", weights[:, :, -1] * write_keys, external)
         return (torch.cat(outputs, dim=2) if outputs else v.new_empty(b, h, 0, v.shape[-1])), state
 

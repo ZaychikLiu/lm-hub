@@ -14,12 +14,16 @@ class RotaryEmbedding(nn.Module):
     Frequencies are reconstructed in FP32, even after module.bfloat16().
     """
     def __init__(self, dim: int, base: float = 10000.0, yarn_scale: float = 1.0,
-                 partial_ratio: float = 1.0, fope: bool = False):
+                 partial_ratio: float = 1.0, fope: bool = False,
+                 half_truncated: bool = False):
         super().__init__()
         if dim < 1 or base <= 1 or yarn_scale < 1 or not 0 < partial_ratio <= 1:
             raise ValueError("Invalid rotary dimensions or frequency configuration")
         self.dim = int(dim * partial_ratio) // 2 * 2
         self.rotary_dim = self.dim
+        self.half_truncated = half_truncated
+        if half_truncated and self.dim < 2:
+            raise ValueError("Half-truncated RoPE requires at least one rotary pair")
         self.base, self.yarn_scale, self.fope = base, yarn_scale, fope
         self.reference_length = 2048
         if fope:
@@ -30,8 +34,16 @@ class RotaryEmbedding(nn.Module):
     def forward(self, seq_len: int, device=None, dtype=None, offset: int = 0) -> tuple[Tensor, Tensor]:
         dtype = dtype or torch.float32
         # Explicit FP32 inputs keep the phase computation out of low precision.
-        idx = torch.arange(0, self.dim, 2, device=device, dtype=torch.float32)
-        theta = torch.exp(-math.log(self.base) * idx / max(self.dim, 1))
+        if self.half_truncated:
+            n_pairs = self.dim // 2
+            rot_pairs = max(1, self.dim // 4)
+            active_theta = (1.0 / self.base) ** torch.linspace(
+                0.0, 1.0, steps=rot_pairs, device=device, dtype=torch.float32)
+            theta = torch.cat((active_theta, torch.zeros(
+                n_pairs - rot_pairs, device=device, dtype=torch.float32)))
+        else:
+            idx = torch.arange(0, self.dim, 2, device=device, dtype=torch.float32)
+            theta = torch.exp(-math.log(self.base) * idx / max(self.dim, 1))
         if self.yarn_scale > 1:
             rotations = self.reference_length * theta / (2 * math.pi)
             ramp = ((rotations - 1.0) / 31.0).clamp(0.0, 1.0)

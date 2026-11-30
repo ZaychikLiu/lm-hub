@@ -72,3 +72,11 @@ The local H-Net causal chunk bypass keeps the fast stream at every token. EMA su
 ## Experiments and interpretation
 
 Compare [residual × looped MoE](https://zaychikliu.github.io/lm-hub/#ablations?suite=residual_highways_x_looped_moe) and [memory hybrids](https://zaychikliu.github.io/lm-hub/#ablations?suite=cross_axis_hybrid_and_memory_loop_moe). Verify stream shapes, causal prefix behavior, gate gradients, table indexing, and FP32 equivalent-path parity below `1e-4`. Report extra depth-source activations, memory-table parameters and retrieval work. T0 synthetic mechanism results do not establish broad reasoning or language-model quality gains.
+
+## MUDD and speedrun compositions
+
+Local `residual='mudd'` predicts signed depth-source weights from the RMS-normalized latest state and adds their weighted sum to that state. Its zero-initialized predictor starts as an identity path. [PR #259](https://github.com/KellerJordan/modded-nanogpt/pull/259) introduces MUDDFormer connections in the last two speedrun layers; [PR #315](https://github.com/KellerJordan/modded-nanogpt/pull/315) adds MUDD-generated gates and lightweight DC. The local depth mixer does not reproduce all of those gated attention paths.
+
+The [modded-nanogpt repository](https://github.com/KellerJordan/modded-nanogpt) records contributions including @YouJiacheng's attention and position mechanisms. Local `half_truncated_rope` rotates half the coordinate pairs and leaves the rest at zero frequency. Partial Key Offset (`key_offset=True`) shifts the trailing half of keys by one causal token. Paired-Head Attention (`paired_heads=True`) lets adjacent heads attend over both heads at each allowed token and requires an even head count.
+
+The `nanogpt_speedrun` preset combines MUDD, Half-Truncated RoPE, ReLU², normalized Q/K/V, Smear, Backout, XSA, ISRU and value embeddings. With `value_embed_pattern='ends'`, value embeddings apply to the first/last three layers for depth at least six, or only the two endpoints in shallower models. Partial Key Offset and Paired-Head Attention are separate controls and are not enabled by that bundle. These portable compositions establish no speedrun timing or pretrained-quality result.

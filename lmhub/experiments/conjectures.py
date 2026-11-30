@@ -861,7 +861,136 @@ def _rl_bias_variance(fast, seed):
         'scope': 'Dr GRPO removes the response-length denominator and reward-standard-deviation normalization on this probe. DAPO shares token weights but retains reward whitening; GRPO and GMPO retain response-length averaging. No general bias elimination or variance superiority claim.'}, 'verified' if all(checks.values()) else 'falsified'
 
 
+def _gdn2_clamp_projection(fast, seed):
+    from lmhub.models.mixers.linear import LinearAttentionMixer
+    x = torch.ones(1, 16, 16)
+    rows, checks = {}, {}
+    for mode in ('asymmetric', 'd_clamp', 'j_proj'):
+        kind = 'gdn2' if mode == 'asymmetric' else 'stable_gdn2'
+        mixer = LinearAttentionMixer(_config(chunk_size=4, use_short_conv=False, stable_gdn2_mode='symmetric' if mode == 'asymmetric' else mode), 0, kind).eval()
+        # A near-unit decay and unaligned learned vectors expose amplification.
+        with torch.no_grad():
+            mixer.k_proj.weight.zero_(); mixer.j_proj.weight.zero_()
+            for h in range(mixer.n_heads):
+                mixer.k_proj.weight[h * 8, 0] = 1.
+                mixer.j_proj.weight[h * 8, 0] = .6
+                mixer.j_proj.weight[h * 8 + 1, 0] = .8
+            mixer.beta_proj.weight.zero_(); mixer.decay_proj.weight.zero_()
+            mixer.beta_proj.bias.zero_(); mixer.decay_proj.bias.zero_()
+            mixer.A_log.fill_(-8.)
+        prepared = mixer._prepare(x)
+        q, k, v, log_a, beta, j = prepared
+        transition = log_a.exp().unsqueeze(-1) * (torch.eye(8) - beta.unsqueeze(-1) * j.unsqueeze(-1) * k.unsqueeze(-2))
+        norms = torch.linalg.matrix_norm(transition, ord=2)
+        rec, rs = mixer._recurrent(*prepared)
+        chunk, cs = mixer._chunkwise(*prepared)
+        parity = torch.maximum((rec-chunk).abs().max(), (rs-cs).abs().max())
+        rows[mode] = {'max_step_spectral_norm':norms.max(), 'max_abs_diff':parity}
+        checks[mode + '_parity'] = bool(parity < 1e-4)
+        checks[mode + '_norm'] = bool(norms.max() > 1 if mode == 'asymmetric' else norms.max() <= 1 + 1e-5)
+        if mode == 'j_proj':
+            raw = F.normalize(mixer.j_proj(x).reshape(1,16,2,8).transpose(1,2),dim=-1)
+            erasure_error = ((beta*j*k).sum(-1) - (beta*raw*k).sum(-1)).abs().max()
+            rows[mode]['erasure_error'] = erasure_error
+            rows[mode]['original_erasure'] = (beta*raw*k).sum(-1).mean()
+            checks['feasible_erasure_preserved'] = bool(erasure_error < 1e-5)
+    return {'comparisons':rows, 'checks':checks}, 'verified' if all(checks.values()) else 'falsified'
+
+
+def _stiefel_analytic_lab(fast, seed):
+    from lmhub.optim import stiefel_tangent_projection, stiefel_tangent_projection_analytic, stiefel_retract
+    square, _ = torch.linalg.qr(torch.randn(8,8))
+    gradient = torch.randn_like(square)
+    analytic = stiefel_tangent_projection_analytic(square, gradient)
+    dual = stiefel_tangent_projection(square, gradient, tol=1e-6)
+    tall, _ = torch.linalg.qr(torch.randn(64,8))
+    g = torch.randn_like(tall)
+    reduced = stiefel_tangent_projection_analytic(tall,g,use_qr=True)
+    full = stiefel_tangent_projection_analytic(tall,g,use_qr=False)
+    retracted = stiefel_retract(tall,reduced,.1)
+    metrics = {'square_lbfgs_max_abs_diff':(analytic-dual).abs().max(),
+        'tall_tangency_error':torch.linalg.matrix_norm(tall.T @ reduced+reduced.T @ tall, ord='fro'),
+        'tall_spectral_norm':torch.linalg.matrix_norm(reduced,ord=2),
+        'qr_full_max_abs_diff':(reduced-full).abs().max(),
+        'retraction_orthogonality_error':torch.linalg.matrix_norm(retracted.T @ retracted-torch.eye(8), ord='fro')}
+    checks = {k:bool(v < (1e-4 if k.startswith('square') else 1+1e-5 if k == 'tall_spectral_norm' else 1e-5)) for k,v in metrics.items()}
+    return {**metrics,'checks':checks}, 'verified' if all(checks.values()) else 'falsified'
+
+
+def _situ_alignment_lab(fast, seed):
+    from lmhub.models.macro.moe import DenseFFN, LatentMoE
+    rows, checks = {}, {}
+    for kind in ('swiglu','situ_glu'):
+        model = DenseFFN(_config(ffn=kind))
+        with torch.no_grad():
+            model.w_gate.weight.zero_(); model.w_up.weight.zero_(); model.w_down.weight.zero_()
+            model.w_gate.weight[0,0] = model.w_up.weight[0,0] = model.w_down.weight[0,0] = 1.
+        rows[kind] = []
+        for scale in (1.,4.,16.):
+            x = torch.zeros(1,1,16); x[...,0] = scale
+            out,_ = model(x)
+            rows[kind].append({'scale':scale,'magnitude':out.abs().max()})
+    growth_ratio = rows['swiglu'][-1]['magnitude'] / rows['swiglu'][0]['magnitude']
+    checks['finite_scale_growth_exceeds_quadratic'] = bool(growth_ratio > 16.**2)
+    checks['swiglu_exceeds_100'] = bool(rows['swiglu'][-1]['magnitude'] > 100)
+    checks['situ_bounded'] = all(bool(r['magnitude'] <= 4*25*(1+1e-4)) for r in rows['situ_glu'])
+    x0 = torch.randn(1,8,16)*16
+    cotangent = torch.randn_like(x0)
+    norms = {}
+    for norm in (False,True):
+        torch.manual_seed(seed)
+        model = LatentMoE(_config(ffn='latent_moe',moe_latent_dim=8,moe_expert_dim=16,moe_num_experts=4,moe_top_k=2,moe_bottleneck_norm=norm),0)
+        x = x0.clone().requires_grad_(True)
+        out,_ = model(x)
+        grad, = torch.autograd.grad((out*cotangent).sum(),x)
+        norms[str(norm)] = {'output_norm':out.norm(),'input_gradient_norm':grad.norm()}
+        checks['finite_gradient_'+str(norm)] = bool(torch.isfinite(grad).all() and grad.norm()>0)
+    return {'aligned_scales':rows,'swiglu_finite_scale_growth_ratio':growth_ratio,
+        'quadratic_scale_ratio':16.**2,
+        'latent_gradient_norm_ratio_off_over_on':norms['False']['input_gradient_norm'] / norms['True']['input_gradient_norm'],
+        'latent_bottleneck_norm':norms,'checks':checks}, 'verified' if all(checks.values()) else 'falsified'
+
+
+def _moegate_scoring_lab(fast, seed):
+    from lmhub.losses import compute_lm_loss, entmax_probs, apply_softcap
+    from lmhub.models.macro.moe import MoEFFN
+    p = torch.tensor([.15,.25,.6]); targets = torch.arange(3)
+    candidates = torch.stack((p, torch.tensor([.3,.3,.4]),torch.tensor([.6,.25,.15]),torch.ones(3)/3))
+    scores, checks = {}, {}
+    for mode,alpha in (('cross_entropy',1.5),('spherical',2.),('renyi',.5),('tsallis_fy',1.5)):
+        risks = []
+        for q in candidates:
+            z = q.pow(alpha-1)/(alpha-1) if mode == 'tsallis_fy' else q.log()
+            risk = (p*compute_lm_loss(z.expand(3,-1),targets,mode=mode,alpha=alpha,reduction='none')).sum()
+            risks.append(risk)
+        scores[mode] = torch.stack(risks)
+        checks[mode+'_finite_candidate_properness'] = bool(torch.stack(risks[1:]).min() > risks[0])
+    z = torch.randn(4,3,requires_grad=True); y = torch.tensor([0,1,2,0])
+    grad, = torch.autograd.grad(compute_lm_loss(z,y,mode='tsallis_fy',reduction='sum'),z)
+    error = (grad-(entmax_probs(z.detach())-F.one_hot(y,3))).abs().max()
+    checks['tsallis_gradient'] = bool(error < 1e-5)
+    routing = {}; x = torch.randn(1,8,16)
+    for renorm in (False,True):
+        torch.manual_seed(seed)
+        model = MoEFFN(_config(ffn='moe',moe_num_experts=4,moe_top_k=2,moe_expert_dim=16,moe_balance='aux_loss',moe_renorm=renorm),0)
+        out,aux = model(x)
+        grad, = torch.autograd.grad(out.square().sum()+aux,model.router.weight)
+        sums = model.last_dispatch.sum(-1)
+        routing[str(renorm)] = {'gate_sum_min':sums.min(),'gate_sum_max':sums.max(),'router_gradient_norm':grad.norm(),'aux_loss':aux}
+        checks['router_gradient_'+str(renorm)] = bool(torch.isfinite(grad).all() and grad.norm()>0)
+        checks['gate_sums_'+str(renorm)] = bool((sums-1).abs().max()<1e-6 if renorm else (sums>0).all() and (sums<1).all())
+        checks['aux_loss_'+str(renorm)] = bool(torch.isfinite(aux) and aux>0)
+    caps = {mode:apply_softcap(torch.tensor([-3.,-1.,0.,1.,3.]),3.,mode).abs().max() for mode in ('isru','tanh')}
+    checks['softcaps_bounded'] = all(bool(v<3.) for v in caps.values())
+    return {'expected_risks':scores,'tsallis_gradient_error':error,'routing':routing,'softcap_maxima':caps,'checks':checks}, 'verified' if all(checks.values()) else 'falsified'
+
+
 _SPECS = [
+ ('gdn2_spectral_clamp_vs_jproj','GDN-2 contraction controls','numerics','https://spaces.ac.cn/archives/11945','Decay clipping and write projection contract constructed asymmetric steps.',_gdn2_clamp_projection,'Actual mixer projections, shared unaligned erase/write directions and near-unit decay.','Finite T0 probes; erasure preservation is checked only where the original scalar erasure is feasible.'),
+ ('stiefel_analytic_msign_vs_lbfgs','Stiefel analytic tangent map','optimizer','https://spaces.ac.cn/archives/11864','Square analytic directions match the dual; tall QR and full maps preserve tangent constraints.',_stiefel_analytic_lab,'Shared square 8x8 and tall 64x8 inputs.','Tall-map feasibility and implementation parity do not establish rectangular spectral steepest-descent optimality.'),
+ ('situ_glu_vs_swiglu_alignment','Aligned gated activation bounds','numerics','https://spaces.ac.cn/archives/11848','Aligned SwiGLU grows beyond the bounded SiTU hidden activation.',_situ_alignment_lab,'Identical one-coordinate projections at scales 1, 4, 16; shared latent-MoE initialization.','The SiTU bound applies before arbitrary down projection; identity-coordinate output exposes it. The finite scale growth ratio is not an asymptotic exponent; gradient magnitudes are observations, not training stability guarantees.'),
+ ('moegate_renorm_and_scoring_rules','Gate normalization and proper scores','routing','https://spaces.ac.cn/archives/11782; https://spaces.ac.cn/archives/11854; https://x.com/YouJiacheng/status/1912570883878842527','Gate normalization changes retained mass while proper scoring rules favor the target distribution.',_moegate_scoring_lab,'Shared router weights and inputs; four candidate probability vectors per score.','Finite candidate properness checks are not a proof; no downstream model-quality claim.'),
+
  ('beta_householder_bf16_ceiling','Householder beta ceiling','numerics','Householder delta-rule BF16 stability analysis','Beta above two amplifies a repeated unit-key component.',_beta,'Same initial state, keys and recurrence count.','Repeated-key worst case; BF16 arithmetic is a diagnostic, production state stays FP32.'),
  ('v_quant_mxfp8_causality_leak','Causal V quantization','causality','Causal V MXFP8 quantization analysis','Shared sequence scales leak suffix outliers into prefix outputs.',_vquant,'Fixed causal Q/K; only future V changes.','Portable E4M3 simulation, not a hardware MXFP8 kernel.'),
  ('expert_choice_future_leakage_vs_dlm','Expert Choice causal boundary','causality','OpenMoE2; Block-diffusion vs AR routing boundary','Sequence-wide capacity leaks in AR but suffix context is legal in a DLM unmasked block.',_expert,'Identical experts/router weights; fixed prefix.','Bidirectional branch isolates legal context dependence, not an OpenMoE2 reproduction.'),
@@ -917,7 +1046,7 @@ def run_conjecture(lab_id: str, *, fast: bool = False, seed: int = 42) -> dict:
                          'metrics':metrics,'verdict':verdict,
                          'elapsed_seconds':time.perf_counter()-start})
         serialized = json.dumps(result,allow_nan=False)
-        if re.search(r'(?:[A-Za-z]:[\\/]|/(?:Users|home)/)', serialized):
+        if re.search(r'(?:(?<![A-Za-z])[A-Za-z]:[\\/]|/(?:Users|home)/)', serialized):
             raise ValueError('Local path in conjecture result')
         # Execution verification is separate from the scientific verdict:
         # mixed/mechanism-only outcomes remain visible without being promoted.

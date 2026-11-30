@@ -1,6 +1,6 @@
 ---
-title: 假设验证实验室（32 项）
-description: 可由 CLI 单独触发并复现的 32 项控制变量验证实验。
+title: 假设验证实验室（36 项）
+description: 可由 CLI 单独触发并复现的 36 项控制变量验证实验。
 ---
 
 所有实验均可在本地 CPU 秒级确定性复现（详见[交互实验室视图](https://zaychikliu.github.io/lm-hub/#ablations)）：
@@ -11,6 +11,10 @@ python3 -m lmhub conjectures --all
 
 | 编号 | 分类 | 标题 | CLI 运行命令 | 结论 |
 |---|---|---|---|---|
+| [`gdn2_spectral_clamp_vs_jproj`](https://zaychikliu.github.io/lm-hub/#ablations?lab=gdn2_spectral_clamp_vs_jproj) | `numerics` | GDN-2 contraction controls | `python3 -m lmhub conjectures --lab gdn2_spectral_clamp_vs_jproj` | verified |
+| [`stiefel_analytic_msign_vs_lbfgs`](https://zaychikliu.github.io/lm-hub/#ablations?lab=stiefel_analytic_msign_vs_lbfgs) | `optimizer` | Stiefel analytic tangent map | `python3 -m lmhub conjectures --lab stiefel_analytic_msign_vs_lbfgs` | verified |
+| [`situ_glu_vs_swiglu_alignment`](https://zaychikliu.github.io/lm-hub/#ablations?lab=situ_glu_vs_swiglu_alignment) | `numerics` | Aligned gated activation bounds | `python3 -m lmhub conjectures --lab situ_glu_vs_swiglu_alignment` | verified |
+| [`moegate_renorm_and_scoring_rules`](https://zaychikliu.github.io/lm-hub/#ablations?lab=moegate_renorm_and_scoring_rules) | `routing` | Gate normalization and proper scores | `python3 -m lmhub conjectures --lab moegate_renorm_and_scoring_rules` | verified |
 | [`beta_householder_bf16_ceiling`](https://zaychikliu.github.io/lm-hub/#ablations?lab=beta_householder_bf16_ceiling) | `numerics` | Householder beta ceiling | `python3 -m lmhub conjectures --lab beta_householder_bf16_ceiling` | mechanism_demonstrated |
 | [`v_quant_mxfp8_causality_leak`](https://zaychikliu.github.io/lm-hub/#ablations?lab=v_quant_mxfp8_causality_leak) | `causality` | Causal V quantization | `python3 -m lmhub conjectures --lab v_quant_mxfp8_causality_leak` | verified |
 | [`expert_choice_future_leakage_vs_dlm`](https://zaychikliu.github.io/lm-hub/#ablations?lab=expert_choice_future_leakage_vs_dlm) | `causality` | Expert Choice causal boundary | `python3 -m lmhub conjectures --lab expert_choice_future_leakage_vs_dlm` | mechanism_demonstrated |

@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { DialogShell } from './DialogShell';
 import { docsUrl } from '../lib/routes';
 import type { ArenaCard, IsoFlopRow, Lang, PresetRecord, Theme } from '../lib/types';
-import { familyLabel, t } from '../lib/i18n';
+import { configLabel, familyLabel, t } from '../lib/i18n';
 import { toneForFamily } from '../lib/palette';
 import { fmtBytes, fmtCount, fmtFlops, fmtNum, fmtPct } from '../lib/math';
 import { ArchDiagram } from './ArchDiagram';
@@ -135,21 +135,31 @@ export const ModelDrawer: React.FC<ModelDrawerProps> = ({
         <div className="kv-grid" style={{ marginBottom: 18 }}>
           <div className="kv-item">
             <span>{lang === 'zh' ? '混合器 / 位置编码' : 'Mixer / PE'}</span>
-            <strong>{cfg.mixer} · {cfg.pe}</strong>
+            <strong>{configLabel(cfg.mixer, lang)} · {configLabel(cfg.pe, lang)}</strong>
           </div>
           <div className="kv-item">
             <span>{lang === 'zh' ? '残差 / 归一化' : 'Residual / Norm'}</span>
-            <strong>{cfg.residual} · {cfg.norm}</strong>
+            <strong>{configLabel(cfg.residual, lang)} · {configLabel(cfg.norm, lang)}</strong>
           </div>
           <div className="kv-item">
             <span>{lang === 'zh' ? '前馈 / 循环' : 'FFN / Loop'}</span>
-            <strong>{cfg.ffn} · {cfg.loop_mode}</strong>
+            <strong>{configLabel(cfg.ffn, lang)} · {configLabel(cfg.loop_mode, lang)}</strong>
           </div>
           <div className="kv-item">
             <span>{lang === 'zh' ? '宽度 / 层数 / 注意力头' : 'Width / Layers / Heads'}</span>
             <strong>d={cfg.d_model} · L={cfg.n_layers} · H={cfg.n_heads}/{cfg.n_kv_heads}</strong>
           </div>
         </div>
+
+        <details className="disclosure" style={{ marginBottom: 18 }}>
+          <summary>{lang === 'zh' ? '机制配置' : 'Mechanism configuration'}</summary>
+          <div className="kv-grid disclosure-body">
+            {Object.entries(cfg).filter(([key]) => ["stable_gdn2_mode", "situ_beta1", "situ_beta2", "moe_expert_ffn", "moe_bottleneck_norm", "moe_balance", "moe_renorm", "paired_heads", "key_offset", "rope_base", "logit_softcap", "softcap_mode", "qk_norm", "v_norm", "use_value_embed", "value_embed_pattern", "use_smear", "use_backout", "use_xsa", "lm_loss_mode", "lm_loss_alpha"].includes(key)).map(([key, value]) => (
+              <div className="kv-item" key={key}><span>{configLabel(key, lang)}</span><strong>{configLabel(String(value), lang)}</strong></div>
+            ))}
+          </div>
+        </details>
+        {preset.public_url && <p><a className="btn-secondary" href={preset.public_url} target="_blank" rel="noreferrer">{lang === 'zh' ? '公开来源' : 'Public source'} ↗</a></p>}
 
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, justifyContent: 'space-between', alignItems: 'center' }}>
           {preset.arxiv_id ? (

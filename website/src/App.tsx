@@ -96,6 +96,9 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     document.documentElement.setAttribute('lang', lang === 'zh' ? 'zh-CN' : 'en');
+    document.title = lang === 'zh'
+      ? 'LM Hub 观测台 V0.4 · 212 种架构、24 种优化器、36 项实验'
+      : 'LM Hub Observatory V0.4 · 212 Architectures, 24 Optimizers, 36 Labs';
     window.localStorage.setItem('lmhub_lang', lang);
   }, [lang]);
 
@@ -288,6 +291,10 @@ export const App: React.FC = () => {
                       <div className="hero-stat">
                         <strong>{atlas.preset_count}</strong>
                         <span>{t(lang, 'statPresets')}</span>
+                      </div>
+                      <div className="hero-stat">
+                        <strong>{atlas.landscape.optimizer_count}</strong>
+                        <span>{lang === 'zh' ? '优化器' : 'Optimizers'}</span>
                       </div>
                       <div className="hero-stat">
                         <strong>{atlas.plugin_count}</strong>

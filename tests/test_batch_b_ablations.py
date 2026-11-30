@@ -33,22 +33,25 @@ def test_recurrent_expert_suite_controls_are_explicit():
     assert len(ABLATION_SUITES['cross_axis_hybrid_and_memory_loop_moe']['arms']) == 8
 
 
-def test_optimizer_fixed_architecture_discloses_real_costs():
+def test_optimizer_calibrated_comparison_discloses_real_costs():
     from lmhub.experiments.ablations import run_ablation_suite
     from lmhub.protocol.compute import OPTIMIZER_COST_KEYS, audit_model_cost
     from lmhub.models.config import LMConfig
 
     result = run_ablation_suite('optimizer_comparison', fast=True, steps=1)
     rows = result['results']
-    anchor = rows[0]['flops_per_token']
-    assert len({row['config_fingerprint'] for row in rows}) == 1
-    assert result['comparison_basis'] == 'iso_architecture_fixed_tokens'
-    audit = audit_model_cost(LMConfig(**rows[0]['config']), optimizer_step_tokens=64)
+    anchor_row = next(r for r in rows if r['arm'] == result['anchor_arm'])
+    anchor = anchor_row['flops_per_token']
+    assert result['comparison_basis'] == 'iso_flops'
+    base_audit = audit_model_cost(LMConfig(**anchor_row['config']), optimizer_step_tokens=64)
+    assert len({LMConfig(**row['uncalibrated_config']).fingerprint for row in rows}) == 1
     for row in rows:
         key = OPTIMIZER_COST_KEYS[row['factor_settings']['optimizer']]
+        audit = audit_model_cost(LMConfig(**row['config']), optimizer_step_tokens=64)
+        assert row['admitted'] and row['rel_flops_err'] <= .015
         assert row['flops_per_token'] == pytest.approx(audit['flops_per_token_by_optimizer'][key])
         assert row['rel_flops_err'] == pytest.approx(abs(row['flops_per_token'] / anchor - 1))
-    assert any(row['rel_flops_err'] > .015 for row in rows)
+    assert any(abs(base_audit['flops_per_token_by_optimizer'][OPTIMIZER_COST_KEYS[row['factor_settings']['optimizer']]] / anchor - 1) > .015 for row in rows)
 
 
 def test_recurrent_expert_factorial_interaction_and_cost_admission():

@@ -66,3 +66,9 @@ HBM 权重流量 ≈ W_endpoints + R W_core     （核心重新加载）
 ## 证据与检查
 
 可使用[深度对齐](https://zaychikliu.github.io/lm-hub/#ablations?suite=loop_depth_triple_aligned)和[均衡](https://zaychikliu.github.io/lm-hub/#ablations?suite=moe_balancing)套件。检查路由梯度、负载分布、损失有限性、共享参数对象，以及退出 token 的状态是否保持不变。稠密参考执行可以保留已退出状态，却未必跳过实际计算。T0 曲线用于机制诊断，通信公式是解析估计，开放 T3 单元仍属于计划中的规模实验。
+
+## K3 组合与不重归一化门控
+
+本地 `k3` 组合依据 [K3 架构讨论](https://spaces.ac.cn/archives/11848)，包含 KDA 与周期性 MLA、NoPE、LatentMoE、SiTU-GLU、瓶颈 RMSNorm、分位数均衡 QB 和块注意力残差。SiTU-GLU 限制两个中间分支，默认 `β1=4`、`β2=25`；瓶颈归一化位于投影回模型宽度之前。设计消融时应分别记录这些组件。紧凑预设不复现 K3 的规模、全局直方图 QB 实现、数据或检查点。
+
+`moe_no_renorm` 设置 `moe_renorm=False`，从全专家 softmax 概率中选 top-k，保留选中概率而不除以其总和。选中概率质量可以小于一，因此输出幅度会随路由置信度变化。通常的重归一化路径则让选中权重之和为一。这些行为对应本地 `macro/moe.py` 的实现。应固定其余模型设置，比较门控质量之和、专家负载、路由梯度和残差 RMS。

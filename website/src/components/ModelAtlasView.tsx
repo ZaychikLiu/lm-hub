@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import type { DesignMilestone, EngineeringRule, IsoFlopRow, Lang, PluginRecord, PresetRecord, T3ScalingManifest, Theme } from '../lib/types';
-import { familyLabel, t } from '../lib/i18n';
+import { configLabel, familyLabel, t } from '../lib/i18n';
 import { toneForFamily } from '../lib/palette';
 import { fmtBytes, fmtCount, fmtFlops, fmtNum } from '../lib/math';
 import { ArchDiagram } from './ArchDiagram';
@@ -162,9 +162,9 @@ export const ModelAtlasView: React.FC<ModelAtlasViewProps> = ({
       </div>
 
       <div className="card" style={{ display: 'flex', flexWrap: 'wrap', gap: 12, marginBottom: 16 }}>
-        {FACETS.map((key) => <label key={key}>{key} <select value={facets[key] ?? ''} onChange={(event) => { setFacets({ ...facets, [key]: event.target.value }); setPage(0); }}>
+        {FACETS.map((key) => <label key={key}>{configLabel(key, lang)} <select value={facets[key] ?? ''} onChange={(event) => { setFacets({ ...facets, [key]: event.target.value }); setPage(0); }}>
           <option value="">{lang === 'zh' ? '全部' : 'All'}</option>
-          {Array.from(new Set(presets.map((p) => p.config_summary[key]))).sort().map((value) => <option key={value} value={value}>{value}</option>)}
+          {Array.from(new Set(presets.map((p) => p.config_summary[key]))).sort().map((value) => <option key={value} value={value}>{configLabel(value, lang)}</option>)}
         </select></label>)}
         <label><input type="checkbox" checked={measuredOnly} onChange={(e) => { setMeasuredOnly(e.target.checked); setPage(0); }} />{lang === 'zh' ? '仅实测' : 'Measured only'}</label>
         <label><input type="checkbox" checked={arxivOnly} onChange={(e) => { setArxivOnly(e.target.checked); setPage(0); }} />{lang === 'zh' ? '有 arXiv 论文' : 'Has arXiv paper'}</label>
@@ -251,6 +251,7 @@ export const ModelAtlasView: React.FC<ModelAtlasViewProps> = ({
                       </button>
                     ))}
                     {onPinPreset && <button type="button" className="btn-secondary" onClick={() => onPinPreset(p.name)}>{lang === 'zh' ? '加入对比' : 'Pin to compare'}</button>}
+                    {p.public_url && <a className="btn-secondary" href={p.public_url} target="_blank" rel="noreferrer">{lang === 'zh' ? '公开来源' : 'Public source'} ↗</a>}
                     {p.arxiv_id && <a className="btn-secondary" href={`https://arxiv.org/abs/${p.arxiv_id.replace('arXiv:', '')}`} target="_blank" rel="noreferrer">arXiv ↗</a>}
                   </div>
                   {measured && (

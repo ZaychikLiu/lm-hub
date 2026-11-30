@@ -10,7 +10,7 @@ from torch._subclasses.fake_tensor import FakeTensor
 from lmhub.models.config import LMConfig
 from lmhub.protocol.audit import build_run_audit
 from lmhub.protocol.calibrate import admit_config, calibrate_to_anchor
-from lmhub.protocol.compute import audit_model_cost
+from lmhub.protocol.compute import audit_model_cost, clear_cost_audit_cache
 from lmhub.protocol.fingerprint import ast_source_hash
 from lmhub.protocol.spec import PROTOCOLS, Protocol
 
@@ -49,6 +49,7 @@ def test_fake_cost_audit_has_no_unknown_operations(changes, monkeypatch):
         return model
 
     monkeypatch.setattr(registry, "build_model", build_fake)
+    clear_cost_audit_cache()
     config = tiny(**changes)
     audit = audit_model_cost(config)
     assert observed and all(observed)

@@ -2,7 +2,8 @@
 
 Each ordinary suite varies one categorical mechanism; compound levels such as
 Smear+Backout are explicitly bundles, not estimates of their individual effects.
-Calibration changes only FFN capacity as a recorded nuisance adjustment. The
+Calibration changes FFN capacity and, for optimizers when needed, model width
+as recorded nuisance adjustments. The
 AttnRes factorial is deliberately different: its causal contrasts are the twelve
 edges changing one bit, not all eight cells against a single reference cell.
 
@@ -19,7 +20,8 @@ from typing import Any
 
 from lmhub.protocol.calibrate import calibrate_triple_aligned
 from lmhub.protocol.compute import OPTIMIZER_COST_KEYS, audit_model_cost
-from .runner import _config, _cpu_run, _json_value, _train, make_multitask_dataset
+from .runner import (_calibrate_micro_config, _config, _cpu_run, _json_value,
+                     _train, _triple_alignment, make_multitask_dataset)
 
 
 def _suite(title, axis, description, base, arms, source):
@@ -49,17 +51,19 @@ ABLATION_SUITES: dict[str, dict[str, Any]] = {
         'Inter-layer recurrent/full attention ratio study'),
     "attention_modifiers": _suite(
         "Attention modifier packages", "attention_modifier", "One modifier package at a time; Smear+Backout is a joint package.",
-        dict(qk_norm=False),
+        dict(qk_norm=False, n_heads=4),
         {"Dense GQA": {}, "+QK-Norm": dict(qk_norm=True), "+LearnableSink": dict(learnable_sink=True),
          "+HeadwiseGate": dict(output_gate="headwise"), "+XSA": dict(use_xsa=True),
          "+DiffAttnV2": dict(use_diff_attn_v2=True), "+CanonABCD": dict(canon_abcd=True),
-         "+Smear+Backout": dict(use_smear=True, use_backout=True)}, 'Composable attention modifier mechanisms'),
+         "+Smear+Backout": dict(use_smear=True, use_backout=True),
+         "+PairedHead+KeyOffset": dict(paired_heads=True, key_offset=True),
+         "+ISRU-Softcap": dict(logit_softcap=15.0, softcap_mode="isru")}, 'Composable attention modifier mechanisms'),
     "residual_highways": _suite(
         "Residual highways", "residual", "Fixed dense shell and normalization; vary the depth-routing mechanism.", {},
         {**{title: dict(residual=value) for title, value in (
             ("PreNorm", "prenorm"), ("PeriNorm", "perinorm"), ("HC", "hc"), ("mHC", "mhc"),
             ("mHC-lite", "mhc_lite"), ("SimpleHC", "simple_hc"), ("AttnRes", "attnres"),
-            ("Block-AttnRes", "block_attnres"), ("MHAR", "mhar"), ("nGPT", "ngpt"))},
+            ("Block-AttnRes", "block_attnres"), ("MHAR", "mhar"), ("nGPT", "ngpt"), ("MUDD", "mudd"))},
          "Model Carving": dict(carving_gates=True)},
         'Residual highway mechanisms across depth'),
     "attnres_2x2x2_factorial": _suite(
@@ -76,7 +80,8 @@ ABLATION_SUITES: dict[str, dict[str, Any]] = {
         {"Aux-Loss": {}, "Loss-Free Bias": dict(moe_balance="aux_free"),
          "Quantile Balance": dict(moe_balance="quantile"), "Causal MQB": dict(moe_balance="mqb"),
          "Hash": dict(moe_balance="hash"), "Zero-Expert Top-P": dict(moe_balance="zero_expert_top_p"),
-         "Shared-Pool": dict(moe_shared_pool=True)}, 'MoE routing and load-balancing policies'),
+         "Shared-Pool": dict(moe_shared_pool=True),
+         "No-ReNorm Softmax": dict(moe_balance="aux_loss", moe_renorm=False)}, 'MoE routing and load-balancing policies'),
     "loop_depth_triple_aligned": _suite(
         "Loop depth and SMELT gaps", "loop_mode", "Two repeats per arm except URM (four, final two differentiated); loop_mode=none executes once. URM is a bundled intervention. Report parameter/cache gaps.",
         dict(loop_repeats=2, huginn_mean=2.0, huginn_sigma=0.0),
@@ -88,17 +93,24 @@ ABLATION_SUITES: dict[str, dict[str, Any]] = {
          "URM (ConvSwiGLU+TBPTL)": dict(ffn="conv_swiglu", loop_mode="fixed_recursive",
                                         loop_repeats=4, loop_truncate_bptt=2)}, 'Looped-depth mechanism and SMELT alignment study'),
     "optimizer_comparison": _suite(
-        "Optimizer comparison", "optimizer", "Identical Dense GQA architecture, seed, initialization, batches and token budget.", {},
+        "Optimizer comparison", "optimizer", "Optimizer-inclusive IsoFLOP comparison with matched seed, batches and token budget; FFN capacity and bounded model-width changes are recorded nuisance adjustments.", {},
         {title: dict(optimizer=value) for title, value in (
             ("AdamW", "adamw"), ("Muon", "muon_hybrid"), ("NorMuon", "normuon_hybrid"),
             ("Contra→Soft-Muon", "contra_soft_muon"), ("Hyperball", "hyperball_hybrid"),
             ("SSO", "sso_hybrid"), ("SOAP", "soap_hybrid"), ("Dion", "dion_hybrid"),
             ("MARS", "mars_hybrid"), ("PolarAdamW", "polar_adamw"), ("Scion", "scion_hybrid"),
-            ("Adam-atan2", "adam_atan2"))}, 'Optimizer geometry comparison on matched Dense GQA architecture'),
+            ("Adam-atan2", "adam_atan2"), ("ANVIL", "anvil_hybrid"),
+            ("Streaming-Muon", "streaming_muon"), ("Cautious AdamW", "cautious_adamw"),
+            ("GaLore", "galore_hybrid"), ("Lion", "lion"), ("Schedule-Free", "schedule_free"),
+            ("Transport-Muon", "transport_muon"), ("MuonR", "muonr_hybrid"),
+            ("Echelon", "echelon_hybrid"), ("MuonClip", "muon_clip"),
+            ("Cautious Muon", "cautious_muon"), ("AdEMAMix", "ademamix"))}, 'Optimizer geometry comparison with cost-calibrated Dense GQA capacity'),
     "linear_families_isoflop": _suite(
         "Linear mixer families", "mixer_mechanism", "Common NoPE shell; QKVO-RoPE is an explicit DeltaNet variant.", dict(pe="nope"),
         {title: dict(mixer=mixer, **options) for title, mixer, options in (
             ("GDN", "gdn", {}), ("Stable GDN-2", "stable_gdn2", {}), ("KDA", "kda", {}), ("DeltaNet", "deltanet", {}),
+            ("Stable GDN-2 (D-Clamp)", "stable_gdn2", dict(stable_gdn2_mode="d_clamp")),
+            ("Stable GDN-2 (j-Proj)", "stable_gdn2", dict(stable_gdn2_mode="j_proj")),
             ("DeltaNet+QKVO-RoPE", "deltanet", dict(use_qkvo_rope=True)), ("GLA", "gla", {}),
             ("Mamba-2", "mamba2", {}), ("Mamba-3", "mamba3", {}), ("RWKV-7", "rwkv7", {}),
             ("HGRN2", "hgrn2", {}), ("DeltaProduct", "deltaproduct", {}), ("MoM/SSE", "mom", {}),
@@ -195,27 +207,25 @@ def _run_suite(suite_name, *, fast, steps, batch_size, seq_len, width, seed):
     optimizer_suite = suite_name == "optimizer_comparison"
     anchor_optimizer = spec["arms"][spec["anchor_arm"]].get("optimizer", "muon_hybrid")
     anchor_cost = anchor_audit["flops_per_token_by_optimizer"][OPTIMIZER_COST_KEYS[anchor_optimizer]] if optimizer_suite else anchor_audit[cost_key]
+    if optimizer_suite:
+        anchor_audit = dict(anchor_audit)
+        anchor_key = OPTIMIZER_COST_KEYS[anchor_optimizer]
+        anchor_audit["optimizer"] = anchor_optimizer
+        anchor_audit["optimizer_flops"] = anchor_audit["optimizer_flops_by_name"][anchor_key]
+        anchor_audit["theory_flops"] = (anchor_audit["forward_flops"] + anchor_audit["backward_flops"]
+                                        + anchor_audit["optimizer_flops"])
+        anchor_audit["flops_per_token"] = anchor_cost
+        anchor_audit["executed_reference_flops_per_token"] = anchor_cost
+        anchor_audit["algorithmic_flops_per_token"] = anchor_audit["algorithmic_flops_per_token_by_optimizer"][anchor_key]
     candidates = []
     # Finish ALL cost-only decisions before validation is evaluated.
     for name, config in configs.items():
-        if optimizer_suite:
-            calibrated = config
-            optimizer = spec["arms"][name]["optimizer"]
-            opt_key = OPTIMIZER_COST_KEYS[optimizer]
-            audit = dict(anchor_audit)
-            audit["optimizer"] = optimizer
-            audit["optimizer_flops"] = audit["optimizer_flops_by_name"][opt_key]
-            audit["theory_flops"] = audit["forward_flops"] + audit["backward_flops"] + audit["optimizer_flops"]
-            audit["flops_per_token"] = anchor_audit["flops_per_token_by_optimizer"][opt_key]
-            audit["executed_reference_flops_per_token"] = audit["flops_per_token"]
-            audit["algorithmic_flops_per_token"] = anchor_audit["algorithmic_flops_per_token_by_optimizer"][opt_key]
-            error = abs(audit["flops_per_token"] / anchor_cost - 1)
-            calibration = dict(matched=True, rel_error=error, audit=audit, evaluations=0,
-                               triple_alignment=dict(flops_rel_err=error, active_param_ratio=1.0,
-                                                     cache_bytes_ratio=1.0, triple_aligned=error <= 0.015),
-                               comparison_basis="iso_architecture_fixed_tokens",
-                               matched_criterion="identical_architecture_and_token_budget",
-                               isoflop_matched=error <= 0.015)
+        if optimizer_suite and name != spec["anchor_arm"]:
+            calibrated, calibration = _calibrate_micro_config(
+                config, anchor_cost, optimizer_step_tokens=step_tokens,
+                tolerance=0.015, optimizer=spec["arms"][name]["optimizer"], cost_mode=cost_mode)
+            calibration["triple_alignment"] = _triple_alignment(
+                calibration["audit"], anchor_audit, calibration["matched"])
         elif name == spec["anchor_arm"]:
             # The anchor already has an exact audit and needs no width search.
             calibrated = config
@@ -245,21 +255,21 @@ def _run_suite(suite_name, *, fast, steps, batch_size, seq_len, width, seed):
         error = calibration["rel_error"]
         results.append({**trained, "arm": name, "factor_settings": spec["arms"][name],
                         "uncalibrated_config": original.to_dict(), "calibration": calibration,
-                        "admitted": bool(calibration["matched"] and (optimizer_suite or error <= 0.015)),
+                        "admitted": bool(calibration["matched"] and error <= 0.015 and error <= 0.02),
                         "rel_flops_err": error, "cumulative_flops_err": error,
                         "triple_alignment": calibration["triple_alignment"],
                         "flops_per_token": audit[cost_key],
                         "algorithmic_flops_per_token": audit["algorithmic_flops_per_token"],
                         "executed_reference_flops_per_token": audit["executed_reference_flops_per_token"],
                         "cost_basis": "algorithmic_top_k" if algorithmic else "executed_reference",
-                        "comparison_basis": "iso_architecture_fixed_tokens" if optimizer_suite else "iso_flops",
+                        "comparison_basis": "iso_flops",
                         "params_dense_equiv": audit["params_dense_equiv"],
                         "effective_depth": audit["effective_depth"],
                         "params_total": audit["params_total"], "params_active": audit["params_active"],
                         "params_effective": math.sqrt(audit["params_total"] * audit["params_active"]),
                         "fixed_state_bytes": audit["fixed_state_bytes"],
                         "kv_or_state_bytes_per_token": audit["kv_or_state_bytes_per_token"] + audit["fixed_state_bytes"] / seq_len,
-                        "comparison_status": "admitted" if calibration["matched"] else "descriptive_only: cost tolerance not met"})
+                        "comparison_status": "admitted" if calibration["matched"] and error <= 0.015 and error <= 0.02 else "descriptive_only: cost tolerance not met"})
     anchor = next(row for row in results if row["arm"] == spec["anchor_arm"])
     for row in results:
         row["delta_val_bpb"] = row["val_bpb"] - anchor["val_bpb"]
@@ -284,7 +294,7 @@ def _run_suite(suite_name, *, fast, steps, batch_size, seq_len, width, seed):
                        ("title", "axis", "description", "anchor_arm", "source_provenance")},
                        "results": results, "single_factor_contrasts": contrasts,
                        "delta_interaction": interaction,
-                       "comparison_basis": "iso_architecture_fixed_tokens" if optimizer_suite else "iso_flops",
+                       "comparison_basis": "iso_flops",
                        "dataset": data["metadata"], "seed": seed, "steps": steps,
                        "batch_size": batch_size, "seq_len": seq_len, "width": width,
                        "preflight_tolerance": 0.015, "cumulative_tolerance": 0.02,

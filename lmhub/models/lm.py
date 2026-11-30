@@ -7,6 +7,7 @@ import torch
 from torch import Tensor, nn
 import torch.nn.functional as F
 
+from ..losses import apply_softcap, compute_lm_loss
 from .config import LMConfig
 from .norms import build_norm
 from .mixers.hybrid import build_mixer
@@ -77,9 +78,9 @@ class ModularBlock(nn.Module):
                 modules = nn.ModuleList(DepthResidualAggregator(config, 1 + 2 * depth, size)
                                         for _ in range(2))
                 for module in modules:
-                    if config.residual in ("mhar", "lr_attnres", "moda", "whitematter"):
+                    if config.residual in ("mhar", "lr_attnres", "moda", "whitematter", "mudd"):
                         module.register_parameter("query", None)
-                    if config.residual in ("mhar", "lr_attnres", "moda", "msar", "whitematter"):
+                    if config.residual in ("mhar", "lr_attnres", "moda", "msar", "whitematter", "mudd"):
                         module.register_parameter("previous_bias", None)
                 if not config.attnres_separate_sublayers:
                     modules[1] = modules[0]
@@ -149,7 +150,7 @@ class ModularBlock(nn.Module):
             elif self.attnres:
                 masked_out = out if active_mask is None else out * active_mask.unsqueeze(-1)
                 x = residual_input + masked_out
-                sources.append(x if self.config.residual == "denseformer" else masked_out)
+                sources.append(x if self.config.residual in ("denseformer", "mudd") else masked_out)
             else:
                 x = self.residual_update(self.alpha * x, out, bridge=bridge)
                 if self.config.residual in ("postnorm", "deepnorm"):
@@ -473,7 +474,7 @@ class ModularLM(nn.Module):
         if self.copy_head is not None:
             logits = self.copy_head(normalized, input_ids, logits)
         cap = self.config.logit_softcap
-        return cap * torch.tanh(logits / cap) if cap > 0 else logits
+        return apply_softcap(logits, cap, self.config.softcap_mode)
 
     def _packed_forward(self, input_ids, targets, cu_seqlens, exec_mode, collect_telemetry):
         """Block-diagonal causal execution with all temporal state reset per block.
@@ -562,8 +563,8 @@ class ModularLM(nn.Module):
         aux = result["aux"]
         if targets is not None:
             if self.config.loop_mode == "ouro":
-                per_exit = [F.cross_entropy(exit_logit.float().reshape(-1, self.config.vocab_size),
-                                           targets.reshape(-1), reduction="none").reshape_as(targets)
+                per_exit = [compute_lm_loss(exit_logit.float().reshape(-1, self.config.vocab_size),
+                                           targets.reshape(-1), mode=self.config.lm_loss_mode, alpha=self.config.lm_loss_alpha, reduction="none").reshape_as(targets)
                             for exit_logit in exit_logits]
                 weights = (self.loop.exit_distribution(result["halts"]) if self.config.ouro_exit_mode == "survival"
                            else self.loop.exit_weights(result["halts"]))
@@ -574,15 +575,15 @@ class ModularLM(nn.Module):
                 entropy = -(weights * weights.clamp_min(1e-8).log()).sum(-1)
                 aux = aux - self.config.ouro_entropy_weight * (entropy * valid).sum() / valid.sum().clamp_min(1)
             else:
-                losses = F.cross_entropy(logits.float().reshape(-1, self.config.vocab_size),
-                                         targets.reshape(-1), reduction="sum")
+                losses = compute_lm_loss(logits.float().reshape(-1, self.config.vocab_size),
+                                         targets.reshape(-1), mode=self.config.lm_loss_mode, alpha=self.config.lm_loss_alpha, reduction="sum")
                 ce_loss = losses / targets.ne(-100).sum().clamp_min(1)
             for offset, head in enumerate(self.mtp_heads, 1):
                 if offset < hidden.shape[1]:
                     future = targets[:, offset:]
                     mtp_logits = head(self.final_norm(hidden[:, :-offset])).float()
-                    aux = aux + (self.config.mtp_loss_weight / len(self.mtp_heads)) * F.cross_entropy(mtp_logits.reshape(-1, self.config.vocab_size),
-                        future.reshape(-1), reduction="sum") / future.ne(-100).sum().clamp_min(1)
+                    aux = aux + (self.config.mtp_loss_weight / len(self.mtp_heads)) * compute_lm_loss(mtp_logits.reshape(-1, self.config.vocab_size),
+                        future.reshape(-1), mode=self.config.lm_loss_mode, alpha=self.config.lm_loss_alpha, reduction="sum") / future.ne(-100).sum().clamp_min(1)
         output = {"logits": logits, "loss": ce_loss + aux if ce_loss is not None else None,
                   "ce_loss": ce_loss, "token_ce_loss": token_ce_loss,
                   "aux_loss": aux, "telemetry": result["telemetry"],

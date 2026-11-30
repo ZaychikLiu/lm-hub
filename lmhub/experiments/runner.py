@@ -38,6 +38,7 @@ DEFAULT_PRESETS = (
     "engram_gqa", "hnet_chunk_gqa", "derf_gqa", "gated_attention", "loop_prc",
     "t3_looped_moe", "loop_foil", "loop_prc_moe", "loop_loom_moe", "loop_latent_moe",
     "loop_hybrid_kda_mla_moe", "loop_attnres_moe", "loop_engram_moe",
+    "k3", "mudd_gqa", "stable_gdn2_jproj", "nanogpt_speedrun", "situ_glu_gqa", "paired_head_gqa",
 )
 
 

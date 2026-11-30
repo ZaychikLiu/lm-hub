@@ -26,7 +26,10 @@ def tiny_preset(name):
 
 
 def test_registry_has_all_canonical_presets():
-    assert len(PRESETS) == 201
+    assert len(PRESETS) == 212
+    from lmhub.experiments.runner import DEFAULT_PRESETS
+    assert len(DEFAULT_PRESETS) == len(set(DEFAULT_PRESETS)) == 55
+    assert set(DEFAULT_PRESETS) <= PRESETS.keys()
     original = {
         'dense_gqa', 'dense_mha', 'gdn', 'kda', 'deltanet', 'gla', 'mamba2',
         'dsa', 'nsa', 'moba', 'mla', 'yoco', 'yoco_pp',

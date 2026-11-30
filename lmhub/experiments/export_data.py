@@ -174,7 +174,13 @@ _CONFIG_FIELDS = ("d_model", "n_layers", "n_heads", "n_kv_heads", "head_dim", "d
                   "output_gate", "use_xsa", "loop_repeats", "loop_share_global_kv",
                   "moe_expert_dim", "moe_latent_dim", "moe_loop_router_mode",
                   "engram_table_size", "engram_dim", "engram_ngram",
-                  "kv_lora_rank", "q_lora_rank", "rope_head_dim", "dsa_indexer_dim")
+                  "kv_lora_rank", "q_lora_rank", "rope_head_dim", "dsa_indexer_dim",
+                  "hybrid_global_every", "hybrid_global_mixer", "hybrid_global_pe",
+                  "stable_gdn2_mode", "situ_beta1", "situ_beta2", "moe_expert_ffn",
+                  "moe_bottleneck_norm", "moe_balance", "moe_renorm", "paired_heads",
+                  "key_offset", "rope_base", "logit_softcap", "softcap_mode",
+                  "qk_norm", "v_norm", "use_value_embed", "value_embed_pattern",
+                  "use_smear", "use_backout", "lm_loss_mode", "lm_loss_alpha")
 
 
 def _compact_benchmark(value: Any, *, root: bool = True) -> Any:

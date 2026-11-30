@@ -69,3 +69,7 @@ S_i = a_i S_in + Σ_(j<=i) w_ij j_j r_jᵀ
 ```
 
 For KDA, `w_ij` is a channel vector inside the key contraction. Stable GDN2 places independent writes in the forcing term and solves only symmetric erases through the same unit-lower-triangular system. FP32 triangular solving or differentiable forward substitution preserves causal dependence; it is not a numerical matrix inverse.
+
+## Stable GDN2 contraction controls
+
+`stable_gdn2_dclamp` and `stable_gdn2_jproj` retain asymmetric erase/write vectors. For a unit erase key `k`, write vector `u = βj`, and decay `λ`, the recurrent transition is `λ(I−u kᵀ)`. The `d_clamp` mode bounds its spectral norm by reducing decay; `j_proj` adjusts the write vector while retaining the parallel erase component when feasible. If that component is infeasible for the existing decay, the local implementation clips it too. This differs from the older symmetric mode. Inspect transition norms, state growth, gradients and causal-prefix parity; finite short-run loss alone does not establish long-horizon stability.

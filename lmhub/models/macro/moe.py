@@ -13,10 +13,12 @@ from ..norms import RMSNorm
 class DenseFFN(nn.Module):
     def __init__(self, config: LMConfig) -> None:
         super().__init__()
-        self.kind = 'relu2' if config.ffn == 'relu2' else 'swiglu'
+        self.kind = 'relu2' if config.ffn == 'relu2' else ('situ_glu' if config.ffn == 'situ_glu' else 'swiglu')
+        self.situ_beta1 = float(getattr(config, 'situ_beta1', 4.0))
+        self.situ_beta2 = float(getattr(config, 'situ_beta2', 25.0))
         self.clamp = config.swiglu_clamp
         self.w_up = nn.Linear(config.d_model, config.d_ff, bias=False)
-        self.w_gate = nn.Linear(config.d_model, config.d_ff, bias=False) if self.kind == 'swiglu' else None
+        self.w_gate = nn.Linear(config.d_model, config.d_ff, bias=False) if self.kind != 'relu2' else None
         self.w_down = nn.Linear(config.d_ff, config.d_model, bias=False)
         self.conv = nn.Conv1d(config.d_ff, config.d_ff, config.conv_kernel_size,
                               groups=config.d_ff, bias=False) if config.ffn == 'conv_swiglu' else None
@@ -25,6 +27,11 @@ class DenseFFN(nn.Module):
         up = self.w_up(x)
         if self.w_gate is None:
             h = F.relu(up).square()
+        elif self.kind == 'situ_glu':
+            gate = self.w_gate(x)
+            situ = (self.situ_beta1 * torch.tanh(gate / self.situ_beta1)) * torch.sigmoid(gate)
+            up_cap = self.situ_beta2 * torch.tanh(up / self.situ_beta2)
+            h = situ * up_cap
         else:
             h = F.silu(self.w_gate(x)) * up
             if self.clamp > 0:
@@ -56,6 +63,7 @@ class MoEFFN(nn.Module):
         dim = config.moe_latent_dim if config.ffn == 'latent_moe' else config.d_model
         self.in_proj = nn.Linear(config.d_model, dim, bias=False) if dim != config.d_model else nn.Identity()
         self.out_proj = nn.Linear(dim, config.d_model, bias=False) if dim != config.d_model else nn.Identity()
+        self.bottleneck_norm = RMSNorm(dim, config.norm_eps) if getattr(config, 'moe_bottleneck_norm', False) else nn.Identity()
         self.num_zero_experts = getattr(config, 'moe_num_zero_experts', 1) if config.moe_balance == 'zero_expert_top_p' else 0
         self.router = nn.Linear(config.d_model, self.num_experts + self.num_zero_experts, bias=False)
         if isinstance(self.in_proj, nn.Linear):
@@ -143,7 +151,8 @@ class MoEFFN(nn.Module):
                 selected = (selection_scores.argsort(dim=-1, descending=True, stable=True)[..., :self.top_k]
                             if c.moe_n_groups > 1 else selection_scores.topk(self.top_k, dim=-1).indices)
             selected_scores = scores.gather(-1, selected)
-            weights = selected_scores / selected_scores.sum(-1, keepdim=True).clamp_min(1e-9)
+            weights = (selected_scores if not getattr(c, 'moe_renorm', True)
+                       else selected_scores / selected_scores.sum(-1, keepdim=True).clamp_min(1e-9))
             dispatch = torch.zeros_like(scores).scatter(-1, selected, weights)
             assignments = torch.zeros_like(scores).scatter(-1, selected, 1.0)
             if c.moe_balance == 'relu_routing':
@@ -257,7 +266,7 @@ class MoEFFN(nn.Module):
             if self.shared_gate is not None:
                 shared = shared * self.shared_gate(flat).sigmoid().to(shared.dtype)
             combined = combined + shared
-        return self.post_norm(self.out_proj(combined).reshape_as(x)), aux / self.aux_repeats
+        return self.post_norm(self.out_proj(self.bottleneck_norm(combined)).reshape_as(x)), aux / self.aux_repeats
 
     @torch.no_grad()
     def update_load_balance_bias(self) -> None:
@@ -286,7 +295,7 @@ class LatentMoE(MoEFFN):
 
 def build_ffn(config: LMConfig, layer_idx: int,
               shared_experts_pool: nn.ModuleList | None = None) -> nn.Module:
-    if config.ffn in ('swiglu', 'relu2', 'conv_swiglu') or layer_idx < config.moe_dense_prefix_layers:
+    if config.ffn in ('swiglu', 'relu2', 'conv_swiglu', 'situ_glu') or layer_idx < config.moe_dense_prefix_layers:
         return DenseFFN(config)
     cls = LatentMoE if config.ffn == 'latent_moe' else MoEFFN
     return cls(config, layer_idx, shared_experts_pool)

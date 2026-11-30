@@ -6,7 +6,7 @@ from torch import Tensor, nn
 import torch.nn.functional as F
 
 HC_MODES = {"hc", "mhc", "ihc", "simple_hc", "mhc_lite", "go_mhc", "xhc"}
-DEPTH_MODES = {"denseformer", "attnres", "block_attnres", "mhar", "lr_attnres", "moda", "msar", "whitematter"}
+DEPTH_MODES = {"denseformer", "attnres", "block_attnres", "mhar", "lr_attnres", "moda", "msar", "whitematter", "mudd"}
 
 
 def sinkhorn_knopp(logits: Tensor, n_iters: int = 10, eps: float = 1e-6) -> Tensor:
@@ -173,6 +173,12 @@ class DepthResidualAggregator(AttnResAggregator):
             del self.query, self.previous_bias
             self.depth_weights = nn.Parameter(torch.zeros(max_sources))
             self.depth_weights._lmhub_role = "gate_1d"
+        if self.mode == "mudd":
+            del self.query, self.previous_bias
+            self.mudd_proj = nn.Linear(self.width, max_sources, bias=False)
+            nn.init.zeros_(self.mudd_proj.weight)
+            self.mudd_bias = nn.Parameter(torch.zeros(max_sources))
+            self.mudd_bias._lmhub_role = "gate_1d"
         if self.mode == "mhar":
             self.depth_queries = nn.Parameter(torch.zeros(self.heads, self.width // self.heads))
         elif self.mode == "lr_attnres":
@@ -197,7 +203,7 @@ class DepthResidualAggregator(AttnResAggregator):
     def forward(self, sources: list[Tensor] | Tensor, query_or_state=None, layer_or_step=None) -> Tensor:
         if self.mode in {"attnres", "block_attnres"}:
             return super().forward(sources)
-        if self.mode == "denseformer":
+        if self.mode in {"denseformer", "mudd"}:
             states = torch.stack(sources, -2) if not isinstance(sources, Tensor) else sources
             if not self.separate_sublayers:
                 indices = list(range(0, states.shape[-2], 2))
@@ -209,6 +215,11 @@ class DepthResidualAggregator(AttnResAggregator):
             count = states.shape[-2]
             if count > self.max_sources:
                 raise ValueError("Depth source capacity exceeded")
+            if self.mode == "mudd":
+                h = states[..., -1, :].float()
+                h = h * torch.rsqrt(h.square().mean(-1, keepdim=True) + self.eps)
+                weights = F.linear(h, self.mudd_proj.weight[:count].float()) + self.mudd_bias[:count].float()
+                return (states[..., -1, :].float() + (weights.unsqueeze(-1) * states.float()).sum(-2)).to(states.dtype)
             weights = self.depth_weights[:count].to(states.dtype)
             # Identity initialization selects the latest reconstructed state.
             return states[..., -1, :] + (weights.unsqueeze(-1) * states).sum(-2)

@@ -17,7 +17,7 @@ from torch.optim import Optimizer
 from ..models.registry import build_model, get_preset
 from ..optim.parity import check_chunk_vs_recurrent_parity
 from ..optim.optimizers import (build_optimizer, HybridOptimizer, Muon, HyperballOptimizer,
-                                SUPPORTED_OPTIMIZERS, SSO, MuonR, Scion,
+                                SUPPORTED_OPTIMIZERS, SSO, MuonR, Scion, Anvil, StreamingMuon,
                                 ScheduledMuon, TransportMuon, Dion, Echelon, PolarAdamW)
 
 
@@ -62,7 +62,7 @@ def apply_mup_scaling(
     if isinstance(optimizer, HybridOptimizer):
         nonmatrix = []
         for child in list(children):
-            if isinstance(child, (Muon, HyperballOptimizer)):
+            if isinstance(child, (Muon, Anvil, StreamingMuon, HyperballOptimizer)):
                 for group in child.param_groups:
                     moved = [p for p in group["params"] if p.ndim != 2]
                     nonmatrix.extend(moved)
@@ -84,11 +84,11 @@ def apply_mup_scaling(
                 elif role in {"matrix_muon", "lm_head"}:
                     lr *= base_width / width
                     decay *= math.sqrt(width / base_width)
-                if isinstance(child, Muon):
+                if isinstance(child, (Muon, Anvil, StreamingMuon)):
                     ratio = p.shape[0] / p.reshape(p.shape[0], -1).shape[1]
                     # Muon already multiplies by sqrt(max(1, ratio)).
                     lr = base_lr * math.sqrt(ratio / max(1.0, ratio))
-                if isinstance(child, (Muon, ScheduledMuon, TransportMuon, Dion, Echelon, PolarAdamW)):
+                if isinstance(child, (Muon, Anvil, StreamingMuon, ScheduledMuon, TransportMuon, Dion, Echelon, PolarAdamW)):
                     # Polar steps carry their own matrix scaling. Their decay
                     # must not acquire the Adam-specific sqrt(width) factor.
                     decay = weight_decay

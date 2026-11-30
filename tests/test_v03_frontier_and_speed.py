@@ -551,3 +551,16 @@ def test_source_fingerprint_unaffected_by_warm_cost_audit_cache():
     audit_model_cost(cfg)
     warm_fp = method_source_fingerprint(cfg)
     assert cold_fp == warm_fp
+
+
+def test_optimizer_catalog_v04_exact_membership():
+    assert len(SUPPORTED_OPTIMIZERS) == 24
+    assert len(set(SUPPORTED_OPTIMIZERS)) == 24
+    assert set(SUPPORTED_OPTIMIZERS) == {
+        'adamw', 'muon_hybrid', 'normuon_hybrid', 'anvil_hybrid', 'streaming_muon',
+        'cautious_adamw', 'hyperball_hybrid', 'soap_hybrid', 'dion_hybrid',
+        'mars_hybrid', 'sso_hybrid', 'galore_hybrid', 'lion', 'schedule_free',
+        'contra_soft_muon', 'transport_muon', 'muonr_hybrid', 'polar_adamw',
+        'scion_hybrid', 'echelon_hybrid', 'adam_atan2', 'muon_clip',
+        'cautious_muon', 'ademamix',
+    }

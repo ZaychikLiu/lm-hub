@@ -55,6 +55,8 @@ One modifier package at a time; Smear+Backout is a joint package.
 | `+DiffAttnV2` | 4.1323 | 0.00% | 0.12% | 0.12% | True |
 | `+CanonABCD` | 4.2799 | 0.00% | 0.30% | 0.30% | True |
 | `+Smear+Backout` | 4.2136 | 0.00% | 0.08% | 0.08% | True |
+| `+PairedHead+KeyOffset` | 4.3319 | 0.00% | 0.29% | 0.29% | True |
+| `+ISRU-Softcap` | 4.2539 | 0.00% | 0.02% | 0.02% | True |
 
 ## [residual_highways](https://zaychikliu.github.io/lm-hub/#ablations?suite=residual_highways)
 
@@ -75,6 +77,7 @@ Fixed dense shell and normalization; vary the depth-routing mechanism.
 | `Block-AttnRes` | 4.1125 | 18.75% | 0.18% | 0.18% | True |
 | `MHAR` | 4.2316 | 0.00% | 0.24% | 0.24% | True |
 | `nGPT` | 3.9847 | 34.38% | 0.29% | 0.29% | True |
+| `MUDD` | 4.0759 | 0.00% | 0.21% | 0.21% | True |
 | `Model Carving` | 4.1599 | 0.00% | 0.18% | 0.18% | True |
 
 ## [attnres_2x2x2_factorial](https://zaychikliu.github.io/lm-hub/#ablations?suite=attnres_2x2x2_factorial)
@@ -111,6 +114,7 @@ Fixed expert inventory; Shared-Pool toggles sharing against Aux-Loss.
 | `Hash` | 4.1213 | 0.00% | 0.11% | 0.11% | True |
 | `Zero-Expert Top-P` | 4.0972 | 0.00% | 0.39% | 0.39% | True |
 | `Shared-Pool` | 4.3017 | 9.38% | 0.13% | 0.13% | True |
+| `No-ReNorm Softmax` | 4.1675 | 0.00% | 0.02% | 0.02% | True |
 
 ## [loop_depth_triple_aligned](https://zaychikliu.github.io/lm-hub/#ablations?suite=loop_depth_triple_aligned)
 
@@ -134,25 +138,37 @@ Two repeats per arm except URM (four, final two differentiated); loop_mode=none 
 
 ## [optimizer_comparison](https://zaychikliu.github.io/lm-hub/#ablations?suite=optimizer_comparison)
 
-Identical Dense GQA architecture, seed, initialization, batches and token budget.
+Optimizer-inclusive IsoFLOP comparison with matched seed, batches and token budget; FFN capacity and bounded model-width changes are recorded nuisance adjustments.
 
-`axis=optimizer` · `anchor=AdamW` · `comparison=iso_architecture_fixed_tokens`
+`axis=optimizer` · `anchor=AdamW` · `comparison=iso_flops`
 `steps=36` · `seed=42` · `preflight=1.5%` · `cumulative=2.0%`
 
 | 实验臂 | Val BPB ↓ | MQAR ↑ | 预检误差 | 累计误差 | 准入 |
 |---|---:|---:|---:|---:|---|
 | `AdamW` | 3.9341 | 28.12% | 0.00% | 0.00% | True |
-| `Muon` | 4.1627 | 0.00% | 33.22% | 33.22% | True |
-| `NorMuon` | 4.1690 | 0.00% | 33.22% | 33.22% | True |
-| `Contra→Soft-Muon` | 4.2243 | 0.00% | 10.66% | 10.66% | True |
-| `Hyperball` | 4.3066 | 0.00% | 33.65% | 33.65% | True |
-| `SSO` | 4.2302 | 0.00% | 64.16% | 64.16% | True |
-| `SOAP` | 4.0025 | 0.00% | 61.99% | 61.99% | True |
-| `Dion` | 4.2391 | 0.00% | 10.66% | 10.66% | True |
-| `MARS` | 3.9361 | 28.12% | 0.34% | 0.34% | True |
-| `PolarAdamW` | 4.2349 | 0.00% | 10.66% | 10.66% | True |
-| `Scion` | 4.2294 | 0.00% | 10.66% | 10.66% | True |
+| `Muon` | 4.1256 | 3.12% | 0.26% | 0.26% | True |
+| `NorMuon` | 4.1279 | 3.12% | 0.26% | 0.26% | True |
+| `Contra→Soft-Muon` | 4.2928 | 0.00% | 0.11% | 0.11% | True |
+| `Hyperball` | 4.2735 | 0.00% | 0.02% | 0.02% | True |
+| `SSO` | 4.3429 | 0.00% | 0.51% | 0.51% | True |
+| `SOAP` | 4.1281 | 18.75% | 0.56% | 0.56% | True |
+| `Dion` | 4.3012 | 0.00% | 0.11% | 0.11% | True |
+| `MARS` | 4.1593 | 18.75% | 0.23% | 0.23% | True |
+| `PolarAdamW` | 4.2986 | 0.00% | 0.11% | 0.11% | True |
+| `Scion` | 4.2984 | 0.00% | 0.11% | 0.11% | True |
 | `Adam-atan2` | 3.9532 | 28.12% | 0.13% | 0.13% | True |
+| `ANVIL` | 4.1577 | 0.00% | 0.24% | 0.24% | True |
+| `Streaming-Muon` | 4.1263 | 3.12% | 0.06% | 0.06% | True |
+| `Cautious AdamW` | 4.0544 | 18.75% | 0.27% | 0.27% | True |
+| `GaLore` | 4.1239 | 0.00% | 0.14% | 0.14% | True |
+| `Lion` | 3.8006 | 28.12% | 0.21% | 0.21% | True |
+| `Schedule-Free` | 4.1200 | 18.75% | 0.14% | 0.14% | True |
+| `Transport-Muon` | 4.3284 | 0.00% | 0.11% | 0.11% | True |
+| `MuonR` | 4.3117 | 0.00% | 0.29% | 0.29% | True |
+| `Echelon` | 4.3051 | 0.00% | 0.11% | 0.11% | True |
+| `MuonClip` | 4.1256 | 3.12% | 0.12% | 0.12% | True |
+| `Cautious Muon` | 4.0335 | 3.12% | 0.15% | 0.15% | True |
+| `AdEMAMix` | 3.9336 | 28.12% | 0.21% | 0.21% | True |
 
 ## [linear_families_isoflop](https://zaychikliu.github.io/lm-hub/#ablations?suite=linear_families_isoflop)
 
@@ -167,6 +183,8 @@ Common NoPE shell; QKVO-RoPE is an explicit DeltaNet variant.
 | `Stable GDN-2` | 4.8818 | 0.00% | 0.28% | 0.28% | True |
 | `KDA` | 4.8461 | 0.00% | 0.20% | 0.20% | True |
 | `DeltaNet` | 4.7119 | 6.25% | 0.07% | 0.07% | True |
+| `Stable GDN-2 (D-Clamp)` | 4.8013 | 0.00% | 0.10% | 0.10% | True |
+| `Stable GDN-2 (j-Proj)` | 4.8367 | 6.25% | 0.02% | 0.02% | True |
 | `DeltaNet+QKVO-RoPE` | 4.9280 | 0.00% | 0.15% | 0.15% | True |
 | `GLA` | 4.6987 | 0.00% | 0.25% | 0.25% | True |
 | `Mamba-2` | 4.1955 | 21.88% | 0.06% | 0.06% | True |

@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useState } from 'react';
 import type { ConfigSummary, Lang, PresetRecord } from '../lib/types';
-import { t } from '../lib/i18n';
+import { configLabel, t } from '../lib/i18n';
 import { estimateArchitectureCost, fmtBytes, fmtCount, fmtFlops, fmtNum, fmtPct } from '../lib/math';
-import { createPresetConfig } from '../lib/composerConfig';
+import { COMPOSER_OPTIMIZERS, CONFIG_MODE_DEFAULTS, createPresetConfig, normalizeComposerConfig } from '../lib/composerConfig';
 import { ArchDiagram } from './ArchDiagram';
 const DEFAULT_CFG: Partial<ConfigSummary> & { seq_len: number; loop_repeats: number; moe_balance?: string } = {
+  ...CONFIG_MODE_DEFAULTS,
   d_model: 768,
   n_layers: 12,
   n_heads: 12,
@@ -30,10 +31,10 @@ const DEFAULT_CFG: Partial<ConfigSummary> & { seq_len: number; loop_repeats: num
 const CORE_MIXERS = ["deltaformer", "hymba", "tpa", "mha", "gqa", "mqa", "swa", "mla", "gva", "yoco", "yoco_pp", "fox", "inkling_rel", "wall_attn", "multimax", "lfm2_conv", "hysparse2", "retnet", "gla", "deltanet", "gdn", "kda", "gdn2", "stable_gdn2", "mamba2", "mamba3", "rwkv7", "hgrn2", "deltaproduct", "path", "mesanet", "log_linear", "elu_linear", "elu_norm", "elu_qknorm", "gsa", "nsa", "moba", "dsa", "qsa", "seer", "ttt_linear", "ttt_mlp", "titans", "lact", "fix", "mom", "comba", "rodimus", "ham", "cobs", "entmax_attn", "gau_relu2", "row_l2_attn", "mova", "kv_mirror", "cyfa", "gsa2", "kla", "eda", "lightning", "nha", "csa2", "ksa", "orthros", "maglev", "mlstm", "hybrid_3_1", "hybrid_kda_mla"];
 
 // Canonical options from lmhub/models/config.py, plus supported hybrid cost models.
-const CORE_RESIDUALS = ["denseformer", "laurel", "prenorm", "postnorm", "deepnorm", "perinorm", "value_residual", "hc", "mhc", "mhc_lite", "go_mhc", "ihc", "simple_hc", "xhc", "attnres", "block_attnres", "moda", "msar", "dual_stream_norm", "ngpt", "post_ln_revival", "unet_skip", "mhar", "lr_attnres", "whitematter", "sandwich", "ddl"];
+const CORE_RESIDUALS = ["denseformer", "laurel", "mudd", "prenorm", "postnorm", "deepnorm", "perinorm", "value_residual", "hc", "mhc", "mhc_lite", "go_mhc", "ihc", "simple_hc", "xhc", "attnres", "block_attnres", "moda", "msar", "dual_stream_norm", "ngpt", "post_ln_revival", "unet_skip", "mhar", "lr_attnres", "whitematter", "sandwich", "ddl"];
 
 // Canonical options from lmhub/models/config.py, plus supported hybrid cost models.
-const CORE_FFN_MODES = ["swiglu", "conv_swiglu", "relu2", "moe", "latent_moe"];
+const CORE_FFN_MODES = ["situ_glu", "swiglu", "conv_swiglu", "relu2", "moe", "latent_moe"];
 // Canonical options from lmhub/models/config.py, plus supported hybrid cost models.
 const CORE_LOOP_MODES = ["none", "abcabc", "aabbcc", "prc", "ouro", "mor", "deeploop", "shift1_fbt", "ut_act", "loopformer", "circle", "benice", "yoco_u", "plt", "discoloop", "foil", "huginn", "fixed_recursive", "fbt_shortcut", "deq"];
 // Canonical options from lmhub/models/config.py, plus supported hybrid cost models.
@@ -43,9 +44,11 @@ const CORE_MOE_ROUTER_MODES = ['shared', 'per_step', 'step_conditioned'];
 
 export function FiveAxisComposer({ presets, composerPreset, lang }: { presets: PresetRecord[]; composerPreset: PresetRecord | null; lang: Lang }) {
   // Composer state
-  const [cfg, setCfg] = useState<Partial<ConfigSummary> & { seq_len: number; loop_repeats: number; moe_balance?: string }>(() =>
-    composerPreset ? { ...DEFAULT_CFG, ...composerPreset.config_summary } : DEFAULT_CFG,
+  const [cfg, setRawCfg] = useState<Partial<ConfigSummary> & { seq_len: number; loop_repeats: number; moe_balance?: string }>(() =>
+    composerPreset ? createPresetConfig(composerPreset, DEFAULT_CFG) : DEFAULT_CFG,
   );
+  const setCfg = (next: typeof cfg) => setRawCfg(normalizeComposerConfig(next));
+  const [optimizer, setOptimizer] = useState<string>('adamw');
   const [selectedPresetName, setSelectedPresetName] = useState<string>(
     composerPreset?.name ?? presets[0]?.name ?? 'dense_gqa',
   );
@@ -101,7 +104,7 @@ export function FiveAxisComposer({ presets, composerPreset, lang }: { presets: P
   const handleWidthLayersChange = (val: string) => {
     const [d = 768, L = 12] = val.split('|').map(Number);
     const heads = [16, 12, 8, 4, 2, 1].find((n) => d % n === 0 && d / n >= 8) ?? 1;
-    const kvHeads = Math.max(2, Math.floor(heads / 2));
+    const kvHeads = Math.max(1, Math.floor(heads / 2));
     const hd = Math.max(8, Math.floor(d / heads));
     setCfg({
       ...cfg,
@@ -153,18 +156,18 @@ return (
                 {(['pe', 'norm'] as const).map((axis) => <label className="kv-item" key={axis}>
                   <span>{axis === 'pe' ? (lang === 'zh' ? '位置编码' : 'Position Encoding') : (lang === 'zh' ? '归一化' : 'Normalization')}</span>
                   <select value={cfg[axis]} onChange={(e) => setCfg({ ...cfg, [axis]: e.target.value })}>
-                    {Array.from(new Set([cfg[axis] ?? '', ...(axis === 'pe' ? ["rope", "partial_rope", "yarn", "nope", "fope", "alibi", "grape", "drope", "rope_2d"] : ["rmsnorm", "zero_centered_rmsnorm", "gated_norm", "dyt", "layernorm", "param_free_rmsnorm", "seednorm", "avnorm", "derf"]), ...presets.map((p) => p.config_summary[axis])])).filter(Boolean).map((value) => <option key={value} value={value}>{value}</option>)}
+                    {Array.from(new Set([cfg[axis] ?? '', ...(axis === 'pe' ? ["half_truncated_rope", "rope", "partial_rope", "yarn", "nope", "fope", "alibi", "grape", "drope", "rope_2d"] : ["rmsnorm", "zero_centered_rmsnorm", "gated_norm", "dyt", "layernorm", "param_free_rmsnorm", "seednorm", "avnorm", "derf"]), ...presets.map((p) => p.config_summary[axis])])).filter(Boolean).map((value) => <option key={value} value={value}>{configLabel(value, lang)}</option>)}
                   </select>
                 </label>)}
                 <label className="kv-item">
                   <span>{lang === 'zh' ? '序列混合器' : 'Sequence Mixer'}</span>
                   <select
                     value={cfg.mixer}
-                    onChange={(e) => setCfg({ ...cfg, mixer: e.target.value })}
+                    onChange={(e) => setCfg({ ...cfg, mixer: e.target.value, layer_mixers: [], hybrid_global_every: 0 })}
                     style={{ width: '100%', marginTop: 4, background: 'transparent', border: 0, color: 'var(--ink-strong)', fontWeight: 600 }}
                   >
                     {mixerOptions.map((m) => (
-                      <option key={m} value={m}>{m}</option>
+                      <option key={m} value={m}>{configLabel(m, lang)}</option>
                     ))}
                   </select>
                 </label>
@@ -177,7 +180,7 @@ return (
                     style={{ width: '100%', marginTop: 4, background: 'transparent', border: 0, color: 'var(--ink-strong)', fontWeight: 600 }}
                   >
                     {residualOptions.map((r) => (
-                      <option key={r} value={r}>{r}</option>
+                      <option key={r} value={r}>{configLabel(r, lang)}</option>
                     ))}
                   </select>
                 </label>
@@ -190,7 +193,7 @@ return (
                     style={{ width: '100%', marginTop: 4, background: 'transparent', border: 0, color: 'var(--ink-strong)', fontWeight: 600 }}
                   >
                     {ffnOptions.map((val) => (
-                      <option key={val} value={val}>{val}</option>
+                      <option key={val} value={val}>{configLabel(val, lang)}</option>
                     ))}
                   </select>
                 </label>
@@ -203,7 +206,7 @@ return (
                     style={{ width: '100%', marginTop: 4, background: 'transparent', border: 0, color: 'var(--ink-strong)', fontWeight: 600 }}
                   >
                     {loopOptions.map((val) => (
-                      <option key={val} value={val}>{val}</option>
+                      <option key={val} value={val}>{configLabel(val, lang)}</option>
                     ))}
                   </select>
                 </label>
@@ -216,7 +219,7 @@ return (
                     style={{ width: '100%', marginTop: 4, background: 'transparent', border: 0, color: 'var(--ink-strong)', fontWeight: 600 }}
                   >
                     {memoryOptions.map((val) => (
-                      <option key={val} value={val}>{val}</option>
+                      <option key={val} value={val}>{configLabel(val, lang)}</option>
                     ))}
                   </select>
                 </label>
@@ -282,6 +285,27 @@ return (
                     </select>
                   </label>
                 )}
+                <label className="kv-item"><span>{lang === 'zh' ? '优化器（探索选项）' : 'Optimizer (exploration)'}</span>
+                  <select value={optimizer} onChange={(e) => setOptimizer(e.target.value)}>{COMPOSER_OPTIMIZERS.map((mode) => <option key={mode} value={mode}>{configLabel(mode, lang)}</option>)}</select>
+                  <small>{lang === 'zh' ? '不改变架构成本估算；不代表已测结果。' : 'Does not change architecture estimates; not a measured result.'}</small>
+                </label>
+                {([
+                  ['softcap_mode', ['tanh', 'isru']],
+                  ['lm_loss_mode', ['cross_entropy', 'spherical', 'renyi', 'tsallis_fy']],
+                  ...(cfg.mixer === 'stable_gdn2' ? [['stable_gdn2_mode', ['symmetric', 'd_clamp', 'j_proj']]] : []),
+                  ...(cfg.use_value_embed ? [['value_embed_pattern', ['all', 'ends']]] : []),
+                  ...(['moe', 'latent_moe'].includes(cfg.ffn ?? '') ? [['moe_expert_ffn', ['swiglu', 'relu2', 'conv_swiglu', 'situ_glu']]] : []),
+                ] as Array<[string, string[]]>).map(([key, modes]) => <label className="kv-item" key={key}>
+                  <span>{configLabel(key, lang)}</span><select value={String(cfg[key as keyof ConfigSummary] ?? modes[0])} onChange={(e) => setCfg({ ...cfg, [key]: e.target.value })}>
+                    {modes.map((mode) => <option key={mode} value={mode}>{configLabel(mode, lang)}</option>)}
+                  </select>
+                </label>)}
+                {(['logit_softcap', ...(cfg.lm_loss_mode !== 'cross_entropy' ? ['lm_loss_alpha'] : []), ...((cfg.ffn === 'situ_glu' || cfg.moe_expert_ffn === 'situ_glu') ? ['situ_beta1', 'situ_beta2'] : [])] as const).map((key) => <label className="kv-item" key={key}>
+                  <span>{configLabel(key, lang)}</span><input type="number" step="any" min={key === 'logit_softcap' ? 0 : 0.01} value={Number(cfg[key as keyof ConfigSummary] ?? 0)} onChange={(e) => setCfg({ ...cfg, [key]: Math.max(0, Number(e.target.value)) })} />
+                </label>)}
+                {(['paired_heads', 'key_offset', 'use_value_embed', ...(['moe', 'latent_moe'].includes(cfg.ffn ?? '') ? ['moe_renorm'] : []), ...(cfg.ffn === 'latent_moe' ? ['moe_bottleneck_norm'] : [])] as const).map((key) => <label className="kv-item" key={key}>
+                  <span>{configLabel(key, lang)}</span><input type="checkbox" checked={Boolean(cfg[key as keyof ConfigSummary])} disabled={key === 'paired_heads' && (cfg.n_heads ?? 4) % 2 !== 0} onChange={(e) => setCfg({ ...cfg, [key]: e.target.checked })} />
+                </label>)}
               </div>
 
               <div className="kv-item">
@@ -303,6 +327,7 @@ return (
 
             <div>
               <ArchDiagram config={cfg} accent="var(--blue)" />
+              <p style={{ color: 'var(--muted)', fontSize: 12 }}>{lang === 'zh' ? '解析估算：用于比较结构，不等同于图谱中的后端成本审计或实测吞吐。逐元素算子与损失计算为近似值。' : 'Analytical estimates for structural comparison; distinct from backend cost audits and measured throughput. Elementwise operations and loss computation are approximate.'}</p>
               <div className="kv-grid" style={{ marginTop: 10 }}>
                 <div className="kv-item">
                   <span>{t(lang, 'paramsTotal')} / {t(lang, 'paramsActive')}</span>

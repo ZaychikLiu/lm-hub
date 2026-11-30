@@ -24,3 +24,49 @@ test('loading a sparse config resets optional fields instead of leaking old pres
 test('new hybrid names preserve the explicit mixer instead of guessing a topology', () => {
   assert.equal(createPresetConfig({ name: 'future_hybrid', config_summary: { mixer: 'hymba' } }, defaults).mixer, 'hymba');
 });
+
+test('new mode defaults reset and explicit preset modes survive loading', async () => {
+  const { normalizeComposerConfig, COMPOSER_OPTIMIZERS } = await import('../src/lib/composerConfig.ts');
+  assert.equal(COMPOSER_OPTIMIZERS.length, 24);
+  assert.equal(new Set(COMPOSER_OPTIMIZERS).size, 24);
+  assert.ok(COMPOSER_OPTIMIZERS.includes('anvil_hybrid'));
+  assert.ok(COMPOSER_OPTIMIZERS.includes('streaming_muon'));
+  const cfg = createPresetConfig({ name: 'custom', config_summary: {
+    mixer: 'stable_gdn2', stable_gdn2_mode: 'j_proj', ffn: 'situ_glu',
+    pe: 'half_truncated_rope', residual: 'mudd', paired_heads: true, n_heads: 4,
+    softcap_mode: 'isru', logit_softcap: 15, lm_loss_mode: 'tsallis_fy', lm_loss_alpha: 1.7,
+    use_value_embed: true, value_embed_pattern: 'ends',
+  } }, defaults);
+  assert.equal(cfg.stable_gdn2_mode, 'j_proj');
+  assert.equal(cfg.pe, 'half_truncated_rope');
+  assert.equal(cfg.ffn, 'situ_glu');
+  assert.equal(cfg.residual, 'mudd');
+  assert.equal(cfg.softcap_mode, 'isru');
+  assert.equal(cfg.lm_loss_alpha, 1.7);
+  assert.equal(cfg.value_embed_pattern, 'ends');
+  const clean = createPresetConfig({ name: 'dense', config_summary: { mixer: 'gqa' } }, defaults);
+  assert.equal(clean.softcap_mode, 'tanh');
+  assert.equal(clean.key_offset, false);
+  assert.equal(clean.paired_heads, false);
+  assert.equal(clean.moe_renorm, true);
+  assert.equal(clean.value_embed_pattern, 'all');
+  const edited = normalizeComposerConfig({ ...cfg, mixer: 'gqa', n_heads: 3, lm_loss_mode: 'renyi', use_value_embed: false });
+  assert.equal(edited.stable_gdn2_mode, 'symmetric');
+  assert.equal(edited.paired_heads, false);
+  assert.equal(edited.lm_loss_alpha, 0.5);
+  assert.equal(edited.value_embed_pattern, 'all');
+  assert.equal(normalizeComposerConfig({ ...cfg, lm_loss_alpha: 3 }).lm_loss_alpha, 1.5);
+});
+
+test('K3 preserves actual hybrid scheduling and latent expert controls', () => {
+  const cfg = createPresetConfig({ name: 'k3', config_summary: {
+    mixer: 'kda', hybrid_global_every: 4, hybrid_global_mixer: 'mla',
+    hybrid_global_pe: 'nope', ffn: 'latent_moe', moe_expert_ffn: 'situ_glu',
+    moe_bottleneck_norm: true, moe_renorm: false,
+  } }, defaults);
+  assert.equal(cfg.mixer, 'kda');
+  assert.equal(cfg.hybrid_global_every, 4);
+  assert.equal(cfg.moe_expert_ffn, 'situ_glu');
+  assert.equal(cfg.moe_bottleneck_norm, true);
+  assert.equal(cfg.moe_renorm, false);
+});

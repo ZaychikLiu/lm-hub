@@ -114,21 +114,22 @@ def test_fast_ablation_admission_and_independently_recomputed_deltas(name):
         assert row['admitted'], (name, arm, row['rel_flops_err'], row['cumulative_flops_err'])
         assert row['comparison_status'] == 'admitted', (name, arm)
         assert row['calibration']['matched'], (name, arm)
-        if name != 'optimizer_comparison':
-            assert row['rel_flops_err'] <= report['preflight_tolerance']
-            assert row['cumulative_flops_err'] <= report['cumulative_tolerance']
-        else:
-            assert row['comparison_basis'] == 'iso_architecture_fixed_tokens'
-            assert row['rel_flops_err'] == pytest.approx(abs(row['flops_per_token'] / anchor['flops_per_token'] - 1))
+        assert row['rel_flops_err'] <= report['preflight_tolerance']
+        assert row['cumulative_flops_err'] <= report['cumulative_tolerance']
+        assert row['comparison_basis'] == 'iso_flops'
+        assert row['rel_flops_err'] == pytest.approx(abs(row['flops_per_token'] / anchor['flops_per_token'] - 1))
         assert row['delta_val_bpb'] == pytest.approx(row['val_bpb'] - anchor['val_bpb'])
         assert row['delta_mqar_acc'] == pytest.approx(row['mqar_acc'] - anchor['mqar_acc'])
         assert row['seed'] == anchor['seed']
         assert row['tokens_seen'] == anchor['tokens_seen']
-    if name != 'optimizer_comparison':
-        assert anchor['calibration']['evaluations'] == 0
-        assert anchor['rel_flops_err'] == 0
+    assert anchor['calibration']['evaluations'] == 0
+    assert anchor['rel_flops_err'] == 0
     if name == 'optimizer_comparison':
-        assert len({row['config_fingerprint'] for row in rows.values()}) == 1
+        from lmhub.optim.optimizers import SUPPORTED_OPTIMIZERS
+        assert len(rows) == 24
+        assert {row['factor_settings']['optimizer'] for row in rows.values()} == set(SUPPORTED_OPTIMIZERS)
+        assert all(row['calibration']['evaluations'] > 0
+                   for arm, row in rows.items() if arm != report['anchor_arm'])
     if name == 'attnres_2x2x2_factorial':
         assert len(rows) == 8
         assert len(report['single_factor_contrasts']) == 12
@@ -141,7 +142,7 @@ def test_fast_ablation_admission_and_independently_recomputed_deltas(name):
     _assert_portable_finite(report)
 
 
-def test_all_thirty_conjecture_labs_return_finite_portable_evidence():
+def test_all_thirty_six_conjecture_labs_return_finite_portable_evidence():
     from lmhub.experiments.conjectures import CONJECTURE_LABS, run_all_conjectures
 
     expected = {
@@ -165,12 +166,14 @@ def test_all_thirty_conjecture_labs_return_finite_portable_evidence():
         'mla_qknorm_absorption_and_loop_count_params_oracle',
         'derf_vs_dyt_and_norm_jacobian_bounds',
         'dr_grpo_and_gmpo_variance_stability',
+        'gdn2_spectral_clamp_vs_jproj', 'stiefel_analytic_msign_vs_lbfgs',
+        'situ_glu_vs_swiglu_alignment', 'moegate_renorm_and_scoring_rules',
     }
-    assert len(expected) == 32
+    assert len(expected) == 36
     assert set(CONJECTURE_LABS) == expected
     report = run_all_conjectures(fast=True)
-    assert report['lab_count'] == 32
-    assert len(report['labs']) == 32
+    assert report['lab_count'] == 36
+    assert len(report['labs']) == 36
     assert {lab['id'] for lab in report['labs']} == expected
     for lab in report['labs']:
         assert isinstance(lab['metrics'], dict) and lab['metrics'], lab['id']
@@ -308,7 +311,7 @@ def test_observatory_export_wiring_atlas_counts_and_strict_json(monkeypatch, tmp
     monkeypatch.setattr(ablations, 'run_all_ablation_suites', lambda *, fast: {
         'suites': {name: {'suite': name} for name in ablations.ABLATION_SUITES}})
     monkeypatch.setattr(conjectures, 'run_all_conjectures', lambda *, fast: {
-        'labs': [{'id': name} for name in conjectures.CONJECTURE_LABS], 'lab_count': 32})
+        'labs': [{'id': name} for name in conjectures.CONJECTURE_LABS], 'lab_count': 36})
     vertical = {name: {'completed': True} for name in ('dlm_multiepoch', 'rlvr_compare', 'gym_demo')}
     monkeypatch.setattr(module, 'run_vertical_tracks', lambda *, fast: vertical)
     paths = module.export_observatory_data(tmp_path, fast=True)
@@ -322,14 +325,14 @@ def test_observatory_export_wiring_atlas_counts_and_strict_json(monkeypatch, tmp
     assert set(exported['ablations']['suites']) == set(ablations.ABLATION_SUITES)
     assert len(exported['ablations']['suites']) == 14
     assert {lab['id'] for lab in exported['conjectures']['labs']} == set(conjectures.CONJECTURE_LABS)
-    assert exported['conjectures']['lab_count'] == len(exported['conjectures']['labs']) == 32
+    assert exported['conjectures']['lab_count'] == len(exported['conjectures']['labs']) == 36
     assert exported['vertical_tracks'] == vertical
-    assert atlas['preset_count'] == len(atlas['presets']) == len(audited) == 201
+    assert atlas['preset_count'] == len(atlas['presets']) == len(audited) == 212
     assert atlas['plugin_count'] == len(atlas['plugins']) == 8
     assert len(atlas['engineering_rules']) == 31
     assert atlas['schema'] == 'lmhub-research-atlas-v1'
     assert len(atlas['design_timeline']) == 7
-    assert atlas['landscape']['preset_count'] == 201
+    assert atlas['landscape']['preset_count'] == 212
     assert atlas['landscape']['plugin_count'] == 8
     assert atlas['landscape']['domain_count'] == len(atlas['landscape']['domains']) == 12
     assert atlas['landscape']['rule_count'] == 31

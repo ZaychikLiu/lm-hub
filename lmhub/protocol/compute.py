@@ -22,7 +22,7 @@ from lmhub.models.mixers.linear import LINEAR_MIXER_TYPES
 
 # Analytical update proxies distinguish matrix factorizations and NS iterations.
 MUON_OPTIMIZERS = frozenset({
-    'muon_hybrid', 'normuon_hybrid', 'sso_hybrid', 'dion_hybrid',
+    'muon_hybrid', 'normuon_hybrid', 'anvil_hybrid', 'streaming_muon', 'sso_hybrid', 'dion_hybrid',
     'contra_soft_muon', 'transport_muon', 'muonr_hybrid', 'polar_adamw',
     'scion_hybrid', 'echelon_hybrid', 'muon_clip', 'cautious_muon',
 })
@@ -80,7 +80,7 @@ class CostLedger(TorchDispatchMode):
         'flatten', 'flip', 'full', 'full_like', 'gather', 'ge',
         'gt', 'index', 'index_add', 'index_add_', 'index_copy', 'index_copy_',
         'index_put', 'index_put_', 'index_select', 'is_same_size', 'isfinite', 'isinf',
-        'isnan', 'item', 'le', 'lift_fresh', 'lift_fresh_copy', 'logical_and',
+        'isnan', 'item', 'le', 'lift_fresh', 'lift_fresh_copy', 'linspace', 'logical_and',
         'logical_and_', 'logical_not', 'logical_or', 'lt', 'mT', 'masked_fill',
         'masked_fill_', 'movedim', 'nan_to_num', 'narrow', 'narrow_copy', 'ne',
         'new_empty', 'new_empty_strided', 'new_full', 'new_ones', 'new_zeros', 'nonzero',
@@ -275,6 +275,12 @@ def _optimizer_flops(model, name='adamw', *, roles=None):
                 if name == 'cautious_muon':
                     # Agreement product, mask reduction/rescaling, masked update.
                     total += 4 * p.numel() + 2
+            elif name == 'anvil_hybrid':
+                total += 6 * (4*m*m*n + 2*m*m*m + 3*m*m + 3*m*n) + 24*m*n
+            elif name == 'streaming_muon':
+                # Default full-rank subspace: four products and three SCQRs.
+                # Charge reduced QR fallback as well as each Gram/Cholesky solve.
+                total += 22*n*m*m + 8*m**3 + 30*m*n
             elif name == 'muonr_hybrid':
                 # Two skew generators, two matrix exponentials, and two-sided
                 # transport; use the same degree-18 proxy as the trace ledger.

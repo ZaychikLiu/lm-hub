@@ -19,7 +19,7 @@ PRESET_META: dict[str, dict[str, str]] = {}
 
 def _register(
     name: str, family: str, title: str, tagline: str, chapter: str,
-    mechanism: str, caveat: str, arxiv_id: str = "", **options: Any,
+    mechanism: str, caveat: str, arxiv_id: str = "", public_url: str = "", **options: Any,
 ) -> None:
     config = LMConfig(
         name=name, family=family, description=tagline, n_kv_heads=options.pop("n_kv_heads", 2), **options,
@@ -31,6 +31,8 @@ def _register(
         "domain_code": chapter, "arxiv_id": arxiv_id,
         "key_mechanism": mechanism, "design_caveat": caveat,
     }
+    if public_url:
+        PRESET_META[name]["public_url"] = public_url
 
 
 _register("dense_gqa", "baseline", "Dense GQA", "A compact grouped-query baseline.",
@@ -457,6 +459,51 @@ for _name, _arxiv in {
 
 PRESET_META["partial_rope_gqa"]["design_caveat"] += " RoFormer is cited for rotary embeddings, not for this partial-dimension ablation."
 PRESET_META["loop_yoco_u_moe"]["design_caveat"] += " The expert FFN is a local composition beyond the cited YOCO-U mechanism."
+
+
+_register("k3", "hybrid", "K3", "KDA and MLA with bounded latent experts.",
+          "1.1 / 1.3 / 2.1 / 2.4", "Three KDA layers per MLA layer, SiTU-GLU latent experts and block attention residuals.",
+          "Compact mechanism composition, not a published checkpoint reproduction.",
+          public_url="https://spaces.ac.cn/archives/11848",
+          mixer="kda", pe="nope", hybrid_global_every=4, hybrid_global_mixer="mla",
+          hybrid_global_pe="nope", n_layers=4, qk_norm=False,
+          ffn="latent_moe", moe_expert_ffn="situ_glu", moe_bottleneck_norm=True,
+          moe_balance="quantile", residual="block_attnres")
+_study("situ_glu_gqa", "others", "Bounded SiTU-GLU feed-forward activations with grouped-query attention.",
+       ffn="situ_glu", situ_beta1=4.0, situ_beta2=25.0,
+       public_url="https://spaces.ac.cn/archives/11848")
+_study("stable_gdn2_dclamp", "linear", "Asymmetric delta updates with a spectral decay clamp.",
+       mixer="stable_gdn2", stable_gdn2_mode="d_clamp", pe="nope",
+       public_url="https://spaces.ac.cn/archives/11945")
+_study("stable_gdn2_jproj", "linear", "Asymmetric delta updates with erasure-preserving j projection.",
+       mixer="stable_gdn2", stable_gdn2_mode="j_proj", pe="nope",
+       public_url="https://spaces.ac.cn/archives/11945")
+_study("mudd_gqa", "residual", "Multiway dynamic dense skip connections with grouped-query attention.",
+       residual="mudd", arxiv_id="2502.12170",
+       public_url="https://github.com/KellerJordan/modded-nanogpt/pull/259")
+_study("paired_head_gqa", "others", "Paired query heads and key offsets with grouped-query attention.",
+       paired_heads=True, key_offset=True,
+       public_url="https://github.com/KellerJordan/modded-nanogpt/pull/191")
+_study("half_trunc_rope_gqa", "others", "Half-truncated rotary positions with grouped-query attention.",
+       pe="half_truncated_rope", rope_base=1024.0,
+       public_url="https://x.com/YouJiacheng/status/1868938024731787640")
+_study("isru_softcap_gqa", "others", "Inverse-square-root softcapping of language-model logits.",
+       logit_softcap=15.0, softcap_mode="isru",
+       public_url="https://x.com/YouJiacheng/status/1912570883878842527")
+_register("nanogpt_speedrun", "residual", "NanoGPT Speedrun Synthesis",
+          "A compact synthesis of public speedrun mechanisms.", "1.4 / 2.4",
+          "Half-truncated RoPE, ReLU squared, normalized Q/K/V, value embeddings, Smear, Backout, XSA and MUDD.",
+          "Portable synthesis only; no reproduction of the speedrun hardware, training recipe or timing.",
+          public_url="https://github.com/KellerJordan/modded-nanogpt",
+          pe="half_truncated_rope", rope_base=1024.0, ffn="relu2", qk_norm=True,
+          v_norm=True, use_value_embed=True, value_embed_pattern="ends", use_smear=True,
+          use_backout=True, use_xsa=True, logit_softcap=15.0, softcap_mode="isru", residual="mudd")
+_study("moe_no_renorm", "moe", "Top-k softmax gates retain their selected probability mass.",
+       ffn="moe", moe_balance="aux_loss", moe_renorm=False,
+       public_url="https://spaces.ac.cn/archives/11782")
+_study("tsallis_fy_gqa", "others", "Tsallis Fenchel-Young language loss with alpha 1.5.",
+       lm_loss_mode="tsallis_fy", lm_loss_alpha=1.5,
+       public_url="https://spaces.ac.cn/archives/11854")
 
 
 def get_preset(name: str, **overrides: Any) -> LMConfig:

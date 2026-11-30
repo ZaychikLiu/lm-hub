@@ -6,8 +6,16 @@ import type {
   Lang,
   VerticalTracks,
 } from '../lib/types';
-import { t } from '../lib/i18n';
+import { configLabel, t } from '../lib/i18n';
 import { fmtBytes, fmtCount, fmtNum, fmtPct, fmtSigned } from '../lib/math';
+
+function SourceProvenance({ source, lang }: { source: string; lang: Lang }) {
+  return <div><strong>{t(lang, 'provenanceWord')}:</strong> {source.split(/(https?:\/\/[^\s;]+)/g).map((part, index) =>
+    /^https?:\/\//.test(part)
+      ? <a key={index} href={part} target="_blank" rel="noreferrer">{part}</a>
+      : <React.Fragment key={index}>{part}</React.Fragment>,
+  )}</div>;
+}
 
 interface AblationsViewProps {
   suitesInput: Record<string, AblationSuite> | AblationSuite[];
@@ -301,7 +309,7 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
                 <div>
                   {t(lang, 'anchorWord')}: <strong className="mono">{activeSuite.anchor_arm}</strong>
                 </div>
-                <div>{activeSuite.source_provenance}</div>
+                <SourceProvenance source={activeSuite.source_provenance} lang={lang} />
                 {Boolean(activeSuite.comparison_basis) && (
                   <div className="mono" style={{ fontSize: 11.5 }}>
                     {String(activeSuite.comparison_basis)}
@@ -452,7 +460,7 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
         )}
       </div>
 
-      {/* 2. Verification Labs (30 Labs, Recursive Object/Sparkline Renderers + Pagination) */}
+      {/* 2. Verification Labs (36 Labs, Recursive Object/Sparkline Renderers + Pagination) */}
       <div style={{ marginBottom: 24 }}>
         <div className="section-head" style={{ marginBottom: 12 }}>
           <div>
@@ -485,7 +493,7 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
                 setLabPage(0);
               }}
             >
-              {cat === 'all' ? t(lang, 'categoryAll') : cat}
+              {cat === 'all' ? t(lang, 'categoryAll') : configLabel(cat, lang)}
             </button>
           ))}
         </div>
@@ -523,14 +531,14 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10, marginBottom: 8, flexWrap: 'wrap' }}>
                       <div>
                         <span className="status-badge info" style={{ marginBottom: 6 }}>
-                          {lab.category} · <span className="mono">{lab.id}</span>
+                          {configLabel(lab.category, lang)} · <span className="mono">{lab.id}</span>
                         </span>
                         <h3 style={{ margin: 0, fontSize: 15, color: 'var(--ink-strong)' }}>
-                          {lab.title}
+                          {configLabel(lab.title, lang)}
                         </h3>
                       </div>
                       <span className={`status-badge ${isOk ? 'ok' : 'info'}`} style={{ whiteSpace: 'normal', textAlign: 'left' }}>
-                        {verdictStr}
+                        {configLabel(verdictStr, lang)}
                       </span>
                     </div>
 
@@ -543,6 +551,8 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
                     <div style={{ fontSize: 12.5, color: 'var(--muted)', marginBottom: 10 }}>
                       <strong>{t(lang, 'caveatWord')}:</strong> {lab.caveat}
                     </div>
+
+                    <SourceProvenance source={lab.source_provenance} lang={lang} />
 
                     {metricEntries.length > 0 && (
                       <div style={{ display: 'grid', gap: 8 }}>
