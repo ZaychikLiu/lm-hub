@@ -151,11 +151,28 @@ _register("memory_attn_gqa", "memory", "Memory Attention + GQA", "Augment values
 
 # These are compact mechanism studies, not copies of upstream training budgets.
 # Cost audits trace each configuration; calibration to an anchor is a separate step.
+def _display_title(name: str) -> str:
+    """Render study identifiers as readable, distinct display titles."""
+    words = {"gqa": "GQA", "mla": "MLA", "moe": "MoE", "mtp": "MTP",
+             "gdn": "GDN", "gdn2": "GDN-2", "kda": "KDA", "dsa": "DSA",
+             "nsa": "NSA", "mha": "MHA", "mqa": "MQA", "swa": "SWA",
+             "rwkv7": "RWKV-7", "mlstm": "mLSTM", "hymba": "Hymba",
+             "attnres": "AttnRes", "mhc": "mHC", "hc": "HC",
+             "qk": "QK", "qknorm": "QK Norm", "nope": "NoPE",
+             "ffn": "FFN", "tpa": "TPA", "pkm": "PKM", "oe": "OE",
+             "fope": "FoPE", "yarn": "YaRN", "alibi": "ALiBi", "rope": "RoPE",
+             "csa2": "CSA-2", "ksa": "KSA", "nha": "NHA", "cyfa": "CyFA",
+             "gsa2": "GSA-2", "kla": "KLA", "eda": "EDA", "ddl": "DDL",
+             "dyt": "DyT", "derf": "Derf", "hnet": "H-Net", "remoe": "ReMoE",
+             "denseformer": "DenseFormer", "laurel": "LAuReL"}
+    return " ".join(words.get(word, word.capitalize()) for word in name.split("_"))
+
+
 def _study(name: str, family: str, mechanism: str, **options: Any) -> None:
     chapters = {"linear": "1.1", "sparse": "1.2", "kv_friendly": "1.3",
                 "baseline": "1.4", "others": "1.4", "hybrid": "1.1 / 1.2",
                 "residual": "2.4", "moe": "2.1", "looped": "2.2", "memory": "2.3"}
-    _register(name, family, name.replace("_", " "), mechanism, chapters[family],
+    _register(name, family, _display_title(name), mechanism, chapters[family],
               mechanism, "Reference mechanism study; calibrate cost before comparing quality.", **options)
 
 
@@ -195,7 +212,7 @@ _study("moba_hybrid", "hybrid", "Block-routed attention followed by a full atten
        mixer="moba", hybrid_global_every=4, hybrid_global_pe="rope")
 for _name, _base in (("gdn_hybrid", "hybrid_gdn_full_3_1"), ("kda_hybrid", "hybrid_kda_mla_3_1")):
     PRESETS[_name] = PRESETS[_base].with_updates(name=_name)
-    PRESET_META[_name] = dict(PRESET_META[_base])
+    PRESET_META[_name] = {**PRESET_META[_base], "title": _display_title(_name)}
 
 _study("residual_standard", "residual", "Standard pre-normalized residual addition.", residual="prenorm")
 for _name, _residual in (("simplehc", "simple_hc"), ("msar", "msar"), ("mhc_lite", "mhc_lite"),
@@ -288,6 +305,158 @@ _study("loop_urm_moe", "looped", "Convolutional experts with truncated recurrent
        loop_repeats=4, loop_truncate_bptt=2)
 _study("loop_yoco_u_moe", "looped", "Repeated self decoding with one shared cross-decoder cache.",
        ffn="moe", mixer="yoco", loop_mode="yoco_u", loop_repeats=3)
+
+
+# Additional portable mechanism studies; compositions assert no single paper.
+_study('csa2', 'sparse', 'CSA2 causal attention reference.',
+       mixer='csa2')
+_study('ksa', 'sparse', 'KSA causal attention reference.',
+       mixer='ksa')
+_study('maglev', 'sparse', 'MAGLEV causal attention reference.',
+       mixer='maglev')
+_study('nha', 'sparse', 'NHA causal attention reference.',
+       mixer='nha')
+_study('nsa_mla', 'sparse', 'NSA context selection with QK normalization; latent KV compression is not implemented in this composition.',
+       mixer='nsa', qk_norm=True)
+_study('dsa_moe', 'sparse', 'Sparse context selection with auxiliary-free expert routing.',
+       mixer='dsa', ffn='moe', moe_balance='aux_free')
+_study('moba_moe', 'sparse', 'Sparse context selection with auxiliary-free expert routing.',
+       mixer='moba', ffn='moe', moe_balance='aux_free')
+_study('remoe', 'moe', 'Compact expert-routing mechanism study; not a published checkpoint recipe.',
+       ffn='moe', moe_balance='relu_routing')
+_study('deepseek_v3_group_moe', 'moe', 'Compact expert-routing mechanism study; not a published checkpoint recipe.',
+       ffn='moe', moe_balance='aux_free', moe_num_experts=8, moe_top_k=2, moe_n_groups=4, moe_topk_groups=2, moe_num_shared=1)
+_study('qwen3_moe_gated_shared', 'moe', 'Compact expert-routing mechanism study; not a published checkpoint recipe.',
+       ffn='moe', moe_balance='aux_free', moe_num_shared=1, moe_shared_gate=True)
+_study('moe_expert_choice', 'moe', 'Compact expert-routing mechanism study; not a published checkpoint recipe.',
+       ffn='moe', moe_balance='expert_choice', moe_expert_choice_causal=True)
+_study('moe_conv_swiglu', 'moe', 'Compact expert-routing mechanism study; not a published checkpoint recipe.',
+       ffn='moe', moe_balance='aux_free', moe_expert_ffn='conv_swiglu')
+_study('moe_mtp', 'moe', 'Compact expert-routing mechanism study; not a published checkpoint recipe.',
+       ffn='moe', moe_balance='aux_free', use_mtp_heads=True)
+_study('moe_fine_grained', 'moe', 'Compact expert-routing mechanism study; not a published checkpoint recipe.',
+       ffn='moe', moe_balance='aux_free', moe_num_experts=16, moe_top_k=4)
+_study('moe_attnres', 'moe', 'Compact expert-routing mechanism study; not a published checkpoint recipe.',
+       ffn='moe', moe_balance='aux_free', residual='block_attnres')
+_study('moe_mhc', 'moe', 'Compact expert-routing mechanism study; not a published checkpoint recipe.',
+       ffn='moe', moe_balance='aux_free', residual='mhc')
+_study('hymba', 'hybrid', 'Parallel attention and state-space heads with causal prefix meta tokens.',
+       mixer='hymba')
+_study('qwen3_next_hybrid', 'hybrid', 'Periodic attention supplements recurrent token mixing; a mechanism study rather than checkpoint reproduction.',
+       mixer='gdn', pe='nope', hybrid_global_every=4, hybrid_global_mixer='gqa', hybrid_global_pe='rope', n_layers=4, ffn='moe', moe_balance='aux_free', moe_num_shared=1, moe_shared_gate=True, output_gate='elementwise')
+_study('minimax_lightning_hybrid', 'hybrid', 'Periodic attention supplements recurrent token mixing; a mechanism study rather than checkpoint reproduction.',
+       mixer='lightning', pe='nope', hybrid_global_every=8, hybrid_global_mixer='gqa', hybrid_global_pe='rope', n_layers=8, ffn='moe', moe_balance='aux_free')
+_study('jamba_mamba2_hybrid', 'hybrid', 'Periodic attention supplements recurrent token mixing; a mechanism study rather than checkpoint reproduction.',
+       mixer='mamba2', pe='nope', hybrid_global_every=4, hybrid_global_mixer='gqa', hybrid_global_pe='rope', n_layers=4, ffn='moe', moe_balance='aux_free')
+_study('zamba_hybrid', 'hybrid', 'Periodic attention supplements recurrent token mixing; a mechanism study rather than checkpoint reproduction.',
+       mixer='mamba2', pe='nope', hybrid_global_every=4, hybrid_global_mixer='gqa', hybrid_global_pe='rope', n_layers=4)
+_study('hybrid_rwkv7_gqa_3_1', 'hybrid', 'Periodic attention supplements recurrent token mixing; a mechanism study rather than checkpoint reproduction.',
+       mixer='rwkv7', pe='nope', hybrid_global_every=4, hybrid_global_mixer='gqa', hybrid_global_pe='rope', n_layers=4)
+_study('hybrid_mamba3_mla_3_1', 'hybrid', 'Periodic attention supplements recurrent token mixing; a mechanism study rather than checkpoint reproduction.',
+       mixer='mamba3', pe='nope', hybrid_global_every=4, hybrid_global_mixer='mla', hybrid_global_pe='rope', n_layers=4, qk_norm=False)
+_study('hybrid_titans_swa', 'hybrid', 'Periodic attention supplements recurrent token mixing; a mechanism study rather than checkpoint reproduction.',
+       mixer='titans', pe='nope', hybrid_global_every=4, hybrid_global_mixer='swa', hybrid_global_pe='rope', n_layers=4)
+_study('hybrid_gdn2_dsa_moe', 'hybrid', 'Periodic attention supplements recurrent token mixing; a mechanism study rather than checkpoint reproduction.',
+       mixer='gdn2', pe='nope', hybrid_global_every=4, hybrid_global_mixer='dsa', hybrid_global_pe='rope', n_layers=4, ffn='moe', moe_balance='aux_free')
+_study('tpa', 'kv_friendly', 'Contextual low-rank head and feature factors reconstruct attention keys and values.',
+       mixer='tpa')
+_study('mla_absorb', 'kv_friendly', 'Latent attention with normalized absorbed keys for decode.',
+       mixer='mla', mla_absorb_decode=True, mla_qk_norm=True)
+_study('kv_equal_gqa', 'kv_friendly', 'Grouped-query attention with tied key/value projections.',
+       kv_equal=True)
+_study('orthros', 'kv_friendly', 'Orthros attention reference.',
+       mixer='orthros')
+_study('yoco_swa', 'kv_friendly', 'One sliding-window layer precedes the YOCO self-decoder cache boundary and shared cross-decoder.',
+       mixer='yoco', layer_mixers=('swa', 'yoco', 'yoco', 'yoco'))
+_study('tpa_moe', 'kv_friendly', 'Tensor-product attention with auxiliary-free expert routing.',
+       mixer='tpa', ffn='moe', moe_balance='aux_free')
+_study('hnet_chunk_gqa', 'memory', 'Causal chunked processing around grouped-query attention.',
+       use_hnet_chunk=True)
+_study('oe_gqa', 'memory', 'Over-encoding memory with grouped-query attention.',
+       memory_aug='oe')
+_study('engram_mla', 'memory', 'Hashed n-gram memory with latent attention.',
+       mixer='mla', memory_aug='engram', qk_norm=False)
+_study('pkm_moe', 'memory', 'Product-key memory with auxiliary-free expert routing.',
+       memory_aug='pkm', ffn='moe', moe_balance='aux_free')
+_study('lightning', 'linear', 'LIGHTNING causal recurrent token mixing reference.',
+       mixer='lightning', pe='nope')
+_study('mlstm', 'linear', 'MLSTM causal recurrent token mixing reference.',
+       mixer='mlstm', pe='nope')
+_study('cyfa', 'linear', 'CYFA causal recurrent token mixing reference.',
+       mixer='cyfa', pe='nope')
+_study('gsa2', 'linear', 'GSA2 causal recurrent token mixing reference.',
+       mixer='gsa2', pe='nope')
+_study('kla', 'linear', 'KLA causal recurrent token mixing reference.',
+       mixer='kla', pe='nope')
+_study('eda', 'linear', 'EDA causal recurrent token mixing reference.',
+       mixer='eda', pe='nope')
+_study('deltaformer', 'linear', 'DELTAFORMER causal recurrent token mixing reference.',
+       mixer='deltaformer', pe='nope')
+_study('denseformer_gqa', 'residual', 'Grouped-query attention with an explicit residual-path study.',
+       residual='denseformer')
+_study('laurel_gqa', 'residual', 'Grouped-query attention with an explicit residual-path study.',
+       residual='laurel')
+_study('ddl_gqa', 'residual', 'Grouped-query attention with an explicit residual-path study.',
+       residual='ddl')
+_study('value_residual_gqa', 'residual', 'Grouped-query attention with an explicit residual-path study.',
+       residual='value_residual')
+_study('perinorm_gqa', 'residual', 'Grouped-query attention with an explicit residual-path study.',
+       residual='perinorm')
+_study('deepnorm_gqa', 'residual', 'Grouped-query attention with an explicit residual-path study.',
+       residual='deepnorm')
+_study('sandwich_gqa', 'residual', 'Grouped-query attention with an explicit residual-path study.',
+       residual='sandwich')
+_study('dyt_gqa', 'others', 'Grouped-query attention with an explicit normalization study.',
+       norm='dyt')
+_study('derf_gqa', 'others', 'Grouped-query attention with an explicit normalization study.',
+       norm='derf')
+_study('param_free_rms_gqa', 'others', 'Grouped-query attention with an explicit normalization study.',
+       norm='param_free_rmsnorm')
+_study('seednorm_gqa', 'others', 'Grouped-query attention with an explicit normalization study.',
+       norm='seednorm')
+_study('avnorm_gqa', 'others', 'Grouped-query attention with an explicit normalization study.',
+       norm='avnorm')
+_study('fope_gqa', 'others', 'Grouped-query attention with an explicit positional encoding study.',
+       pe='fope')
+_study('yarn_gqa', 'others', 'Grouped-query attention with an explicit positional encoding study.',
+       pe='yarn')
+_study('alibi_gqa', 'others', 'Grouped-query attention with an explicit positional encoding study.',
+       pe='alibi')
+_study('partial_rope_gqa', 'others', 'Grouped-query attention with an explicit positional encoding study.',
+       pe='partial_rope')
+
+# Public arXiv mechanism references verified against their title and abstract.
+# These citations identify inspiration, not an exact checkpoint reproduction.
+for _name, _arxiv in {
+    "dyt_gqa": "2503.10622",
+    "derf_gqa": "2512.10938",
+    "hymba": "2411.13676",
+    "tpa": "2501.06425",
+    "hnet_chunk_gqa": "2507.07955",
+    "remoe": "2412.14711",
+    "denseformer_gqa": "2402.02622",
+    "laurel_gqa": "2411.07501",
+    "mamba3": "2603.15569",
+    "rwkv7": "2503.14456",
+    "titans": "2501.00663",
+    "deltanet": "2406.06484",
+    "path": "2505.16381",
+    "retnet": "2307.08621",
+    "loop_ouro": "2510.25741",
+    "loop_huginn": "2502.05171",
+    "loop_foil": "2609.35751",
+    "loop_loom_moe": "2610.01153",
+    "loop_yoco_u_moe": "2604.01220",
+    "cyfa": "2609.36259",
+    "partial_rope_gqa": "2104.09864",
+    "yarn_gqa": "2309.00071",
+    "alibi_gqa": "2108.12409",
+}.items():
+    PRESET_META[_name]["arxiv_id"] = _arxiv
+    PRESET_META[_name]["design_caveat"] += " The citation identifies mechanism inspiration; this compact study does not reproduce the paper checkpoint or training recipe."
+
+PRESET_META["partial_rope_gqa"]["design_caveat"] += " RoFormer is cited for rotary embeddings, not for this partial-dimension ablation."
+PRESET_META["loop_yoco_u_moe"]["design_caveat"] += " The expert FFN is a local composition beyond the cited YOCO-U mechanism."
 
 
 def get_preset(name: str, **overrides: Any) -> LMConfig:

@@ -57,7 +57,7 @@ export function metricValueAtStep(
   }
   const exact = curve.find((p) => p.step === step);
   if (exact) return exact[metric];
-  let nearest: LearningPoint = curve[0];
+  let nearest: LearningPoint = curve[0]!;
   let best = Math.abs(nearest.step - step);
   for (const pt of curve) {
     const d = Math.abs(pt.step - step);
@@ -106,7 +106,7 @@ export function rankWithTies(
   });
   let currentRank = 1;
   return scored.map((item, idx) => {
-    if (idx > 0 && Math.abs(item.score - scored[idx - 1].score) > tieTol) {
+    if (idx > 0 && Math.abs(item.score - scored[idx - 1]!.score) > tieTol) {
       currentRank = idx + 1;
     }
     return { run: item.run, rank: currentRank, score: item.score };
@@ -373,15 +373,26 @@ export function estimateArchitectureCost(
     }
   }
 
-  const qProj = d * H * hd;
+  const qProj = mixer === 'tpa' ? 0 : d * H * hd;
   const latentDim = Math.max(32, Math.floor(d / 4));
+  const tpaRank = 4;
   const kvProj =
-    mixer === 'mla' ? d * latentDim + latentDim * 2 * H * hd : 2 * d * Hkv * hd;
+    mixer === 'tpa'
+      ? 3 * d * (tpaRank * H + tpaRank * hd)
+      : mixer === 'mla'
+        ? d * latentDim + latentDim * 2 * H * hd
+        : 2 * d * Hkv * hd;
   const outProj = H * hd * d;
-  const mixerExtra = LINEAR_MIXERS.has(mixer) ? 3 * d * H + d * 4 : 0;
+  const mixerExtra =
+    mixer === 'hymba'
+      ? 3 * d * H + d * 4 + 2 * H
+      : LINEAR_MIXERS.has(mixer)
+        ? 3 * d * H + d * 4
+        : 0;
   const mixerParamsLayer = qProj + kvProj + outProj + mixerExtra;
 
   const isMoe = ffn === 'moe' || ffn === 'latent_moe';
+  const effK = isMoe && cfg.moe_balance === 'relu_routing' ? Math.min(E, K + 0.5) : K;
   const ffnMult = ffn === 'relu2' ? 2 : 3;
   const convExtra = ffn === 'conv_swiglu' ? 4 * dff : 0;
   let ffnParamsTotalLayer = ffnMult * d * dff + convExtra;
@@ -391,22 +402,32 @@ export function estimateArchitectureCost(
     const routerExtra = repeats > 1 && routerMode === 'per_step' ? repeats * d * E : d * E;
     const sharedExpert = singleExpert;
     ffnParamsTotalLayer = E * singleExpert + sharedExpert + routerExtra;
-    ffnParamsActiveLayer = K * singleExpert + sharedExpert + routerExtra;
+    ffnParamsActiveLayer = effK * singleExpert + sharedExpert + routerExtra;
   } else if (ffn === 'latent_moe') {
     const proj = 2 * d * dLat;
     const singleLatExpert = 3 * dLat * dExp;
     const routerExtra = repeats > 1 && routerMode === 'per_step' ? repeats * d * E : d * E;
     ffnParamsTotalLayer = proj + E * singleLatExpert + singleLatExpert + routerExtra;
-    ffnParamsActiveLayer = proj + K * singleLatExpert + singleLatExpert + routerExtra;
+    ffnParamsActiveLayer = proj + effK * singleLatExpert + singleLatExpert + routerExtra;
   }
 
   const residualMult = MULTI_STREAM_RESIDUALS[cfg.residual ?? 'prenorm'] ?? 1;
-  const normParamsLayer = 2 * d * residualMult;
+  const laurelRank = Math.max(16, Math.floor(d / 4));
+  const laurelExtra = cfg.residual === 'laurel' ? 2 * d * laurelRank + 2 * d : 0;
+  const norm = cfg.norm ?? 'rmsnorm';
+  const normParamsLayer =
+    norm === 'param_free_rmsnorm'
+      ? 0
+      : norm === 'derf' || norm === 'dyt'
+        ? 4 * d * residualMult
+        : norm === 'gated_norm'
+          ? 2 * d * d
+          : 2 * d * residualMult;
   const memParams = cfg.memory_aug && cfg.memory_aug !== 'none' ? 4 * d * 256 : 0;
 
   const embedTiedParams = vocab * d;
-  const singleBlockTotal = mixerParamsLayer + ffnParamsTotalLayer + normParamsLayer;
-  const singleBlockActive = mixerParamsLayer + ffnParamsActiveLayer + normParamsLayer;
+  const singleBlockTotal = mixerParamsLayer + ffnParamsTotalLayer + normParamsLayer + laurelExtra;
+  const singleBlockActive = mixerParamsLayer + ffnParamsActiveLayer + normParamsLayer + laurelExtra;
   const paramsTotal = embedTiedParams + L * singleBlockTotal + memParams;
   const paramsActive = embedTiedParams + L * singleBlockActive + memParams;
   const paramsDenseEquiv = embedTiedParams + effectiveDepth * singleBlockActive + memParams;
@@ -450,6 +471,11 @@ export function estimateArchitectureCost(
 
   if (mixer === 'mla') {
     kvBytesPerToken = L * kvLoopMult * (latentDim + 32) * 4;
+  } else if (mixer === 'tpa') {
+    kvBytesPerToken = L * kvLoopMult * 2 * tpaRank * (H + hd) * 4;
+  } else if (mixer === 'hymba') {
+    kvBytesPerToken = L * kvLoopMult * Hkv * hd * 4;
+    fixedStateBytes = (effectiveDepth * recurrentPerLayer) / 2;
   } else if (mixer === 'yoco' || mixer === 'yoco_pp') {
     const half = Math.max(1, Math.floor(L / 2));
     kvBytesPerToken = 2 * Hkv * hd * 4;

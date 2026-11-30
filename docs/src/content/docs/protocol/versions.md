@@ -15,7 +15,7 @@ Protocol contracts are defined in `lmhub/protocol/spec.py`. Each `Protocol` data
 | `longctx-32k-v1` | `T2` long-context recall spec | 32,768 | 32,768 | 262,144 | `muon_hybrid` | `cosine` | Requires CUDA + shard data |
 | `formal-50b-v1` | `T2` full-scale comparison budget | 2,048 | 32,768 | 1,048,576 | `muon_hybrid` | `wsd` | Open / cluster compute |
 | `nextt-reference-50b-v1` | Reference 49.152B-token alignment | 2,048 | 32,768 | 1,048,576 | `muon_hybrid` | `wsd` | Reference alignment spec |
-| `nextt-scale-2k-v1` | **`T3`** `10²⁰`-FLOPs 2K scaling ladder | 2,048 | 32,768 | 524,288 | `muon_hybrid` | `wsd` | 16 open cells (`configs/scaling/t3.json`) |
+| `nextt-scale-2k-v1` | **`T3`** `10²⁰`-FLOPs 2K scaling ladder | 2,048 | 32,768 | 524,288 | `muon_hybrid` | `wsd` | Open cells (`configs/scaling/t3.json`) |
 
 ## Cumulative Weight-Decay Exposure
 

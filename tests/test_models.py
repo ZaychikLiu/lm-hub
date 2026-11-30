@@ -26,7 +26,7 @@ def tiny_preset(name):
 
 
 def test_registry_has_all_canonical_presets():
-    assert len(PRESETS) == 143
+    assert len(PRESETS) == 201
     original = {
         'dense_gqa', 'dense_mha', 'gdn', 'kda', 'deltanet', 'gla', 'mamba2',
         'dsa', 'nsa', 'moba', 'mla', 'yoco', 'yoco_pp',

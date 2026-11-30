@@ -1,0 +1,74 @@
+---
+title: Residual Paths, Normalization & Memory
+description: Residual Paths, Normalization & Memory reference mechanisms, interfaces, and evidence boundaries.
+---
+
+Depth routing, numerical transforms, and external memory are separate configuration axes. Their composition can change both parameter count and activation storage. Implementations are in `lmhub/models/macro/residual.py`, `macro/memory.py`, `norms.py`, and `lm.py`. [Compare residual paths](https://zaychikliu.github.io/lm-hub/#ablations?suite=residual_highways).
+
+## Parallel residual streams
+
+With `n` streams stored as rows of `X`, a hyper-connection reads a weighted stream mixture and writes through residual and post maps.
+
+```text
+z = pᵀX
+X_next = R X + q f(z)ᵀ
+mHC target: R_ij >= 0, R 1 = 1, Rᵀ 1 = 1
+```
+
+[Hyper-Connections](https://arxiv.org/abs/2409.19606) motivates learned depth/width connections. Local `hc` permits unconstrained maps. `mhc` uses finite Sinkhorn iterations, so inspect row and column errors numerically rather than assuming exact doubly stochasticity. `mhc_lite` mixes cyclic permutation matrices, an exact restricted doubly stochastic family. `xhc` keeps identity residual transport and top-k post-write streams. These local variants do not establish equivalence to every paper carrying the same label. [Inspect mHC](https://zaychikliu.github.io/lm-hub/#atlas?preset=mhc).
+
+## Attention over depth and learned residual updates
+
+Attention residuals normalize depth-source keys and softmax scores over sources, not over token positions. Full and grouped-block variants differ in how source values are collected. An embedding source, initialization, and sublayer separation all change the computation.
+
+```text
+a_i = softmax_i(qᵀ RMS(h_i));  h = Σ_i a_i h_i
+DenseFormer reference: h = h_latest + Σ_i w_i h_i
+LAuReL reference: h_next = α ⊙ h + W_up W_down h + f(h)
+DDL reference: h_next = h − β k [kᵀh − kᵀf(h)], ||k||₂ = 1
+```
+
+[DenseFormer](https://arxiv.org/abs/2402.02622) motivates depth-weighted averaging. The local aggregator reconstructs hidden states from cumulative sublayer updates and initializes to the latest state. [LAuReL](https://arxiv.org/abs/2411.07501) motivates a learned low-rank residual augmentation; the equation describes this repository's parameterization. Local DDL uses beta in `(0,2)`, spanning projection and reflection behavior. Its exact paper attribution is not verified here.
+
+
+`AttnRes` (`attnres`) attends to full depth sources; `Block AttnRes` (`block_attnres`) groups them before aggregation. Local `MSAR` (`msar`) first applies several causal temporal depthwise convolutions to each depth source, mixes their scales with a softmax gate, then attends over the resulting depth sources. It therefore modifies temporal preprocessing as well as depth aggregation; its costs are not interchangeable with plain AttnRes.
+
+## Carving and causal filters
+
+[Model Carving](https://arxiv.org/abs/2611.27962) learns scalar sublayer gates during training. The local `carving_gates` configuration and [carving preset](https://zaychikliu.github.io/lm-hub/#atlas?preset=model_carving) expose this idea with a sparsity penalty. A small gate is not evidence that compute was skipped; distinguish gated reference execution from a physically compacted model.
+
+`canon_abcd` inserts causal short-convolution filters at four configured sites. It changes token mixing around sublayers and should not be mistaken for depth attention itself. [Block attention plus Canon](https://zaychikliu.github.io/lm-hub/#atlas?preset=attnres_canon_abcd) bundles multiple changes. Canon's paper identity is not verified here; rely on implementation and ablation contrasts for this local option.
+
+
+In the current `LMBlock`, Canon A filters the mixer branch before normalization, B filters the mixer output before residual handling, C filters the FFN branch before normalization, and D filters the FFN output before residual handling. The branch input is saved before filtering. All four are causal short convolutions, so future-token perturbations must not change earlier outputs.
+
+## DyT and Derf
+
+These pointwise transforms avoid runtime mean/variance normalization statistics but still have learned parameters.
+
+```text
+DyT(x)  = γ ⊙ tanh(αx) + β
+Derf(x) = γ ⊙ erf(αx + shift) + β
+```
+
+[DyT](https://arxiv.org/abs/2503.10622) and [Derf](https://arxiv.org/abs/2512.10938) provide the primary references. `norm='dyt'` and `norm='derf'` choose these local modules. Derf evaluates its transform in FP32 and casts back. Compare gradient saturation and activation scale, not just whether outputs are finite. Changing the normalization transform is an independent intervention from changing residual routing.
+
+## Retrieval memory and hierarchical processing
+
+Local `EngramMemory` hashes causal n-grams into learned tables and combines retrieved vectors with hidden-state-dependent gating. Hash collisions are expected; increasing table size changes storage and collision rates. [Engram + GQA](https://zaychikliu.github.io/lm-hub/#atlas?preset=engram_gqa) retains attention alongside memory. Engram's exact original citation is not verified on this page.
+
+[Product-key memory](https://arxiv.org/abs/1907.05242) splits a query and scores Cartesian key pairs. Local `ProductKeyMemory` explicitly forms all pair scores before top-k, which is useful for correctness but does not demonstrate the paper's efficient search.
+
+```text
+score(i,j) = (q_1ᵀk_i + q_2ᵀk_j) / sqrt(d_key)
+m = Σ_((i,j)∈TopK) softmax(score)_(i,j) V_(i,j)
+```
+
+HNet-style local processing uses a fast prelude, gated summaries, a stride-controlled middle stack, and a coda. `hnet_chunk_stride` controls the reference schedule; fixed-stride summaries do not reproduce a complete learned tokenizer-free hierarchy. The primary source is [H-Net](https://arxiv.org/abs/2507.07955). Memory table weights carry `memory_no_wd`, preserving no-decay optimizer treatment.
+
+
+The local H-Net causal chunk bypass keeps the fast stream at every token. EMA summaries `s_t = (1−p_t)s_(t−1) + p_t h_t` are sampled at indices `0, stride, ...`; token `t` reads only summary index `floor(t/stride)`. Reconstruction uses `h_fused = h_fast + p_t(h_slow − h_fast)` before the coda. Left-held summaries prevent a token from reading the future end of its chunk, and the fast stream preserves within-chunk information.
+
+## Experiments and interpretation
+
+Compare [residual × looped MoE](https://zaychikliu.github.io/lm-hub/#ablations?suite=residual_highways_x_looped_moe) and [memory hybrids](https://zaychikliu.github.io/lm-hub/#ablations?suite=cross_axis_hybrid_and_memory_loop_moe). Verify stream shapes, causal prefix behavior, gate gradients, table indexing, and FP32 equivalent-path parity below `1e-4`. Report extra depth-source activations, memory-table parameters and retrieval work. T0 synthetic mechanism results do not establish broad reasoning or language-model quality gains.

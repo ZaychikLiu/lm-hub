@@ -3,7 +3,7 @@ title: 模型 Python API
 description: 加载标准预设、组合五轴 LMConfig、构建 ModularLM 壳层并按优化器角色划分参数。
 ---
 
-LM Hub 中的每套模型均绑定至不可变 SHA-256 指纹化的 `LMConfig`（`lmhub/models/config.py`），并在统一架构壳 `ModularLM`（`lmhub/models/lm.py`）内执行。
+LM Hub 中的每套模型均绑定至不可变 SHA-256 哈希绑定的 `LMConfig`（`lmhub/models/config.py`），并在统一架构壳 `ModularLM`（`lmhub/models/lm.py`）内执行。
 
 ## 加载注册预设
 
@@ -42,6 +42,10 @@ cfg = LMConfig(
 model = ModularLM(cfg)
 ```
 
-## 优化器角色分组与打包序列隔离
+## 按优化器角色划分参数
 
-`model.parameter_groups_by_role()` 自动拆分 `embedding`、`lm_head`、`matrix_muon`（仅 2D 隐层矩阵）、`router`、`norm_1d`、`gate_1d` 与 `memory_no_wd`；传入 `cu_seqlens` 时 `ModularLM.forward` 自动执行块对角因果隔离掩码，隔离跨文档注意力、短卷积、线性状态及外部记忆。
+`model.parameter_groups_by_role()` 自动拆分 `embedding`、`lm_head`、`matrix_muon`（仅 2D 隐层矩阵）、`router`、`norm_1d`、`gate_1d` 与 `memory_no_wd`。
+
+## 打包序列输入（cu_seqlens）
+
+传入 `cu_seqlens` 时 `ModularLM.forward` 自动执行块对角因果隔离掩码，隔离跨文档注意力、短卷积、线性状态及外部记忆。

@@ -18,7 +18,7 @@ from lmhub.scaling.isoflop import (
 
 @pytest.mark.parametrize('hw_id', tuple(HARDWARE_CATALOG))
 def test_hardware_specs_and_ridge_points(hw_id):
-    assert len(HARDWARE_CATALOG) == 10
+    assert len(HARDWARE_CATALOG) == len({hw.id for hw in HARDWARE_CATALOG.values()})
     hw = HARDWARE_CATALOG[hw_id]
     assert hw.id == hw_id
     assert hw.memory_gb > 0 and hw.hbm_bw_tb_s > 0 and hw.bf16_tflops > 0

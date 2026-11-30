@@ -1,6 +1,6 @@
 ---
 title: Method Sources & Adaptations
-description: Primary paper references and clean-room reference adaptations across LM Hub's 10 architecture families.
+description: Primary paper references and clean-room reference adaptations across LM Hub's architecture families.
 ---
 
 All built-in presets under `lmhub/models/` and drop-in plugins under `lmhub/methods/` are clean-room PyTorch reference implementations designed to isolate architectural mechanisms on CPU and GPU hardware without bundling proprietary checkpoints.

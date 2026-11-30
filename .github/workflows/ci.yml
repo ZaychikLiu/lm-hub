@@ -41,7 +41,7 @@ jobs:
       - name: Verify generated docs & charts freshness
         run: python3 docs/scripts/generate.py --check
       - name: Run Python test suite
-        run: python3 -m pytest -q -n auto
+        run: python3 -m pytest -q -n auto --dist worksteal
 
   website_and_docs:
     runs-on: ubuntu-latest

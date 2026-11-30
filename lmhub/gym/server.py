@@ -88,9 +88,12 @@ class GymController:
         opt = self.protocol.optimizer
         from lmhub.protocol.compute import OPTIMIZER_COST_KEYS
         key = OPTIMIZER_COST_KEYS[opt]
-        target = anchor_audit["flops_per_token_by_optimizer"][key]
+        mode = "algorithmic" if config.ffn in ("moe", "latent_moe") or config.loop_mode == "foil" else "executed"
+        cost_key = "algorithmic_flops_per_token_by_optimizer" if mode == "algorithmic" else "flops_per_token_by_optimizer"
+        target = anchor_audit[cost_key][key]
         return calibrate_to_anchor(config, target, tolerance=min(.01, self.protocol.preflight_flops_tol),
-                                   optimizer_step_tokens=self.protocol.global_batch_tokens, optimizer=opt)
+                                   optimizer_step_tokens=self.protocol.global_batch_tokens, optimizer=opt,
+                                   cost_mode=mode)
 
     def call(self, name, arguments=None):
         arguments = {} if arguments is None else arguments

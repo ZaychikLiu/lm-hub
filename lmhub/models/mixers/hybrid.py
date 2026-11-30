@@ -1,8 +1,9 @@
 """Mixer construction for explicit and hybrid layer schedules."""
 from __future__ import annotations
+import torch
 from torch import nn
 from ..config import LMConfig
-from .attention import StandardAttentionMixer, MLAMixer, YOCOCrossAttentionMixer
+from .attention import StandardAttentionMixer, TPAMixer, MLAMixer, YOCOCrossAttentionMixer
 from .linear import LinearAttentionMixer
 from .sparse import SparseAttentionMixer
 
@@ -11,6 +12,10 @@ def build_mixer(config: LMConfig, layer_idx: int, mixer_type: str, pe_type: str)
     mixer_type = {"cobs_sparse": "cobs", "ham_lola": "ham", "mom_sse": "mom"}.get(mixer_type, mixer_type)
     if mixer_type in {"mha", "gqa", "mqa", "swa", "fox", "gva", "inkling_rel", "wall_attn", "multimax", "lfm2_conv", "fix", "entmax_attn", "gau_relu2", "row_l2_attn", "mova", "kv_mirror", "csa2", "ksa", "orthros", "maglev", "nha"}:
         return StandardAttentionMixer(config, layer_idx, mixer_type, pe_type)
+    if mixer_type == "tpa":
+        return TPAMixer(config, layer_idx, pe_type)
+    if mixer_type == "hymba":
+        return HymbaMixer(config, layer_idx, pe_type)
     if mixer_type == "hysparse2":
         from .attention import HySparse2Mixer
         return HySparse2Mixer(config, layer_idx, pe_type)
@@ -25,3 +30,51 @@ def build_mixer(config: LMConfig, layer_idx: int, mixer_type: str, pe_type: str)
     if mixer_type in {"nsa", "moba", "dsa", "qsa", "seer", "cobs"}:
         return SparseAttentionMixer(config, layer_idx, mixer_type, pe_type)
     raise ValueError(f"Unknown mixer type: {mixer_type}")
+
+
+class HymbaMixer(nn.Module):
+    """Parallel attention/state-space reference with causal prefix meta tokens.
+
+    Implements hybrid-head fusion from arXiv:2411.13676 using portable branches.
+    Each branch projects to head channels before the learned per-head mixture.
+    """
+    def __init__(self, config: LMConfig, layer_idx: int, pe_type: str):
+        super().__init__()
+        self.n_heads, self.head_dim = config.n_heads, config.head_dim
+        count = max(0, getattr(config, "hymba_meta_tokens", 2))
+        self.meta_tokens = nn.Parameter(torch.randn(count, config.d_model) * config.init_std) if count else None
+        self.attention = StandardAttentionMixer(config, layer_idx, "gqa", pe_type)
+        self.ssm = LinearAttentionMixer(config, layer_idx, "mamba2")
+        width = self.n_heads * self.head_dim
+        self.attention.out_proj = nn.Linear(width, width, bias=False)
+        self.ssm.out_proj = nn.Linear(width, width, bias=False)
+        self.head_gate = nn.Parameter(torch.zeros(self.n_heads))
+        self.head_gate._lmhub_role = "gate_1d"
+        self.out_proj = nn.Linear(width, config.d_model, bias=False)
+        self.last_telemetry = {}
+
+    def set_step(self, step: int) -> None:
+        self.attention.set_step(step)
+
+    def forward(self, x, *, shared_kv=None, v0=None, v_aug=None, token_ids=None, exec_mode=None):
+        count = 0 if self.meta_tokens is None else self.meta_tokens.shape[0]
+        prefix = x[:, :0] if self.meta_tokens is None else self.meta_tokens.to(x.dtype).unsqueeze(0).expand(x.shape[0], -1, -1)
+        extended = torch.cat((prefix, x), dim=1)
+        def extend_value(value):
+            if value is None:
+                return None
+            axis = 1 if value.ndim == 3 else 2
+            shape = list(value.shape)
+            shape[axis] = count
+            return torch.cat((value.new_zeros(shape), value), dim=axis)
+        ids = None if token_ids is None else torch.cat((token_ids.new_zeros(x.shape[0], count), token_ids), 1)
+        attn, a_aux, extras = self.attention(extended, shared_kv=shared_kv,
+            v0=extend_value(v0), v_aug=extend_value(v_aug), token_ids=ids, exec_mode=exec_mode)
+        state, s_aux, _ = self.ssm(extended, exec_mode=exec_mode)
+        shape = (x.shape[0], extended.shape[1], self.n_heads, self.head_dim)
+        gate = self.head_gate.to(attn.dtype).sigmoid()[None, None, :, None]
+        fused = gate * attn.reshape(shape) + (1 - gate) * state.reshape(shape)
+        out = self.out_proj(fused.flatten(-2)[:, count:])
+        self.last_telemetry = self.attention.last_telemetry
+        extras["v"] = extras["v"][:, :, count:]
+        return out, a_aux + s_aux, extras

@@ -1,6 +1,8 @@
 """Portable, compact architecture and systems research exports."""
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor
+import multiprocessing
 import getpass
 import json
 import math
@@ -198,34 +200,50 @@ def _compact_benchmark(value: Any, *, root: bool = True) -> Any:
     return value
 
 
-def _build_research_atlas() -> dict[str, Any]:
-    """Audit every canonical preset, without allocating real model weights."""
+def _audit_atlas_preset(name: str) -> dict[str, Any]:
+    """Build one canonical row in a single-threaded worker."""
+    metadata = PRESET_META[name]
+    config = get_preset(name)
+    cost = audit_model_cost(config, optimizer_step_tokens=4096)
+    cost["params_effective"] = math.sqrt(cost["params_total"] * cost["params_active"])
+    cost["cost_basis"] = ("algorithmic_top_k" if config.ffn in {"moe", "latent_moe"}
+                          or config.loop_mode == "foil" else "executed_reference")
+    cost["comparison_basis"] = "architecture_cost_audit"
+    if cost["cost_basis"] == "algorithmic_top_k":
+        cost["flops_per_token"] = cost["algorithmic_flops_per_token"]
+    if cost["unknown_ops"]:
+        raise ValueError(f"Incomplete cost audit for {name}: {cost['unknown_ops']}")
+    cost.pop("elapsed_seconds", None)
+    return {"name": name, **metadata, "config_summary": {key: getattr(config, key) for key in _CONFIG_FIELDS},
+                    **{key: cost[key] for key in _COST_FIELDS if key in cost},
+                    **{key: getattr(config, key) for key in ("loop_repeats", "loop_share_global_kv",
+                       "moe_expert_dim", "moe_latent_dim", "moe_loop_router_mode")},
+                    "config_fingerprint": config.fingerprint, "cost_audit": {key: cost[key] for key in _COST_FIELDS if key in cost}
+                    | {"unknown_ops": {}},
+                    "cost_audit_complete": not bool(cost["unknown_ops"])}
+
+
+def _atlas_worker_init() -> None:
+    torch.set_num_threads(1)
+
+
+def _build_research_atlas(workers: int = 1) -> dict[str, Any]:
+    """Audit canonical presets in order, optionally across isolated processes."""
     from lmhub.models.plugins import discover_plugins
 
+    if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
+        raise ValueError("workers must be a positive integer")
     plugins = discover_plugins()
-    presets = []
     previous_threads = torch.get_num_threads()
     try:
         torch.set_num_threads(1)
-        for name, metadata in PRESET_META.items():
-            config = get_preset(name)
-            cost = audit_model_cost(config, optimizer_step_tokens=4096)
-            cost["params_effective"] = math.sqrt(cost["params_total"] * cost["params_active"])
-            cost["cost_basis"] = ("algorithmic_top_k" if config.ffn in {"moe", "latent_moe"}
-                                  or config.loop_mode == "foil" else "executed_reference")
-            cost["comparison_basis"] = "architecture_cost_audit"
-            if cost["cost_basis"] == "algorithmic_top_k":
-                cost["flops_per_token"] = cost["algorithmic_flops_per_token"]
-            if cost["unknown_ops"]:
-                raise ValueError(f"Incomplete cost audit for {name}: {cost['unknown_ops']}")
-            cost.pop("elapsed_seconds", None)
-            presets.append({"name": name, **metadata, "config_summary": {key: getattr(config, key) for key in _CONFIG_FIELDS},
-                            **{key: cost[key] for key in _COST_FIELDS if key in cost},
-                            **{key: getattr(config, key) for key in ("loop_repeats", "loop_share_global_kv",
-                               "moe_expert_dim", "moe_latent_dim", "moe_loop_router_mode")},
-                            "config_fingerprint": config.fingerprint, "cost_audit": {key: cost[key] for key in _COST_FIELDS if key in cost}
-                            | {"unknown_ops": {}},
-                            "cost_audit_complete": not bool(cost["unknown_ops"])})
+        if workers == 1:
+            presets = [_audit_atlas_preset(name) for name in PRESET_META]
+        else:
+            with ProcessPoolExecutor(max_workers=workers,
+                    mp_context=multiprocessing.get_context("spawn"),
+                    initializer=_atlas_worker_init) as pool:
+                presets = list(pool.map(_audit_atlas_preset, PRESET_META))
     finally:
         torch.set_num_threads(previous_threads)
     return _sanitize({
@@ -275,9 +293,11 @@ def run_vertical_tracks(*, fast: bool = False, seed: int = 42) -> dict[str, Any]
     rl = [run_rlvr_demo(algorithm=name, steps=2 if fast else 8, mismatch_noise=noise,
                         use_tis=tis, seed=seed, completion_tokens=4, inner_updates=2, kl_coef=0.0)
           for name, tis in (("grpo", False), ("grpo", True), ("gspo", False),
-                            ("cispo", False), ("reinforce_zero", False))
+                            ("cispo", False), ("reinforce_zero", False),
+                            ("dr_grpo", False), ("gmpo", False))
           for noise in (0.0, 0.6)]
     return _sanitize({
+        "tier": "T0", "tier_label": "T0 Micro-CPU Reference",
         "dlm_multiepoch": dlm,
         "rlvr_compare": [{k: v for k, v in row.items() if k not in {"curves", "reward_curve"}}
                          | {"final_metrics": {k: v[-1] for k, v in row["curves"].items()}} for row in rl],
@@ -285,20 +305,24 @@ def run_vertical_tracks(*, fast: bool = False, seed: int = 42) -> dict[str, Any]
     })
 
 
-def export_observatory_data(output_dir: str | Path = "website/src/data", fast: bool = False) -> tuple[Path, Path]:
+def export_observatory_data(output_dir: str | Path = "website/src/data", fast: bool = False,
+                            workers: int = 1) -> tuple[Path, Path]:
     """Export benchmark, ablations, conjectures, vertical tracks and the research atlas."""
     from .runner import run_full_benchmark
     from .ablations import run_all_ablation_suites
     from .conjectures import run_all_conjectures
 
+    if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
+        raise ValueError("workers must be a positive integer")
     benchmark = run_full_benchmark(fast=fast)
     benchmark = {name: benchmark[name] for name in ("isoflop", "scaling", "mup", "parity", "optimizers", "systems")}
     for section in ("isoflop", "scaling", "mup"):
-        benchmark[section] = {**benchmark[section], "tier": "T0"}
+        benchmark[section] = {**benchmark[section], "tier": "T0",
+                              "tier_label": "T0 Micro-CPU Reference"}
     benchmark["ablations"] = run_all_ablation_suites(fast=fast)
     benchmark["conjectures"] = run_all_conjectures(fast=fast)
     benchmark["vertical_tracks"] = run_vertical_tracks(fast=fast)
-    atlas = _build_research_atlas()
+    atlas = _build_research_atlas(workers=workers)
     # Serialize everything before writing: malformed metadata must not truncate an export.
     documents = [json.dumps(_sanitize(data), ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
                  for data in (_compact_benchmark(benchmark), atlas)]

@@ -1,18 +1,23 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import type { IsoFlopRow, Lang, PluginRecord, PresetRecord, T3ScalingManifest, Theme } from '../lib/types';
+import type { DesignMilestone, EngineeringRule, IsoFlopRow, Lang, PluginRecord, PresetRecord, T3ScalingManifest, Theme } from '../lib/types';
 import { familyLabel, t } from '../lib/i18n';
 import { toneForFamily } from '../lib/palette';
 import { fmtBytes, fmtCount, fmtFlops, fmtNum } from '../lib/math';
 import { ArchDiagram } from './ArchDiagram';
 import { MechanismStudio } from './MechanismStudio';
+import { docsUrl } from '../lib/routes';
 
 interface ModelAtlasViewProps {
   presets: PresetRecord[];
+  engineeringRules?: EngineeringRule[];
+  designTimeline?: DesignMilestone[];
+  onPinPreset?: (name: string) => void;
   pluginsInput: Record<string, PluginRecord> | PluginRecord[];
   runs: IsoFlopRow[];
   t3: T3ScalingManifest;
   activeFamily: string;
   initialSection?: string | null;
+  initialRuleId?: string | null;
   initialCellId?: string | null;
   lang: Lang;
   theme: Theme;
@@ -21,16 +26,21 @@ interface ModelAtlasViewProps {
   onResetFamily: () => void;
 }
 
+const FACETS = ['mixer', 'ffn', 'loop_mode', 'residual', 'memory_aug'] as const;
 const PAGE_SIZE = 9;
 const REPO = 'https://github.com/ZaychikLiu/lm-hub';
 
 export const ModelAtlasView: React.FC<ModelAtlasViewProps> = ({
   presets,
+  engineeringRules = [],
+  designTimeline = [],
+  onPinPreset,
   pluginsInput,
   runs,
   t3,
   activeFamily,
   initialSection,
+  initialRuleId,
   initialCellId,
   lang,
   theme,
@@ -44,6 +54,19 @@ export const ModelAtlasView: React.FC<ModelAtlasViewProps> = ({
   );
   const measuredMap = useMemo(() => new Map(runs.map((r) => [r.preset, r])), [runs]);
   const [query, setQuery] = useState('');
+  const [facets, setFacets] = useState<Partial<Record<typeof FACETS[number], string>>>({});
+  const [measuredOnly, setMeasuredOnly] = useState(false);
+  const [arxivOnly, setArxivOnly] = useState(false);
+  const [sort, setSort] = useState('name');
+  const [referenceQuery, setReferenceQuery] = useState('');
+  const [copyStatus, setCopyStatus] = useState('');
+  const copyPreset = async (p: PresetRecord, format: string) => {
+    const text = format === 'JSON' ? JSON.stringify(p.config_summary, null, 2) : format === 'Python'
+      ? `from lmhub.models.registry import get_preset\nconfig = get_preset("${p.name}")`
+      : `python3 -m lmhub train --preset ${p.name} --steps 60 --output runs/${p.name}`;
+    try { await navigator.clipboard.writeText(text); setCopyStatus(`${p.name}: ${lang === 'zh' ? '已复制' : 'Copied'} ${format}`); }
+    catch { setCopyStatus(lang === 'zh' ? '复制失败' : 'Copy failed'); }
+  };
   const [page, setPage] = useState(0);
   const [selectedT3Cell, setSelectedT3Cell] = useState(initialCellId ?? t3.cells[0]?.id ?? 'dense_L16');
   const [copiedCmd, setCopiedCmd] = useState(false);
@@ -59,10 +82,23 @@ export const ModelAtlasView: React.FC<ModelAtlasViewProps> = ({
     }
   }, [initialSection, initialCellId]);
 
+  useEffect(() => {
+    if (!initialRuleId) return;
+    setReferenceQuery('');
+    const rule = document.getElementById(`rule-${initialRuleId}`);
+    if (rule instanceof HTMLDetailsElement) rule.open = true;
+    const panel = document.getElementById('engineering-reference');
+    if (panel instanceof HTMLDetailsElement) panel.open = true;
+    rule?.scrollIntoView?.({ block: 'start' });
+  }, [initialRuleId]);
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return presets.filter((p) => {
       if (activeFamily !== 'all' && p.family !== activeFamily) return false;
+      if (FACETS.some((key) => facets[key] && p.config_summary[key] !== facets[key])) return false;
+      if (measuredOnly && !measuredMap.has(p.name)) return false;
+      if (arxivOnly && !p.arxiv_id) return false;
       if (!q) return true;
       return (
         p.name.toLowerCase().includes(q) ||
@@ -71,8 +107,13 @@ export const ModelAtlasView: React.FC<ModelAtlasViewProps> = ({
         p.key_mechanism.toLowerCase().includes(q) ||
         p.arxiv_id.toLowerCase().includes(q)
       );
+    }).sort((a, b) => {
+      const value = (p: PresetRecord) => sort === 'bpb' ? measuredMap.get(p.name)?.val_bpb ?? Infinity
+        : sort === 'flops' ? p.cost_audit.flops_per_token
+        : sort === 'kv' ? p.cost_audit.kv_or_state_bytes_per_token : p.cost_audit.params_active;
+      return sort === 'name' ? a.name.localeCompare(b.name) : value(a) - value(b) || a.name.localeCompare(b.name);
     });
-  }, [presets, activeFamily, query]);
+  }, [presets, activeFamily, query, facets, measuredOnly, arxivOnly, sort, measuredMap]);
 
   const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const safePage = Math.min(page, pageCount - 1);
@@ -84,13 +125,15 @@ export const ModelAtlasView: React.FC<ModelAtlasViewProps> = ({
     return Array.from(out).sort((a, b) => a - b);
   }, [pageCount, safePage]);
 
-  const cliSnippet = `python3 -m lmhub train --preset dense_gqa --steps 60 --out runs/${selectedT3Cell}\npython3 -m lmhub audit-run runs/${selectedT3Cell} --output audit.json\npython3 -m lmhub export-run --run-dir runs/${selectedT3Cell} --run-id ${selectedT3Cell} --title "${selectedT3Cell}" --method-id ${selectedT3Cell.split('_')[0]} --audit-path audit.json`;
+  const cell = t3.cells.find((item) => item.id === selectedT3Cell);
+  const cellPreset = cell?.arch_binding?.preset ?? ({ dense: 'dense_gqa', moe: 't3_moe_relu2', 'kda-dsa': 't3_hybrid_kda_dsa_moe', looped: 't3_looped_moe' } as Record<string, string>)[cell?.family ?? 'dense'] ?? 'dense_gqa';
+  const cliSnippet = `# ${lang === 'zh' ? '合成数据冒烟示例；并非 T3 训练，正式运行需校准并配置数据分片。' : 'Synthetic smoke example, not T3 training. Calibrate and configure data shards for a formal run.'}\npython3 -m lmhub train --preset ${cellPreset} --steps 60 --output runs/${selectedT3Cell}\npython3 -m lmhub audit-run runs/${selectedT3Cell} --output audit.json\npython3 -m lmhub export-run --run-dir runs/${selectedT3Cell} --run-id ${selectedT3Cell} --title "${selectedT3Cell}" --method-id ${cellPreset} --audit-path audit.json`;
 
   const handleCopyCli = () => {
     navigator.clipboard?.writeText(cliSnippet).then(() => {
       setCopiedCmd(true);
       window.setTimeout(() => setCopiedCmd(false), 1800);
-    });
+    }).catch(() => setCopyStatus(lang === 'zh' ? '复制失败' : 'Copy failed'));
   };
 
   return (
@@ -99,7 +142,7 @@ export const ModelAtlasView: React.FC<ModelAtlasViewProps> = ({
         <div>
           <div className="section-eyebrow">{t(lang, 'atlasEyebrow')}</div>
           <h1>
-            {t(lang, 'atlasTitlePrefix')}
+            {presets.length} {t(lang, 'atlasTitlePrefix')}
             <em>{t(lang, 'atlasTitleEm')}</em>
           </h1>
           <p className="section-desc">{t(lang, 'atlasDesc')}</p>
@@ -118,6 +161,19 @@ export const ModelAtlasView: React.FC<ModelAtlasViewProps> = ({
         />
       </div>
 
+      <div className="card" style={{ display: 'flex', flexWrap: 'wrap', gap: 12, marginBottom: 16 }}>
+        {FACETS.map((key) => <label key={key}>{key} <select value={facets[key] ?? ''} onChange={(event) => { setFacets({ ...facets, [key]: event.target.value }); setPage(0); }}>
+          <option value="">{lang === 'zh' ? '全部' : 'All'}</option>
+          {Array.from(new Set(presets.map((p) => p.config_summary[key]))).sort().map((value) => <option key={value} value={value}>{value}</option>)}
+        </select></label>)}
+        <label><input type="checkbox" checked={measuredOnly} onChange={(e) => { setMeasuredOnly(e.target.checked); setPage(0); }} />{lang === 'zh' ? '仅实测' : 'Measured only'}</label>
+        <label><input type="checkbox" checked={arxivOnly} onChange={(e) => { setArxivOnly(e.target.checked); setPage(0); }} />{lang === 'zh' ? '有 arXiv 论文' : 'Has arXiv paper'}</label>
+        <label>{lang === 'zh' ? '排序' : 'Sort'} <select value={sort} onChange={(e) => { setSort(e.target.value); setPage(0); }}>
+          {[['name', lang === 'zh' ? '名称' : 'Name'], ['bpb', 'BPB'], ['flops', 'FLOPs'], ['kv', 'KV'], ['active', lang === 'zh' ? '激活参数' : 'Active']].map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+        </select></label>
+        <button type="button" className="btn-secondary" onClick={() => { setFacets({}); setMeasuredOnly(false); setArxivOnly(false); setQuery(''); setPage(0); onResetFamily(); }}>{t(lang, 'resetFilter')}</button>
+      </div>
+      <div role="status" aria-live="polite">{copyStatus}</div>
       {pageItems.length === 0 ? (
         <div className="empty-state" style={{ marginBottom: 24 }}>
           <p>{t(lang, 'noResults')}</p>
@@ -125,7 +181,7 @@ export const ModelAtlasView: React.FC<ModelAtlasViewProps> = ({
             type="button"
             className="btn-secondary"
             onClick={() => {
-              setQuery('');
+              setQuery(''); setFacets({}); setMeasuredOnly(false); setArxivOnly(false);
               setPage(0);
               onResetFamily();
             }}
@@ -143,15 +199,7 @@ export const ModelAtlasView: React.FC<ModelAtlasViewProps> = ({
                 <article
                   key={p.name}
                   className="card card-interactive"
-                  role="button"
-                  tabIndex={0}
                   onClick={() => onSelectPreset(p.name)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault();
-                      onSelectPreset(p.name);
-                    }
-                  }}
                 >
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, marginBottom: 8, flexWrap: 'wrap' }}>
                     <span className="family-tag" style={{ background: tone.soft, color: tone.ink }}>
@@ -165,7 +213,7 @@ export const ModelAtlasView: React.FC<ModelAtlasViewProps> = ({
                   </div>
 
                   <h2 style={{ margin: '0 0 2px', fontSize: 15.5, color: 'var(--ink-strong)' }}>
-                    {p.title}
+                    <button type="button" onClick={(event) => { event.stopPropagation(); onSelectPreset(p.name); }} style={{ font: 'inherit', color: 'inherit', background: 'none', border: 0, padding: 0, textAlign: 'left', cursor: 'pointer' }}>{p.title}</button>
                   </h2>
                   <div className="mono" style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 8 }}>
                     {p.name} {p.arxiv_id ? `· ${p.arxiv_id}` : ''}
@@ -196,6 +244,15 @@ export const ModelAtlasView: React.FC<ModelAtlasViewProps> = ({
                     </div>
                   </div>
 
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginTop: 10 }} onClick={(e) => e.stopPropagation()}>
+                    {['JSON', 'Python', 'CLI'].map((format) => (
+                      <button type="button" className="btn-secondary" key={format} onClick={() => void copyPreset(p, format)}>
+                        {format === 'JSON' ? (lang === 'zh' ? '复制摘要 JSON' : 'Copy Summary JSON') : `${lang === 'zh' ? '复制' : 'Copy'} ${format}`}
+                      </button>
+                    ))}
+                    {onPinPreset && <button type="button" className="btn-secondary" onClick={() => onPinPreset(p.name)}>{lang === 'zh' ? '加入对比' : 'Pin to compare'}</button>}
+                    {p.arxiv_id && <a className="btn-secondary" href={`https://arxiv.org/abs/${p.arxiv_id.replace('arXiv:', '')}`} target="_blank" rel="noreferrer">arXiv ↗</a>}
+                  </div>
                   {measured && (
                     <div style={{ marginTop: 10, display: 'flex', justifyContent: 'flex-end' }} onClick={(e) => e.stopPropagation()}>
                       <button
@@ -249,6 +306,19 @@ export const ModelAtlasView: React.FC<ModelAtlasViewProps> = ({
         </>
       )}
 
+      <details id="engineering-reference" className="disclosure" open={initialRuleId ? true : undefined}>
+        <summary>{lang === 'zh' ? '工程规则与设计时间线' : 'Engineering rules & design timeline'} ({engineeringRules.length + designTimeline.length})</summary>
+        <div className="disclosure-body">
+          <input className="search-input" type="search" aria-label={lang === 'zh' ? '搜索规则与时间线' : 'Search rules and timeline'} placeholder={lang === 'zh' ? '搜索规则与时间线' : 'Search rules and timeline'} value={referenceQuery} onChange={(e) => setReferenceQuery(e.target.value)} />
+          {engineeringRules.filter((rule) => JSON.stringify(rule).toLowerCase().includes(referenceQuery.toLowerCase())).map((rule) => <details id={`rule-${rule.rank}`} key={`rule-${rule.rank}`} className="disclosure" open={initialRuleId === String(rule.rank) ? true : undefined}>
+            <summary>{rule.rank}. {lang === 'zh' ? rule.zh_domain ?? rule.domain : rule.domain} · {lang === 'zh' ? rule.zh_pitfall ?? rule.pitfall : rule.pitfall}</summary>
+            <p>{lang === 'zh' ? rule.zh_rule ?? rule.rule : rule.rule}</p>
+          </details>)}
+          {designTimeline.filter((item) => JSON.stringify(item).toLowerCase().includes(referenceQuery.toLowerCase())).map((item) => <details key={item.id} className="disclosure">
+            <summary>{item.stage} · {lang === 'zh' ? item.zh_title : item.title}</summary><p>{lang === 'zh' ? item.zh_rule : item.rule}</p>
+          </details>)}
+        </div>
+      </details>
       {/* Plugins Directory */}
       <details className="disclosure" open>
         <summary>
@@ -268,7 +338,7 @@ export const ModelAtlasView: React.FC<ModelAtlasViewProps> = ({
                   <span className="status-badge ok">{familyLabel(String(pl.family ?? 'others'), lang)}</span>
                 </div>
                 <div style={{ fontSize: 13, color: 'var(--ink-soft)' }}>
-                  {String(pl.description ?? pl.title ?? 'Drop-in method.json implementation under lmhub/methods/')}
+                  {String(pl.description ?? pl.title ?? (lang === 'zh' ? '位于 lmhub/methods/ 的即插即用 method.json 实现' : 'Drop-in method.json implementation under lmhub/methods/'))}
                 </div>
               </div>
             ))}
@@ -305,9 +375,9 @@ export const ModelAtlasView: React.FC<ModelAtlasViewProps> = ({
 
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
             <a className="btn-primary" href={`${REPO}/issues/new/choose`} target="_blank" rel="noreferrer">
-              Open GitHub Issue ↗
+              {lang === 'zh' ? '创建 GitHub 议题 ↗' : 'Open GitHub Issue ↗'}
             </a>
-            <a className="btn-secondary" href="./docs/guides/submit-a-result/">
+            <a className="btn-secondary" href={docsUrl(lang, "guides/submit-a-result")}>
               {t(lang, 'ctaDocs')}
             </a>
           </div>
@@ -316,7 +386,7 @@ export const ModelAtlasView: React.FC<ModelAtlasViewProps> = ({
         <div className="two-col" style={{ alignItems: 'start' }}>
           <div>
             <label style={{ display: 'block', fontSize: 12.5, color: 'var(--muted)', marginBottom: 6 }}>
-              Target cell / method slot:
+              {lang === 'zh' ? '目标实验格 / 方法：' : 'Target cell / method slot:'}
               <select
                 value={selectedT3Cell}
                 onChange={(e) => setSelectedT3Cell(e.target.value)}
@@ -330,34 +400,34 @@ export const ModelAtlasView: React.FC<ModelAtlasViewProps> = ({
             <pre className="code-block">{cliSnippet}</pre>
             <div style={{ marginTop: 10, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               <button type="button" className="btn-secondary" onClick={handleCopyCli}>
-                {copiedCmd ? 'Copied!' : 'Copy audit & export CLI'}
+                {copiedCmd ? (lang === 'zh' ? '已复制' : 'Copied!') : (lang === 'zh' ? '复制审计与导出 CLI' : 'Copy audit & export CLI')}
               </button>
               <a
                 className="btn-secondary"
-                href="./docs/arena/card.template.json"
+                href={docsUrl("en", "arena/card.template.json")}
                 download="card.template.json"
               >
-                Download card.template.json
+                {lang === 'zh' ? '下载 card.template.json' : 'Download card.template.json'}
               </a>
             </div>
           </div>
 
           <div className="kv-grid">
             <a className="kv-item" href={`${REPO}/issues/new?template=new_method.yml`} target="_blank" rel="noreferrer">
-              <span>Issue Form 01</span>
-              <strong>Propose New Method / Plugin ↗</strong>
+              <span>{lang === 'zh' ? '议题表单' : 'Issue Form'} 01</span>
+              <strong>{lang === 'zh' ? '提出新方法 / 插件 ↗' : 'Propose New Method / Plugin ↗'}</strong>
             </a>
             <a className="kv-item" href={`${REPO}/issues/new?template=scaling_cell.yml&title=${encodeURIComponent(`[T3 Claim] ${selectedT3Cell}`)}`} target="_blank" rel="noreferrer">
-              <span>Issue Form 02</span>
-              <strong>Claim T3 Cell ({selectedT3Cell}) ↗</strong>
+              <span>{lang === 'zh' ? '议题表单' : 'Issue Form'} 02</span>
+              <strong>{lang === 'zh' ? '认领 T3 实验格' : 'Claim T3 Cell'} ({selectedT3Cell}) ↗</strong>
             </a>
             <a className="kv-item" href={`${REPO}/issues/new?template=new_lab_or_ablation.yml`} target="_blank" rel="noreferrer">
-              <span>Issue Form 03</span>
-              <strong>Add Verification Lab / Ablation ↗</strong>
+              <span>{lang === 'zh' ? '议题表单' : 'Issue Form'} 03</span>
+              <strong>{lang === 'zh' ? '添加验证实验 / 消融 ↗' : 'Add Verification Lab / Ablation ↗'}</strong>
             </a>
-            <a className="kv-item" href="./docs/guides/changing-shared-code/">
-              <span>Guide</span>
-              <strong>Shared Code & Protocol Hash Rules ↗</strong>
+            <a className="kv-item" href={docsUrl(lang, "guides/changing-shared-code")}>
+              <span>{lang === 'zh' ? '指南' : 'Guide'}</span>
+              <strong>{lang === 'zh' ? '共享代码与协议哈希规则 ↗' : 'Shared Code & Protocol Hash Rules ↗'}</strong>
             </a>
           </div>
         </div>

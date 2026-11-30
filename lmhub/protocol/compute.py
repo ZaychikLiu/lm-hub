@@ -5,7 +5,10 @@ Unknown arithmetic is surfaced so admission can fail closed rather than silently
 substituting a dense-Transformer formula for an unfamiliar architecture.
 """
 from __future__ import annotations
-from collections import Counter
+from collections import Counter, OrderedDict
+from copy import deepcopy
+from pathlib import Path
+import os
 from typing import Any
 import math
 import time
@@ -14,27 +17,49 @@ from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_flatten
 from torch._subclasses.fake_tensor import FakeTensorMode
 from lmhub.models.config import LMConfig
+from lmhub.models.mixers.linear import LINEAR_MIXER_TYPES
 
 
 # Analytical update proxies distinguish matrix factorizations and NS iterations.
 MUON_OPTIMIZERS = frozenset({
     'muon_hybrid', 'normuon_hybrid', 'sso_hybrid', 'dion_hybrid',
     'contra_soft_muon', 'transport_muon', 'muonr_hybrid', 'polar_adamw',
-    'scion_hybrid', 'echelon_hybrid',
+    'scion_hybrid', 'echelon_hybrid', 'muon_clip', 'cautious_muon',
 })
 OPTIMIZER_COST_KEYS = {name: name for name in MUON_OPTIMIZERS}
 OPTIMIZER_COST_KEYS.update({name: name for name in ('adamw', 'adam_atan2',
     'cautious_adamw', 'hyperball_hybrid', 'soap_hybrid', 'mars_hybrid',
-    'galore_hybrid', 'lion', 'schedule_free')})
+    'galore_hybrid', 'lion', 'schedule_free', 'ademamix')})
 
 
-LINEAR_MIXERS = frozenset({
-        'deltaformer', 'retnet', 'gla', 'deltanet', 'gdn', 'kda', 'gdn2', 'stable_gdn2', 'mamba2', 'mamba3',
-        'rwkv7', 'hgrn2', 'deltaproduct', 'path', 'mesanet', 'log_linear', 'elu_linear',
-        'elu_norm', 'elu_qknorm', 'gsa', 'ttt_linear', 'ttt_mlp', 'titans', 'lact',
-        'mom', 'comba', 'rodimus', 'ham', 'cyfa', 'gsa2', 'kla', 'eda',
-        'lightning', 'mlstm',
-    })
+LINEAR_MIXERS = frozenset(LINEAR_MIXER_TYPES)
+_FUNC_NAME_CACHE: dict[Any, str] = {}
+_COST_AUDIT_CACHE: OrderedDict[tuple, dict[str, Any]] = OrderedDict()
+
+
+def clear_cost_audit_cache() -> None:
+    """Discard completed graph traces (including nested proof ledgers)."""
+    _COST_AUDIT_CACHE.clear()
+
+
+def _plugin_signature() -> tuple:
+    # Include external roots and package directories: additions/removals and
+    # implementation edits must invalidate traces, not only manifest changes.
+    from lmhub.models.plugins import ROOT
+    roots = [ROOT, *(Path(p).expanduser() for p in
+                    os.environ.get('LMHUB_METHOD_PATHS', '').split(os.pathsep) if p)]
+    entries = []
+    for root in dict.fromkeys(p.resolve() for p in roots):
+        if not root.exists():
+            entries.append((str(root), None))
+            continue
+        paths = [root, *(p for p in root.rglob('*')
+                         if '__pycache__' not in p.parts and p.suffix != '.pyc')]
+        for path in sorted(paths):
+            stat = path.stat()
+            entries.append((str(path), stat.st_mtime_ns, stat.st_size))
+    return tuple(entries)
+
 
 def _tensors(value):
     return [x for x in tree_flatten(value)[0] if isinstance(x, torch.Tensor)]
@@ -42,22 +67,59 @@ def _tensors(value):
 
 class CostLedger(TorchDispatchMode):
     """Count ATen operations without touching tensor values or real storage."""
-    ZERO = set('view _unsafe_view reshape transpose t permute contiguous alias detach detach_ expand expand_as squeeze unsqueeze slice select narrow split split_with_sizes unbind chunk as_strided clone copy_ _to_copy to lift_fresh empty empty_like empty_strided zeros zeros_like ones ones_like full full_like new_empty new_zeros new_ones new_full arange scalar_tensor eye rand randn randint uniform_ normal_ fill_ zero_ bernoulli_ tril triu tril_ triu_ masked_fill masked_fill_ where cat stack index index_select gather scatter scatter_ scatter_add scatter_add_ index_put index_put_ index_add index_add_ embedding embedding_dense_backward _local_scalar_dense sym_size size is_same_size eq ne lt le gt ge bitwise_and bitwise_or logical_and logical_and_ logical_or logical_not isnan isinf isfinite nonzero repeat repeat_interleave roll resolve_conj resolve_neg sort_values'.split())
-    ZERO.update('device slice_backward select_backward squeeze_ unsqueeze_ squeeze_backward unsqueeze_backward bitwise_not flip constant_pad_nd _assert_async _assert_scalar any all argmax argmin'.split())
-    ELEMENT = {'add':1, 'add_':1, 'sub':1, 'sub_':1, 'mul':1, 'mul_':1, 'div':1, 'div_':1, 'true_divide':1, 'neg':1, 'abs':1, 'exp':1, 'exp_':1, 'log':1, 'log2':1, 'expm1':2, 'log1p':2, 'erf':4, 'atan2':4, 'hypot':3, 'silu':4, 'sigmoid':3, 'tanh':6, 'rsqrt':2, 'sqrt':1, 'pow':1, 'square':1, 'reciprocal':1, 'rsub':1, 'floor_divide':1, 'remainder':1, 'softplus':4, 'softplus_backward':5, 'cos':1, 'sin':1, 'relu':1, 'relu_':1, 'clamp':2, 'clamp_min':1, 'clamp_max':1, 'maximum':1, 'minimum':1, 'silu_backward':8, 'sigmoid_backward':3, 'tanh_backward':3, 'threshold_backward':1, 'gelu':8, 'gelu_backward':12, 'lerp':3, 'lerp_':3}
-    ZERO.update('diag_embed diagonal diagonal_copy diagonal_backward view_as_real view_as_complex conj _conj mT movedim broadcast_to unflatten flatten unflatten_dense_tensors new_empty_strided resize_ _reshape_alias unfold index_copy index_copy_ nan_to_num _linalg_check_errors _efficientzerotensor'.split())
-    ZERO.update('copy view_copy transpose_copy permute_copy slice_copy select_copy squeeze_copy unsqueeze_copy expand_copy reshape_copy t_copy alias_copy detach_copy split_copy split_with_sizes_copy unbind_copy narrow_copy as_strided_copy sum_to_size _copy_from _copy_from_and_resize fill zero sym_numel sym_storage_offset sym_stride set_ _unsafe_view_copy item lift_fresh_copy'.split())
-    ELEMENT.update({
-        'elu': 4, 'elu_backward': 5, 'logaddexp': 5, 'logaddexp2': 5,
-        'addcmul': 3, 'addcmul_': 3, 'addcdiv': 3, 'addcdiv_': 3,
-        'fmod': 1, 'trunc': 1, 'floor': 1, 'ceil': 1, 'round': 1,
-        'sign': 1, 'sgn': 1, 'hardtanh': 2, 'hardtanh_backward': 2,
-        'leaky_relu': 2, 'leaky_relu_backward': 2, 'xlogy': 2,
-        'log_sigmoid': 4, 'log_sigmoid_backward': 5,
-        'mul_': 1, 'div_': 1, 'sub_': 1, 'neg_': 1, 'abs_': 1,
-        'sqrt_': 1, 'rsqrt_': 2, 'exp2': 1, 'log10': 1, 'pow_': 1,
-        'rms_norm': 8, '_fused_rms_norm': 8, 'gelu_tanh': 8,
-    })
+    ZERO = {
+        '_assert_async', '_assert_scalar', '_conj', '_copy_from', '_copy_from_and_resize', '_efficientzerotensor',
+        '_linalg_check_errors', '_local_scalar_dense', '_reshape_alias', '_to_copy', '_unsafe_view', '_unsafe_view_copy',
+        'alias', 'alias_copy', 'all', 'any', 'arange', 'argmax',
+        'argmin', 'as_strided', 'as_strided_copy', 'bernoulli_', 'bitwise_and', 'bitwise_not',
+        'bitwise_or', 'broadcast_to', 'cat', 'chunk', 'clone', 'conj',
+        'constant_pad_nd', 'contiguous', 'copy', 'copy_', 'detach', 'detach_',
+        'detach_copy', 'device', 'diag_embed', 'diagonal', 'diagonal_backward', 'diagonal_copy',
+        'embedding', 'embedding_dense_backward', 'empty', 'empty_like', 'empty_strided', 'eq',
+        'expand', 'expand_as', 'expand_copy', 'eye', 'fill', 'fill_',
+        'flatten', 'flip', 'full', 'full_like', 'gather', 'ge',
+        'gt', 'index', 'index_add', 'index_add_', 'index_copy', 'index_copy_',
+        'index_put', 'index_put_', 'index_select', 'is_same_size', 'isfinite', 'isinf',
+        'isnan', 'item', 'le', 'lift_fresh', 'lift_fresh_copy', 'logical_and',
+        'logical_and_', 'logical_not', 'logical_or', 'lt', 'mT', 'masked_fill',
+        'masked_fill_', 'movedim', 'nan_to_num', 'narrow', 'narrow_copy', 'ne',
+        'new_empty', 'new_empty_strided', 'new_full', 'new_ones', 'new_zeros', 'nonzero',
+        'normal_', 'ones', 'ones_like', 'permute', 'permute_copy', 'rand',
+        'randint', 'randn', 'repeat', 'repeat_interleave', 'reshape', 'reshape_copy',
+        'resize_', 'resolve_conj', 'resolve_neg', 'roll', 'scalar_tensor', 'scatter',
+        'scatter_', 'scatter_add', 'scatter_add_', 'select', 'select_backward', 'select_copy',
+        'set_', 'size', 'slice', 'slice_backward', 'slice_copy', 'sort_values',
+        'split', 'split_copy', 'split_with_sizes', 'split_with_sizes_copy', 'squeeze', 'squeeze_',
+        'squeeze_backward', 'squeeze_copy', 'stack', 'sum_to_size', 'sym_numel', 'sym_size',
+        'sym_storage_offset', 'sym_stride', 't', 't_copy', 'to', 'transpose',
+        'transpose_copy', 'tril', 'tril_', 'triu', 'triu_', 'unbind',
+        'unbind_copy', 'unflatten', 'unflatten_dense_tensors', 'unfold', 'uniform_', 'unsqueeze',
+        'unsqueeze_', 'unsqueeze_backward', 'unsqueeze_copy', 'view', 'view_as_complex', 'view_as_real',
+        'view_copy', 'where', 'zero', 'zero_', 'zeros', 'zeros_like',
+    }
+    ELEMENT = {
+        'add': 1, 'add_': 1, 'sub': 1, 'sub_': 1,
+        'mul': 1, 'mul_': 1, 'div': 1, 'div_': 1,
+        'true_divide': 1, 'neg': 1, 'abs': 1, 'exp': 1,
+        'exp_': 1, 'log': 1, 'log2': 1, 'expm1': 2,
+        'log1p': 2, 'erf': 4, 'atan2': 4, 'hypot': 3,
+        'silu': 4, 'sigmoid': 3, 'tanh': 6, 'rsqrt': 2,
+        'sqrt': 1, 'pow': 1, 'square': 1, 'reciprocal': 1,
+        'rsub': 1, 'floor_divide': 1, 'remainder': 1, 'softplus': 4,
+        'softplus_backward': 5, 'cos': 1, 'sin': 1, 'relu': 1,
+        'relu_': 1, 'clamp': 2, 'clamp_': 2, 'clamp_min': 1, 'clamp_max': 1,
+        'maximum': 1, 'minimum': 1, 'silu_backward': 8, 'sigmoid_backward': 3,
+        'tanh_backward': 3, 'threshold_backward': 1, 'gelu': 8, 'gelu_backward': 12,
+        'lerp': 3, 'lerp_': 3, 'elu': 4, 'elu_backward': 5,
+        'logaddexp': 5, 'logaddexp2': 5, 'addcmul': 3, 'addcmul_': 3,
+        'addcdiv': 3, 'addcdiv_': 3, 'fmod': 1, 'trunc': 1,
+        'floor': 1, 'ceil': 1, 'round': 1, 'sign': 1,
+        'sgn': 1, 'hardtanh': 2, 'hardtanh_backward': 2, 'leaky_relu': 2,
+        'leaky_relu_backward': 2, 'xlogy': 2, 'log_sigmoid': 4, 'log_sigmoid_backward': 5,
+        'neg_': 1, 'abs_': 1, 'sqrt_': 1, 'rsqrt_': 2,
+        'exp2': 1, 'log10': 1, 'pow_': 1, 'rms_norm': 8,
+        '_fused_rms_norm': 8, 'gelu_tanh': 8,
+    }
 
     def __init__(self):
         super().__init__()
@@ -71,11 +133,16 @@ class CostLedger(TorchDispatchMode):
 
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
         kwargs = kwargs or {}
-        name = func._schema.name.split('::')[-1]
+        name = _FUNC_NAME_CACHE.get(func)
+        if name is None:
+            name = func._schema.name.split('::')[-1]
+            _FUNC_NAME_CACHE[func] = name
         if name == 'device':
             return func(*args, **kwargs)
         out = func(*args, **kwargs)
         self.op_counts[name] += 1
+        if name in self.ZERO:
+            return out
         ts, outs = _tensors(args), _tensors(out)
         n = sum(t.numel() for t in outs)
         if name not in self.ZERO:
@@ -94,7 +161,7 @@ class CostLedger(TorchDispatchMode):
             tq, tk = q.shape[-2], k.shape[-2]
             causal_index = 4 if 'flash_attention' in name else 5
             causal = kwargs.get('is_causal', args[causal_index] if len(args) > causal_index else False)
-            edges = sum(min(i + 1, tk) for i in range(tq)) if causal else tq * tk
+            edges = (min(tq, tk) * (min(tq, tk) + 1) // 2 + max(0, tq - tk) * tk) if causal else tq * tk
             heads = math.prod(q.shape[:-2])
             matrix = 2 * heads * edges * (q.shape[-1] + v.shape[-1])
             vector = 5 * heads * edges
@@ -106,7 +173,7 @@ class CostLedger(TorchDispatchMode):
             # CPU flash backward has is_causal at position 7.
             if 'cpu' in name and len(args) > 7:
                 causal = args[7]
-            edges = sum(min(i + 1, tk) for i in range(tq)) if causal else tq * tk
+            edges = (min(tq, tk) * (min(tq, tk) + 1) // 2 + max(0, tq - tk) * tk) if causal else tq * tk
             h = math.prod(q.shape[:-2])
             matrix = 4 * h * edges * (q.shape[-1] + v.shape[-1])
             vector = 9 * h * edges
@@ -189,10 +256,13 @@ class CostLedger(TorchDispatchMode):
                 ('matrix_flops','vector_flops','theory_flops','activation_bytes','weight_bytes','op_counts','unknown_ops')}
 
 
-def _optimizer_flops(model, name='adamw'):
+def _optimizer_flops(model, name='adamw', *, roles=None):
     """Analytical update cost; NS uses the smaller Gram dimension, FP32."""
-    roles = model.parameter_groups_by_role()
-    matrix_ids = {id(p) for p in roles.get('matrix_muon', [])}
+    roles = model.parameter_groups_by_role() if roles is None else roles
+    protected_ids = {id(p) for role in ('embedding', 'lm_head', 'router',
+                     'norm_1d', 'gate_1d', 'memory_no_wd') for p in roles.get(role, [])}
+    matrix_ids = {id(p) for p in roles.get('matrix_muon', [])
+                  if p.ndim == 2 and id(p) not in protected_ids}
     total = 0
     for p in model.parameters():
         if not p.requires_grad:
@@ -200,8 +270,11 @@ def _optimizer_flops(model, name='adamw'):
         if name in MUON_OPTIMIZERS and id(p) in matrix_ids and p.ndim == 2:
             m, n = sorted(p.shape)
             # Per NS step: XX^T, A^2, polynomial times X; plus vector ops.
-            if name in {'muon_hybrid', 'normuon_hybrid'}:
+            if name in {'muon_hybrid', 'normuon_hybrid', 'muon_clip', 'cautious_muon'}:
                 total += 5 * (4*m*m*n + 2*m*m*m + 3*m*m + 3*m*n) + 10*p.numel()
+                if name == 'cautious_muon':
+                    # Agreement product, mask reduction/rescaling, masked update.
+                    total += 4 * p.numel() + 2
             elif name == 'muonr_hybrid':
                 # Two skew generators, two matrix exponentials, and two-sided
                 # transport; use the same degree-18 proxy as the trace ledger.
@@ -223,14 +296,34 @@ def _optimizer_flops(model, name='adamw'):
                 total += 4*n*m*m + 4*m*n*r + 20*n*r + 4*m*n
             else:
                 total += 5*(4*m*m*n+2*m*m*m+3*m*m+3*m*n)+20*m*n
-        elif id(p) in matrix_ids and name in ('cautious_adamw', 'mars_hybrid', 'lion', 'schedule_free'):
-            total += {'cautious_adamw': 22, 'mars_hybrid': 23, 'lion': 10, 'schedule_free': 25}[name]*p.numel()
+        elif id(p) in matrix_ids and name in ('cautious_adamw', 'mars_hybrid', 'lion', 'schedule_free', 'ademamix'):
+            total += {'cautious_adamw': 22, 'mars_hybrid': 23, 'lion': 10, 'schedule_free': 25, 'ademamix': 20}[name]*p.numel()
         else:
             total += (18 if name == 'adam_atan2' and id(p) in matrix_ids else 15) * p.numel()
+    if name == 'muon_clip':
+        # Q/K clipping is data-dependent. Charge one multiply per participating
+        # projection weight every update, conservatively assuming all layers clip.
+        for layer in getattr(model, 'layers', getattr(model, 'blocks', ())):
+            seen = set()
+            for module in layer.modules():
+                for qname, kname in (('q_proj', 'k_proj'), ('W_q', 'W_k'), ('wq', 'wk')):
+                    q, k = getattr(module, qname, None), getattr(module, kname, None)
+                    q, k = getattr(q, 'weight', q), getattr(k, 'weight', k)
+                    if isinstance(q, torch.Tensor) and isinstance(k, torch.Tensor):
+                        # q_peak * k_peak / sqrt(head_dim).
+                        total += 3
+                        for weight in (q, k):
+                            if id(weight) not in seen:
+                                total += weight.numel()
+                                seen.add(id(weight))
+                        break
+            if seen:
+                # tau / peak and sqrt determine one factor per clipped layer.
+                total += 2
     return int(total)
 
 
-def audit_model_cost(
+def _trace_model_cost(
     config: LMConfig,
     seq_len: int | None = None,
     batch_size: int = 1,
@@ -258,10 +351,25 @@ def audit_model_cost(
         from lmhub.models.macro.moe import MoEFFN
         discounts = []
         handles = []
+        monitor_flops = [0]
+        for layer in getattr(model, 'layers', getattr(model, 'blocks', ())):
+            for module in layer.modules():
+                for qname, kname in (('q_proj', 'k_proj'), ('W_q', 'W_k'), ('wq', 'wk')):
+                    q, k = getattr(module, qname, None), getattr(module, kname, None)
+                    if not isinstance(q, torch.nn.Module) or not isinstance(k, torch.nn.Module):
+                        continue
+                    def monitor_cost(mod, args, output):
+                        # MuonClip observes detached FP32 output norms and amax.
+                        monitor_flops[0] += 3 * output.numel() + math.prod(output.shape[:-1])
+                    handles.extend(proj.register_forward_hook(monitor_cost) for proj in (q, k))
+                    break
         seen_experts = set()
         for module in model.modules():
             if isinstance(module, MoEFFN):
-                fraction = (module.num_experts - module.top_k) / module.num_experts
+                # Positive ReLU routing has no fixed cardinality. FakeTensor
+                # cannot observe its active fraction; retain the dense upper bound.
+                fraction = (0.0 if module.config.moe_balance == 'relu_routing' else
+                            (module.num_experts - module.top_k) / module.num_experts)
                 for expert in module.experts:
                     if id(expert) in seen_experts:
                         continue
@@ -290,14 +398,16 @@ def audit_model_cost(
         params = model.count_params()
         total_params = sum(p.numel() for p in model.parameters())
         weight_bytes = sum(p.numel()*p.element_size() for p in model.parameters())
-        adamw = _optimizer_flops(model, 'adamw')
-        muon = _optimizer_flops(model, 'muon_hybrid')
-        optimizer_costs = {'adamw': adamw, 'muon_hybrid': muon,
-                           'adam_atan2': _optimizer_flops(model, 'adam_atan2')}
-        optimizer_costs.update({name: _optimizer_flops(model, name) for name in OPTIMIZER_COST_KEYS})
+        roles = model.parameter_groups_by_role()
+        rule_costs = {rule: _optimizer_flops(model, rule, roles=roles)
+                      for rule in set(OPTIMIZER_COST_KEYS.values())}
+        optimizer_costs = {name: rule_costs[rule] for name, rule in OPTIMIZER_COST_KEYS.items()}
+        muon = optimizer_costs['muon_hybrid']
         plugin_stages = getattr(model, 'plugin_stages', None)
     count = batch_size * length
     opt_tokens = optimizer_step_tokens or count
+    monitor_costs = {name: monitor_flops[0] if name == 'muon_clip' else 0
+                     for name in optimizer_costs}
     f, b = forward.theory_flops, backward.theory_flops
     combined = Counter(forward.op_counts) + Counter(backward.op_counts)
     unknown = Counter(forward.unknown_ops) + Counter(backward.unknown_ops)
@@ -322,14 +432,27 @@ def audit_model_cost(
         if kind == 'lfm2_conv':
             state_bytes += 4 * config.d_model * max(0, config.conv_kernel_size - 1)
             continue
-        if kind == 'yoco' and layer_idx >= config.n_layers // 2:
-            # The midpoint cache aliases the final self-decoder KV.
+        if kind in {'yoco', 'yoco_u'} and layer_idx >= config.n_layers // 2:
+            # The midpoint cache aliases the final self-decoder KV; yoco_pp materializes residual local KV.
             continue
-        share = (config.loop_share_global_kv or config.loop_mode == 'plt') and kind != 'swa'
+        if kind == 'hymba':
+            # Both branches execute; recurrent state persists independently of KV.
+            state_bytes += 4 * heads * dim * dim
+            if config.use_short_conv:
+                state_bytes += 4 * heads * dim * max(0, config.conv_kernel_size - 1) * sum((config.conv_on_q, config.conv_on_k, config.conv_on_v))
+        share = (config.loop_share_global_kv or config.loop_mode in {'plt', 'yoco_u'}) and kind != 'swa'
         if share and layer_idx in cached_layers:
             continue
         cached_layers.add(layer_idx)
-        if kind == 'mla':
+        if kind == 'tpa':
+            kv_bytes += 8 * mixer.rank * (mixer.n_heads + mixer.head_dim)
+        elif kind == 'hymba':
+            attention = mixer.attention
+            per_token = (4 if config.kv_equal else 8) * attention.n_kv_heads * attention.head_dim
+            kv_bytes += per_token
+            if mixer.meta_tokens is not None:
+                state_bytes += per_token * mixer.meta_tokens.shape[0]
+        elif kind == 'mla':
             kv_bytes += 4 * (mixer.kv_down.out_features + mixer.rope_dim)
         else:
             kv_heads = getattr(mixer, 'n_kv_heads', config.n_kv_heads)
@@ -338,18 +461,19 @@ def audit_model_cost(
     algorithmic = max(0, f + b - sparse_discount)
     def parameter_count(*keys, default):
         return next((int(params[k]) for k in keys if k in params), default)
-    return dict(plugin_stages=plugin_stages, optimizer_cost_semantics="analytical default-hyperparameter update proxies; periodic factorizations charged each step", matrix_flops=forward.matrix_flops+backward.matrix_flops,
+    return dict(_algorithmic_flops=algorithmic, plugin_stages=plugin_stages, optimizer_cost_semantics="analytical default-hyperparameter update proxies; periodic factorizations and possible QK clipping charged each step; MuonClip output monitoring charged per forward token", matrix_flops=forward.matrix_flops+backward.matrix_flops,
                 vector_flops=forward.vector_flops+backward.vector_flops,
                 theory_flops=f+b+muon, forward_flops=f, backward_flops=b,
                 optimizer_flops=muon, optimizer='muon_hybrid', optimizer_flops_by_name=optimizer_costs,
+                _optimizer_forward_flops_by_name=monitor_costs,
                 flops_per_token=(f+b+muon)/count if opt_tokens == count else (f+b)/count + muon/opt_tokens,
                 flops_per_token_by_optimizer={
-                    name: (f+b+cost)/count if opt_tokens == count else (f+b)/count + cost/opt_tokens
+                    name: (f+b+cost+monitor_costs[name])/count if opt_tokens == count else (f+b+monitor_costs[name])/count + cost/opt_tokens
                     for name, cost in optimizer_costs.items()
                 },
                 executed_reference_flops_per_token=(f+b+muon)/count if opt_tokens == count else (f+b)/count + muon/opt_tokens,
                 algorithmic_flops_per_token=(algorithmic+muon)/count if opt_tokens == count else algorithmic/count + muon/opt_tokens,
-                algorithmic_flops_per_token_by_optimizer={name: (algorithmic+cost)/count if opt_tokens == count else algorithmic/count + cost/opt_tokens for name, cost in optimizer_costs.items()},
+                algorithmic_flops_per_token_by_optimizer={name: (algorithmic+cost+monitor_costs[name])/count if opt_tokens == count else (algorithmic+monitor_costs[name])/count + cost/opt_tokens for name, cost in optimizer_costs.items()},
                 sparse_discount_ratio=sparse_discount/max(1, f+b),
                 effective_depth=len(model.loop.execution_plan()),
                 params_active_non_embedding=parameter_count('params_active_non_embedding', default=total_params),
@@ -366,3 +490,53 @@ def audit_model_cost(
                 config_fingerprint=config.fingerprint, seq_len=length, batch_size=batch_size,
                 zero_real_weight_allocation=True, elapsed_seconds=time.perf_counter()-start,
                 forward=forward.as_dict(), backward=backward.as_dict())
+
+
+def audit_model_cost(
+    config: LMConfig,
+    seq_len: int | None = None,
+    batch_size: int = 1,
+    optimizer_step_tokens: int | None = None,
+) -> dict[str, Any]:
+    """Return an isolated graph proof, amortizing updates after trace caching.
+
+    Failed traces never enter the cache. Validation also runs on cache hits.
+    """
+    start = time.perf_counter()
+    config.validate()
+    length = config.seq_len if seq_len is None else seq_len
+    if length < 1 or batch_size < 1:
+        raise ValueError('seq_len and batch_size must be positive')
+    if optimizer_step_tokens is not None and optimizer_step_tokens < 1:
+        raise ValueError('optimizer_step_tokens must be positive')
+    key = (config.fingerprint, length, batch_size, _plugin_signature())
+    cached = _COST_AUDIT_CACHE.get(key)
+    if cached is None:
+        cached = _trace_model_cost(config, length, batch_size)
+        _COST_AUDIT_CACHE[key] = deepcopy(cached)
+        if len(_COST_AUDIT_CACHE) > 512:
+            _COST_AUDIT_CACHE.popitem(last=False)
+    else:
+        _COST_AUDIT_CACHE.move_to_end(key)
+    result = deepcopy(cached)
+    count = batch_size * length
+    opt_tokens = optimizer_step_tokens or count
+    if opt_tokens != count:
+        executed = result['forward_flops'] + result['backward_flops']
+        # Store the unscaled numerator rather than reconstructing it through
+        # a rounded per-token value or discount ratio.
+        algorithmic = result['_algorithmic_flops']
+        costs = result['optimizer_flops_by_name']
+        monitors = result['_optimizer_forward_flops_by_name']
+        result['flops_per_token_by_optimizer'] = {
+            name: (executed + monitors[name]) / count + cost / opt_tokens for name, cost in costs.items()}
+        result['algorithmic_flops_per_token_by_optimizer'] = {
+            name: (algorithmic + monitors[name]) / count + cost / opt_tokens for name, cost in costs.items()}
+        result['flops_per_token'] = result['flops_per_token_by_optimizer']['muon_hybrid']
+        result['executed_reference_flops_per_token'] = result['flops_per_token']
+        result['algorithmic_flops_per_token'] = result['algorithmic_flops_per_token_by_optimizer']['muon_hybrid']
+    result.pop('_algorithmic_flops')
+    result.pop('_optimizer_forward_flops_by_name')
+    result['optimizer_step_tokens'] = opt_tokens
+    result['elapsed_seconds'] = time.perf_counter() - start
+    return result

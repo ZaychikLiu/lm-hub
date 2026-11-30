@@ -52,7 +52,8 @@ class Muon(torch.optim.Optimizer):
     def __init__(self, params: Iterable, lr: float = 1e-3, momentum: float = 0.95,
                  nesterov: bool = True, ns_steps: int = 5, ns_mode: str = "polar_express",
                  scale_mode: str = "moonlight", weight_decay: float = 0.01,
-                 row_norm: bool = False, row_beta: float = 0.95, eps: float = 1e-8):
+                 row_norm: bool = False, row_beta: float = 0.95, eps: float = 1e-8,
+                 cautious: bool = False):
         if lr < 0 or weight_decay < 0 or not 0 <= momentum < 1 or not 0 <= row_beta < 1:
             raise ValueError("Invalid learning rate, decay, or momentum")
         if ns_steps < 1 or eps <= 0 or ns_mode not in ("quintic", "polar_express"):
@@ -61,7 +62,7 @@ class Muon(torch.optim.Optimizer):
             raise ValueError(f"Unknown scale_mode: {scale_mode}")
         super().__init__(params, dict(lr=lr, momentum=momentum, nesterov=nesterov,
             ns_steps=ns_steps, ns_mode=ns_mode, scale_mode=scale_mode,
-            weight_decay=weight_decay, row_norm=row_norm, row_beta=row_beta, eps=eps))
+            weight_decay=weight_decay, row_norm=row_norm, row_beta=row_beta, eps=eps, cautious=cautious))
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -98,11 +99,21 @@ class Muon(torch.optim.Optimizer):
                     target_norm = update.norm()
                     update = update / (second / (1 - group["row_beta"]**state["row_step"])).sqrt().clamp_min(group["eps"])
                     update *= target_norm / update.norm().clamp_min(group["eps"])
+                if group["cautious"]:
+                    mask = (update * g.reshape_as(update) > 0).to(update.dtype)
+                    mask *= mask.numel() / mask.sum().clamp_min(1)
+                    update = update * mask
                 m, n = update.shape
                 scale = 0.2 * math.sqrt(max(m, n)) if group["scale_mode"] == "moonlight" else math.sqrt(max(1.0, m / n))
                 p.mul_(1 - group["lr"] * group["weight_decay"])
                 p.add_(update.reshape(shape).to(p.dtype), alpha=-group["lr"] * scale)
         return loss
+
+
+class CautiousMuon(Muon):
+    """Mask polar momentum by gradient agreement, with exact active-count scaling."""
+    def __init__(self, params, **kwargs):
+        super().__init__(params, cautious=True, **kwargs)
 
 
 class CautiousAdamW(torch.optim.Optimizer):
@@ -200,8 +211,8 @@ class HyperballOptimizer(torch.optim.Optimizer):
 @torch.no_grad()
 def apply_qk_clip(model: nn.Module, max_logits_by_layer: dict[int, float], tau: float = 100.0) -> int:
     """Scale separate Q/K projection weights once per layer exceeding tau."""
-    if tau <= 0:
-        raise ValueError("tau must be positive")
+    if not math.isfinite(tau) or tau <= 0:
+        raise ValueError("tau must be finite and positive")
     layers = getattr(model, "layers", getattr(model, "blocks", None))
     if layers is None:
         return 0
@@ -215,14 +226,22 @@ def apply_qk_clip(model: nn.Module, max_logits_by_layer: dict[int, float], tau: 
         for module in layers[index].modules():
             for qname, kname in (("q_proj", "k_proj"), ("W_q", "W_k"), ("wq", "wk")):
                 q, k = getattr(module, qname, None), getattr(module, kname, None)
-                q, k = getattr(q, "weight", q), getattr(k, "weight", k)
-                if isinstance(q, Tensor) and isinstance(k, Tensor):
-                    pairs.append((q, k))
+                qw, kw = getattr(q, "weight", q), getattr(k, "weight", k)
+                if isinstance(qw, Tensor) and isinstance(kw, Tensor):
+                    targets = [qw, kw]
+                    for norm_name in ("q_norm", "k_norm"):
+                        norm_mod = getattr(module, norm_name, None)
+                        if norm_mod is not None and not isinstance(norm_mod, nn.Identity):
+                            nw = getattr(norm_mod, "weight", None)
+                            if not isinstance(nw, Tensor):
+                                raise ValueError("Cannot apply QK-clip to parameter-free normalized Q/K projections")
+                            targets.append(nw)
+                    pairs.append(tuple(targets))
                     break
         seen = set()
         factor = math.sqrt(tau / float(peak))
-        for q, k in pairs:
-            for weight in (q, k):
+        for targets in pairs:
+            for weight in targets:
                 if id(weight) not in seen:
                     weight.mul_(factor)
                     seen.add(id(weight))
@@ -367,6 +386,36 @@ def _adam_direction(g, state, group):
     m.lerp_(g, 1 - b1)
     v.lerp_(g.square(), 1 - b2)
     return (m / (1 - b1 ** state['step'])) / ((v / (1 - b2 ** state['step'])).sqrt() + group['eps'])
+
+
+class AdEMAMix(_ReferenceOptimizer):
+    """Fast bias-corrected EMA plus an uncorrected slow EMA and Adam variance.
+
+    T_alpha linearly warms the slow EMA contribution from zero to alpha.
+    The slow EMA deliberately has no bias correction.
+    """
+    def __init__(self, params, lr=1e-3, betas=(0.9, 0.999, 0.9999),
+                 alpha=5.0, T_alpha=0, eps=1e-8, weight_decay=0.01, beta3=None):
+        if len(betas) not in (2, 3):
+            raise ValueError("AdEMAMix expects two or three betas")
+        slow_beta = beta3 if beta3 is not None else (betas[2] if len(betas) == 3 else 0.9999)
+        if not 0 <= slow_beta < 1 or not math.isfinite(alpha) or alpha < 0 or T_alpha < 0:
+            raise ValueError("Invalid slow EMA or alpha schedule")
+        super().__init__(params, lr, weight_decay, betas=tuple(betas[:2]), beta3=slow_beta,
+                         alpha=alpha, T_alpha=T_alpha, eps=eps)
+
+    def _direction(self, g, state, group):
+        b1, b2 = group['betas']
+        fast = state.setdefault('exp_avg', torch.zeros_like(g))
+        slow = state.setdefault('exp_avg_slow', torch.zeros_like(g))
+        second = state.setdefault('exp_avg_sq', torch.zeros_like(g))
+        fast.lerp_(g, 1 - b1)
+        slow.lerp_(g, 1 - group['beta3'])
+        second.lerp_(g.square(), 1 - b2)
+        step = state['step']
+        alpha = group['alpha'] * min(1., step / max(1, group['T_alpha']))
+        return (fast / (1 - b1 ** step) + alpha * slow) / (
+            (second / (1 - b2 ** step)).sqrt() + group['eps'])
 
 
 class Lion(_ReferenceOptimizer):
@@ -696,11 +745,76 @@ class HybridOptimizer:
             optimizer.load_state_dict(state)
 
 
+class MuonClip(HybridOptimizer):
+    """Muon/AdamW facade applying QK clipping after every optimizer step.
+
+    Projection output norms provide conservative Cauchy-Schwarz logit bounds
+    for ordinary scaled dot-product attention. Callers with transformed Q/K
+    (for example learned QK normalization) should supply measured logit peaks
+    through ``step(max_logits_by_layer=...)``. Hooks are shared per model.
+    """
+    def __init__(self, optimizers, model, tau=100.0):
+        super().__init__(optimizers)
+        if not math.isfinite(tau) or tau <= 0:
+            raise ValueError("tau must be finite and positive")
+        self.model, self.tau = model, tau
+        if not hasattr(model, '_muon_clip_monitor'):
+            records = {}
+            layers = getattr(model, 'layers', getattr(model, 'blocks', []))
+            for index, layer in enumerate(layers):
+                for module in layer.modules():
+                    for qname, kname in (("q_proj", "k_proj"), ("W_q", "W_k"), ("wq", "wk")):
+                        q, k = getattr(module, qname, None), getattr(module, kname, None)
+                        if not isinstance(q, nn.Module) or not isinstance(k, nn.Module):
+                            continue
+                        key = (index, id(module))
+                        head_dim = getattr(module, 'head_dim', getattr(getattr(model, 'config', None), 'head_dim', 1))
+                        for kind, projection, norm_name in (("q", q, "q_norm"), ("k", k, "k_norm")):
+                            norm_mod = getattr(module, norm_name, None)
+                            hook_mod = norm_mod if (norm_mod is not None and not isinstance(norm_mod, nn.Identity)) else projection
+                            def capture(mod, args, output, key=key, kind=kind, head_dim=head_dim):
+                                if mod.training and isinstance(output, Tensor) and output.numel():
+                                    peak = float(output.detach().float().norm(dim=-1).amax())
+                                    if not math.isfinite(peak):
+                                        raise ValueError("Cannot bound nonfinite Q/K outputs")
+                                    row = records.setdefault(key, {"head_dim": head_dim})
+                                    row[kind] = max(row.get(kind, 0.), peak)
+                            hook_mod.register_forward_hook(capture)
+                        break
+            model._muon_clip_monitor = records
+        self._bounds = model._muon_clip_monitor
+
+    def step(self, closure=None, step_fraction=None, max_logits_by_layer=None):
+        loss = super().step(closure=closure, step_fraction=step_fraction)
+        peaks = {}
+        if max_logits_by_layer is None:
+            for (index, _), row in self._bounds.items():
+                if 'q' in row and 'k' in row:
+                    bound = row['q'] * row['k'] / math.sqrt(row['head_dim'])
+                    peaks[index] = max(peaks.get(index, 0.), bound)
+        else:
+            peaks = max_logits_by_layer
+        apply_qk_clip(self.model, peaks, self.tau)
+        self._bounds.clear()
+        return loss
+
+    def state_dict(self):
+        return {**super().state_dict(), "qk_clip_tau": self.tau}
+
+    def load_state_dict(self, state_dict):
+        tau = state_dict.get("qk_clip_tau", self.tau)
+        if not math.isfinite(tau) or tau <= 0:
+            raise ValueError("Invalid clipping threshold in checkpoint")
+        super().load_state_dict(state_dict)
+        self.tau = tau
+        self._bounds.clear()
+
+
 SUPPORTED_OPTIMIZERS = ("adamw", "muon_hybrid", "normuon_hybrid", "cautious_adamw", "hyperball_hybrid",
                  "soap_hybrid", "dion_hybrid", "mars_hybrid", "sso_hybrid",
                  "galore_hybrid", "lion", "schedule_free", "contra_soft_muon",
                  "transport_muon", "muonr_hybrid", "polar_adamw", "scion_hybrid",
-                 "echelon_hybrid", "adam_atan2")
+                 "echelon_hybrid", "adam_atan2", "muon_clip", "cautious_muon", "ademamix")
 
 
 def build_optimizer(model, name="muon_hybrid", lr=1e-3, weight_decay=0.01, group_mode="matrix", **kwargs):
@@ -733,6 +847,8 @@ def build_optimizer(model, name="muon_hybrid", lr=1e-3, weight_decay=0.01, group
         adam_groups.append({"params": remaining, "weight_decay": weight_decay, "role": "unclassified"})
     adam_keys = {"betas", "eps", "amsgrad", "foreach", "maximize", "capturable", "differentiable", "fused"}
     adam_kwargs = {k: v for k, v in kwargs.items() if k in adam_keys}
+    if name == "ademamix" and "betas" in adam_kwargs:
+        adam_kwargs["betas"] = tuple(adam_kwargs["betas"][:2])
     if name == "adamw":
         if matrix:
             adam_groups.append({"params": matrix, "weight_decay": weight_decay, "role": "matrix_muon"})
@@ -753,6 +869,9 @@ def build_optimizer(model, name="muon_hybrid", lr=1e-3, weight_decay=0.01, group
             selected = {k: v for k, v in kwargs.items() if k in allowed}
             decay = 0. if name in {"muonr_hybrid", "scion_hybrid"} else weight_decay
             optimizers.append(cls(matrix, lr=lr, weight_decay=decay, **selected))
+        elif name == "ademamix":
+            selected = {k: v for k, v in kwargs.items() if k in {"betas", "beta3", "alpha", "T_alpha", "eps"}}
+            optimizers.append(AdEMAMix(matrix, lr=lr, weight_decay=weight_decay, **selected))
         elif name == "cautious_adamw":
             selected = {k: v for k, v in kwargs.items() if k in {"betas", "eps", "cautious_weight_decay"}}
             optimizers.append(CautiousAdamW(matrix, lr=lr, weight_decay=weight_decay, **selected))
@@ -769,12 +888,15 @@ def build_optimizer(model, name="muon_hybrid", lr=1e-3, weight_decay=0.01, group
             optimizers.append(cls(matrix, lr=lr, weight_decay=0. if name == "sso_hybrid" else weight_decay, **selected))
         else:
             selected = {k: v for k, v in kwargs.items() if k in {"momentum", "nesterov", "ns_steps", "ns_mode", "scale_mode", "row_beta", "eps"}}
-            optimizers.append(Muon(matrix, lr=lr, weight_decay=weight_decay,
+            cls = CautiousMuon if name == "cautious_muon" else Muon
+            optimizers.append(cls(matrix, lr=lr, weight_decay=weight_decay,
                                    row_norm=name == "normuon_hybrid", **selected))
     if layout is not None:
         optimizers[0] = _GroupedMatrixOptimizer(optimizers[0], layout)
     if adam_groups:
         optimizers.append(torch.optim.AdamW(adam_groups, lr=lr, **adam_kwargs))
+    if name == "muon_clip":
+        return MuonClip(optimizers, model, tau=kwargs.get("tau", 100.0))
     return HybridOptimizer(optimizers)
 
 
@@ -911,20 +1033,22 @@ class MuonR(_ReferenceOptimizer):
                 if w.ndim != 2 or w.grad.is_sparse:
                     raise ValueError("MuonR requires dense matrices")
                 state = self.state[w]
-                m = state.setdefault('momentum_buffer', torch.zeros_like(w, dtype=torch.float32)).float()
-                m.lerp_(w.grad.float(), 1 - group['momentum'])
-                state['momentum_buffer'] = m
-                x = w.float()
-                left = m @ x.T - x @ m.T
-                right = m.T @ x - x.T @ m
-                # Exponentials of skew matrices are orthogonal; unlike a polar
-                # additive step these preserve EVERY singular value of W.
-                device = x.device
-                if device.type == 'mps':
-                    x, left, right = x.cpu(), left.cpu(), right.cpu()
-                ql = torch.matrix_exp(-group['lr'] * left)
-                qr = torch.matrix_exp(-group['lr'] * right)
-                w.copy_((ql @ x @ qr.T).to(device=device, dtype=w.dtype))
+                state["step"] = state.get("step", 0) + 1
+                with torch.autocast(device_type=w.device.type, enabled=False):
+                    m = state.setdefault('momentum_buffer', torch.zeros_like(w, dtype=torch.float32)).float()
+                    m.lerp_(w.grad.float(), 1 - group['momentum'])
+                    state['momentum_buffer'] = m
+                    x = w.float()
+                    left = m @ x.T - x @ m.T
+                    right = m.T @ x - x.T @ m
+                    # Exponentials of skew matrices are orthogonal; unlike a polar
+                    # additive step these preserve EVERY singular value of W.
+                    device = x.device
+                    if device.type == 'mps':
+                        x, left, right = x.cpu(), left.cpu(), right.cpu()
+                    ql = torch.matrix_exp(-group['lr'] * left)
+                    qr = torch.matrix_exp(-group['lr'] * right)
+                    w.copy_((ql @ x @ qr.T).to(device=device, dtype=w.dtype))
         return loss
 
 

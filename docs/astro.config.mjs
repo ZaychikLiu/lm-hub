@@ -59,6 +59,11 @@ export default defineConfig({
           'methods/zoo',
           'methods/sources',
           'methods/plugins',
+          'methods/linear-and-ssm',
+          'methods/sparse-and-kv',
+          'methods/looped-and-moe',
+          'methods/residual-and-memory',
+          'methods/optimizers-and-precision',
         ]),
         group('Experiments & Labs', '消融与实验', [
           'experiments/ablations',

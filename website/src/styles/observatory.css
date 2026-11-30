@@ -1708,3 +1708,25 @@ details.disclosure[open] summary::after {
     display: none;
   }
 }
+
+/* Compact workbench controls retain readable touch targets. */
+.workspace-navigation { padding-block: 8px; }
+.workspace-nav-inner { gap: 8px; }
+.tier-scope-bar { padding-block: 6px; }
+.workspace-filters { padding-block: 6px; gap: 6px; }
+select, input, textarea { color: var(--ink); background-color: var(--surface); border: 1px solid var(--line); border-radius: 8px; }
+select { max-width: 100%; padding: 6px 8px; }
+[data-theme='dark'] { color-scheme: dark; }
+[data-theme='light'] { color-scheme: light; }
+button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid var(--blue); outline-offset: 3px; }
+.command-launch { position: fixed; right: 20px; bottom: 18px; z-index: 40; background: var(--surface); box-shadow: var(--shadow-card); }
+.command-launch kbd { margin-left: 8px; color: var(--muted); }
+.command-results { margin-top: 12px; max-height: 50vh; overflow: auto; }
+.command-results .rail-item { overflow-wrap: anywhere; text-decoration: none; padding: 10px; }
+.compare-tray { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); z-index: 45; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; max-width: calc(100vw - 160px); padding: 12px; border: 1px solid var(--line); border-radius: 16px; background: var(--surface); box-shadow: var(--shadow-hover); }
+.compare-tray button { overflow-wrap: anywhere; }
+@media (max-width: 680px) { .compare-tray { bottom: 62px; max-width: calc(100vw - 24px); width: max-content; } .command-launch { bottom: 12px; right: 12px; } }
+.compare-modal { padding: 4px; }
+.compare-legend, .compare-pin-list { display: flex; flex-wrap: wrap; gap: 10px; margin-block: 10px; }
+.compare-legend span { overflow-wrap: anywhere; }
+:root { --emerald: var(--sage); }

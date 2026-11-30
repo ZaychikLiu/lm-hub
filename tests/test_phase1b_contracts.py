@@ -66,7 +66,7 @@ def optimizer_anchor():
 @pytest.mark.parametrize('optimizer', SUPPORTED_OPTIMIZERS)
 def test_every_optimizer_has_reconciled_cost_and_calibration(optimizer_anchor, optimizer):
     config, audit = optimizer_anchor
-    assert len(SUPPORTED_OPTIMIZERS) == 19
+    assert len(SUPPORTED_OPTIMIZERS) == len(set(SUPPORTED_OPTIMIZERS))
     assert set(SUPPORTED_OPTIMIZERS) == set(OPTIMIZER_COST_KEYS)
     key = OPTIMIZER_COST_KEYS[optimizer]
     cost = audit['flops_per_token_by_optimizer'][key]

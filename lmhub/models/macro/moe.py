@@ -50,8 +50,9 @@ class MoEFFN(nn.Module):
         self.top_k = config.moe_top_k
         if not 1 <= self.top_k <= self.num_experts:
             raise ValueError('moe_top_k must be in [1, moe_num_experts]')
-        if config.moe_balance not in ('aux_loss', 'aux_free', 'quantile', 'hash', 'mqb', 'expert_choice', 'zero_expert_top_p'):
+        if config.moe_balance not in ('aux_loss', 'aux_free', 'quantile', 'hash', 'mqb', 'expert_choice', 'zero_expert_top_p', 'relu_routing'):
             raise ValueError(f'Unknown MoE balancing mode: {config.moe_balance}')
+        config.validate()
         dim = config.moe_latent_dim if config.ffn == 'latent_moe' else config.d_model
         self.in_proj = nn.Linear(config.d_model, dim, bias=False) if dim != config.d_model else nn.Identity()
         self.out_proj = nn.Linear(dim, config.d_model, bias=False) if dim != config.d_model else nn.Identity()
@@ -78,6 +79,11 @@ class MoEFFN(nn.Module):
         if len(self.experts) != self.num_experts:
             raise ValueError("Shared expert pool has incorrect size")
         self.shared_experts = nn.ModuleList(DenseFFN(expert_config) for _ in range(config.moe_num_shared))
+        self.shared_gate = nn.Linear(config.d_model, 1, bias=False) if config.moe_shared_gate and config.moe_num_shared else None
+        if self.shared_gate is not None:
+            self.shared_gate.weight._lmhub_role = 'router'
+        if config.moe_balance == 'relu_routing':
+            self.register_buffer('sparsity_coef', torch.tensor(config.moe_aux_loss_coef, dtype=torch.float32))
         self.register_buffer('bias', torch.zeros(self.num_experts, dtype=torch.float32))
         self.register_buffer('load_counts', torch.zeros(self.num_experts, dtype=torch.float32))
         self.register_buffer('quantile_target', torch.zeros(self.num_experts, dtype=torch.float32))
@@ -108,7 +114,7 @@ class MoEFFN(nn.Module):
             logits = F.linear(flat.float(), router.weight.float())
             if self.step_offsets is not None:
                 logits = logits + self.step_offsets[slot].float()
-            scores = logits.softmax(-1) if c.moe_balance == 'aux_loss' else logits.sigmoid()
+            scores = F.relu(logits) if c.moe_balance == 'relu_routing' else (logits.softmax(-1) if c.moe_balance == 'aux_loss' else logits.sigmoid())
             selection_scores = scores + F.pad(bias.float(), (0, self.num_zero_experts))
             if c.moe_balance == 'mqb':
                 # Each sequence has its own history; neither future tokens nor
@@ -121,17 +127,29 @@ class MoEFFN(nn.Module):
                     lo = int(rank)
                     thresholds.append(ordered[..., lo, :].lerp(ordered[..., min(lo + 1, t), :], rank - lo))
                 selection_scores = scores - torch.stack(thresholds, -2).reshape_as(scores)
+            if c.moe_n_groups > 1:
+                # Group-limited routing; arXiv:2412.19437. Stable ties favor lower indices.
+                grouped = selection_scores.reshape(flat.shape[0], c.moe_n_groups, -1)
+                group_scores = grouped.sort(dim=-1, descending=True, stable=True).values[..., :2].sum(-1)
+                groups = group_scores.argsort(dim=-1, descending=True, stable=True)[..., :c.moe_topk_groups]
+                allowed = torch.zeros_like(group_scores, dtype=torch.bool).scatter(-1, groups, True)
+                allowed = allowed.unsqueeze(-1).expand_as(grouped).reshape_as(logits)
+                selection_scores = selection_scores.masked_fill(~allowed, -torch.inf)
             if c.moe_balance == 'hash':
                 if token_ids is None:
                     raise ValueError('Hash routing requires token_ids')
                 selected = (self.tid2eid[token_ids.reshape(-1)] + step).remainder(self.num_experts)
             else:
-                selected = selection_scores.topk(self.top_k, dim=-1).indices
+                selected = (selection_scores.argsort(dim=-1, descending=True, stable=True)[..., :self.top_k]
+                            if c.moe_n_groups > 1 else selection_scores.topk(self.top_k, dim=-1).indices)
             selected_scores = scores.gather(-1, selected)
             weights = selected_scores / selected_scores.sum(-1, keepdim=True).clamp_min(1e-9)
             dispatch = torch.zeros_like(scores).scatter(-1, selected, weights)
             assignments = torch.zeros_like(scores).scatter(-1, selected, 1.0)
-            if c.moe_balance == 'expert_choice':
+            if c.moe_balance == 'relu_routing':
+                dispatch = scores
+                assignments = (scores > 0).float()
+            elif c.moe_balance == 'expert_choice':
                 sequence = selection_scores.reshape(*x.shape[:-1], -1)
                 length = x.shape[-2]
                 if c.moe_expert_choice_causal:
@@ -161,12 +179,19 @@ class MoEFFN(nn.Module):
             self.last_dispatch = dispatch.detach()
             counts = assignments[:, :self.num_experts].sum(0)
             mean_load = counts.mean().clamp_min(1e-9)
+            active_fraction = counts.sum() / (denominator * self.num_experts)
+            ties = scores.sort(-1).values.diff(dim=-1) == 0
             self.last_telemetry = {
-                'moe_max_vio': ((counts.max() - mean_load) / mean_load).detach(),
+                'moe_max_vio': ((counts.max() - counts.mean()) / mean_load).detach(),
                 'moe_load_cv': (counts.std(unbiased=False) / mean_load).detach(),
                 'moe_dead_frac': (counts == 0).float().mean().detach(),
-                'moe_tie_ratio': (selection_scores.sort(-1).values.diff(dim=-1) == 0).float().mean().detach() if self.num_experts > 1 else logits.new_zeros(()),
+                'moe_tie_ratio': ((ties.float() * active).sum() / (denominator * ties.shape[-1])).detach() if self.num_experts > 1 else logits.new_zeros(()),
             }
+            if c.moe_balance in ('relu_routing', 'zero_expert_top_p', 'expert_choice'):
+                self.last_telemetry['moe_active_frac'] = active_fraction.detach()
+            if c.moe_balance in ('relu_routing', 'zero_expert_top_p'):
+                self.last_telemetry['moe_zero_token_frac'] = ((assignments[:, :self.num_experts].sum(-1) == 0).float() * active.squeeze(-1)).sum().detach() / denominator
+                self.last_telemetry['moe_zero_expert_frac'] = dispatch[:, self.num_experts:].sum().detach() / denominator
             if c.loop_mode != 'none':
                 probabilities = logits.softmax(-1)
                 entropy = (-(probabilities * probabilities.clamp_min(1e-20).log()).sum(-1, keepdim=True) * active).sum() / denominator
@@ -186,6 +211,14 @@ class MoEFFN(nn.Module):
                     self.last_telemetry['cross_loop_jaccard'] = logits.new_zeros(())
                 self._previous_assignments = chosen
             aux = logits.new_zeros(())
+            if c.moe_balance == 'relu_routing':
+                # Adaptive L1 penalty on unnormalized ReLU gates; arXiv:2412.14711.
+                aux = self.sparsity_coef.detach().clone() * (scores * active).sum() / denominator
+                if track_load:
+                    with torch.no_grad():
+                        direction = (active_fraction.detach() - self.top_k / self.num_experts).sign()
+                        self.sparsity_coef.mul_(torch.exp(c.moe_bias_lr * direction * (active.sum() > 0))).clamp_(1e-8, 1e3)
+                self.last_telemetry['moe_sparsity_coef'] = self.sparsity_coef.detach().clone()
             if c.moe_balance == 'aux_loss':
                 load_fraction = assignments.sum(0) / (denominator * self.top_k)
                 aux = c.moe_aux_loss_coef * self.num_experts * ((scores * active).sum(0) / denominator * load_fraction).sum()
@@ -221,6 +254,8 @@ class MoEFFN(nn.Module):
         for expert in self.shared_experts:
             shared, _ = expert(latent.reshape(*x.shape[:-1], -1))
             shared = shared.reshape_as(latent)
+            if self.shared_gate is not None:
+                shared = shared * self.shared_gate(flat).sigmoid().to(shared.dtype)
             combined = combined + shared
         return self.post_norm(self.out_proj(combined).reshape_as(x)), aux / self.aux_repeats
 

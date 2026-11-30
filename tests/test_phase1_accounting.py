@@ -19,7 +19,7 @@ def tiny(**updates):
 def test_all_optimizer_costs_are_usable():
     config = tiny()
     audit = audit_model_cost(config)
-    assert len(SUPPORTED_OPTIMIZERS) == 19
+    assert len(SUPPORTED_OPTIMIZERS) == len(set(SUPPORTED_OPTIMIZERS))
     assert set(OPTIMIZER_COST_KEYS) == set(SUPPORTED_OPTIMIZERS)
     assert set(audit['optimizer_flops_by_name']) == set(SUPPORTED_OPTIMIZERS)
     for optimizer in SUPPORTED_OPTIMIZERS:

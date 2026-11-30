@@ -20,6 +20,7 @@ class RelativeDistanceBias(nn.Module):
         self.rel_extent = config.option("rel_extent")
         self.query = nn.Linear(config.d_model, self.n_heads * self.d_rel, bias=False)
         self.table = nn.Parameter(torch.empty(self.d_rel, self.rel_extent))
+        self.table._lmhub_role = "embedding"
         nn.init.normal_(self.query.weight, std=config.option("rel_init_std"))
         nn.init.normal_(self.table, std=config.option("rel_init_std"))
 

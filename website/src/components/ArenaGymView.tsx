@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { docsUrl } from '../lib/routes';
 import type { ArenaCard, Lang, VerticalTracks } from '../lib/types';
 import { t } from '../lib/i18n';
 import { fmtCount, fmtFlops } from '../lib/math';
@@ -14,8 +15,8 @@ interface ArenaGymViewProps {
 const GYM_TOOLS = [
   {
     name: 'list_methods',
-    summaryEn: 'Enumerate 143 canonical presets + discovered external LMHUB_METHOD_PATHS plugins without importing plugin code.',
-    summaryZh: '列出全部 143 个规范预设与外部 LMHUB_METHOD_PATHS 插件，且发现阶段不执行任何插件代码。',
+    summaryEn: 'Enumerate canonical presets + discovered external LMHUB_METHOD_PATHS plugins without importing plugin code.',
+    summaryZh: '列出全部规范预设与外部 LMHUB_METHOD_PATHS 插件，且发现阶段不执行任何插件代码。',
     sample: '{"command":"list_methods"}',
   },
   {
@@ -26,8 +27,8 @@ const GYM_TOOLS = [
   },
   {
     name: 'calibrate_candidate',
-    summaryEn: 'Adjust width / d_ff to match the protocol anchor within 1% preflight FLOPs error across all 19 optimizers.',
-    summaryZh: '在全部 19 种优化器核算下校准模型宽度/d_ff，使预检 FLOPs 偏差控制在 1% 以内。',
+    summaryEn: 'Adjust width / d_ff to match the protocol anchor within 1% preflight FLOPs error across supported optimizers.',
+    summaryZh: '在支持的优化器核算下校准模型宽度/d_ff，使预检 FLOPs 偏差控制在 1% 以内。',
     sample: '{"command":"calibrate_candidate","preset":"kda","optimizer":"muon_hybrid"}',
   },
   {
@@ -48,7 +49,7 @@ const GYM_TOOLS = [
     summaryZh: '查询当前 BudgetLedger 剩余可用算力 FLOPs 与最大运行次数配额。',
     sample: '{"command":"get_budget"}',
   },
-];
+] as const;
 
 const PRINCIPLES = [
   ['01', 'One training contract', '一视同仁的训练契约', 'Identical dataset revision, tokenizer, seed, and ±1%/±2% compute admission for humans and agents.', '人类研究者与 Coding Agent 共用同一数据版本、词表、种子与 ±1%/±2% 算力准入红线。'],
@@ -71,7 +72,7 @@ export const ArenaGymView: React.FC<ArenaGymViewProps> = ({
   onSelectCard,
   onOpenDrawer,
 }) => {
-  const [selectedTool, setSelectedTool] = useState(GYM_TOOLS[3].name);
+  const [selectedTool, setSelectedTool] = useState<string>(GYM_TOOLS[3].name);
   const activeTool = GYM_TOOLS.find((g) => g.name === selectedTool) ?? GYM_TOOLS[0];
   const gymDemo = verticalTracks.gym_demo;
   const beforeFlops = Number((gymDemo.budget_before as Record<string, unknown>)?.total_flops ?? 1e12);
@@ -91,7 +92,7 @@ export const ArenaGymView: React.FC<ArenaGymViewProps> = ({
         </div>
         <a
           className="btn-secondary"
-          href="./docs/arena/overview/"
+          href={docsUrl(lang, "arena/overview")}
         >
           {t(lang, 'ctaDocs')}
         </a>
@@ -171,7 +172,7 @@ export const ArenaGymView: React.FC<ArenaGymViewProps> = ({
 
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <span style={{ fontSize: 12, color: 'var(--muted)' }}>
-                  verification: <span className="mono">{card.verification}</span>
+                  {lang === 'zh' ? '验证：' : 'verification:'} <span className="mono">{card.verification}</span>
                 </span>
                 <button
                   type="button"
@@ -198,7 +199,7 @@ export const ArenaGymView: React.FC<ArenaGymViewProps> = ({
               <div key={code} className="kv-item" style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
                 <span className="status-badge info" style={{ minWidth: 36, justifyContent: 'center' }}>{code}</span>
                 <div>
-                  <strong style={{ marginTop: 0, fontSize: 13 }}>{en}</strong>
+                  <strong style={{ marginTop: 0, fontSize: 13 }}>{lang === 'zh' ? ({ L0: '无人工介入', L1: '任务设定', L2: '引导迭代', L3: '直接实现' }[code]) : en}</strong>
                   <div style={{ fontSize: 12, color: 'var(--muted)' }}>
                     {lang === 'zh' ? zh : cards[0]?.humanInvolvementLevels?.[code] ?? en}
                   </div>
@@ -239,8 +240,8 @@ export const ArenaGymView: React.FC<ArenaGymViewProps> = ({
 
           <div style={{ marginTop: 12 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: 'var(--muted)', marginBottom: 4 }}>
-              <span>BudgetLedger smoke trace</span>
-              <span className="mono">{usedPct.toFixed(4)}% consumed ({gymDemo.status})</span>
+              <span>{lang === 'zh' ? 'BudgetLedger 冒烟记录' : 'BudgetLedger smoke trace'}</span>
+              <span className="mono">{usedPct.toFixed(4)}% {lang === 'zh' ? '已消耗' : 'consumed'} ({gymDemo.status})</span>
             </div>
             <div style={{ width: '100%', height: 8, borderRadius: 999, background: 'var(--surface-subtle)', overflow: 'hidden' }}>
               <div style={{ width: `${Math.max(3, usedPct)}%`, height: '100%', background: 'var(--sage)' }} />

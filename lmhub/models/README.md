@@ -12,6 +12,14 @@
   - `sparse.py`: Structural sparse selection mechanisms (`dsa`, `nsa`, `moba`, `qsa`, `seer`, `cobs`, `indexcache`, `hysparse2`).
 - `macro/`:
   - `residual.py`: `PreNorm`, `PeriNorm`, `AttnRes`, `Block AttnRes`, `HC`, `mHC`, `mHC-lite`, `go-mHC`, `xHC`, `MHAR`, `MSAR`, `SimpleHC`, `Canon-A/B/C/D`, `Smear`, and `Backout`.
-  - `moe.py`: `DenseFFN` (`swiglu`, `conv_swiglu`, `relu2`, `gated_silu`), MoE routing (`aux_free`, `quantile`, `causal_mqb`, `hash`, `zero_top_p`, `shared_pool`, `latent_moe`).
+  - `moe.py`: `DenseFFN` (`swiglu`, `conv_swiglu`, `relu2`), MoE routing (`aux_free`, `quantile`, `causal_mqb`, `hash`, `zero_top_p`, `shared_pool`, `latent_moe`).
   - `looped.py` & `memory.py`: `PRC`, `Ouro`, `DeepLoop`, `UT-ACT`, `Circle`, `Fixed Recursive` / `URM`, `DEQ`, plus `Engram`, `PLE`, `XGram`, `PKM`, `Cartridge`, `MemoryAttn`.
-- `registry.py` & `plugins.py`: 129 audited preset descriptors (`PRESETS`, `PRESET_META`) and manifest-driven plugin loader (`HOOKS`).
+- `registry.py` & `plugins.py`: Canonical preset descriptors (`PRESETS`, `PRESET_META`) and manifest-driven plugin loader (`HOOKS`).
+
+## Version 0.3 Architecture Extensions
+
+`mixers/hybrid.py` dispatches Hymba and tensor-product attention alongside the existing mixer families. DeltaFormer has a reference recurrence in `mixers/linear.py`; tensor-product attention is implemented in `mixers/attention.py`. `macro/residual.py` supplies DenseFormer depth mixing and LAuReL residual transforms, while `macro/moe.py` includes ReLU routing. Presets remain compositions of the five axes and orthogonal depth, memory and precision controls.
+
+The supported top-level FFN values are `swiglu`, `conv_swiglu`, `relu2`, `moe`, and `latent_moe`. Router selection belongs to `moe_balance`, separately from the FFN type. Check `config.py` for accepted configuration values and `registry.py` for the current preset inventory.
+
+Reference implementations and deterministic diagnostics establish local behavior. They do not establish large-scale pretraining quality or measured accelerator throughput.

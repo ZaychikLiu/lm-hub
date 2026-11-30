@@ -174,6 +174,16 @@ def _cpu_state(value):
 
 
 def train(args):
+    """Run training and restore the caller's deterministic algorithm setting."""
+    was_deterministic = torch.are_deterministic_algorithms_enabled()
+    was_warn_only = torch.is_deterministic_algorithms_warn_only_enabled()
+    try:
+        return _train(args)
+    finally:
+        torch.use_deterministic_algorithms(was_deterministic, warn_only=was_warn_only)
+
+
+def _train(args):
     from lmhub.models.config import LMConfig
     from lmhub.models.registry import get_preset, build_model
     from lmhub.protocol.compute import audit_model_cost

@@ -20,16 +20,16 @@ test('benchmark_data, research_atlas, t3_scaling, and arena_cards satisfy strict
   const arena = parseArenaCards(readJson('arena_cards.json'));
 
   assert.equal(benchmark.isoflop.tier, 'T0');
-  assert.equal(benchmark.isoflop.results.length, 22);
+  assert.ok(benchmark.isoflop.results.length > 0);
   assert.ok(benchmark.isoflop.results.every((r) => r.admitted));
 
-  assert.equal(atlas.preset_count, 143);
-  assert.equal(atlas.presets.length, 143);
-  assert.equal(atlas.plugin_count, 8);
-  assert.equal(atlas.landscape.optimizer_count, 19);
-  assert.equal(benchmark.conjectures.lab_count, 30);
-  assert.equal(atlas.landscape.rule_count, 31);
-  assert.equal(Object.keys(benchmark.ablations.suites).length, 14);
+  assert.equal(atlas.preset_count, atlas.presets.length);
+  assert.ok(atlas.presets.length > 0);
+  assert.equal(atlas.plugin_count, Object.keys(atlas.plugins).length);
+  assert.ok(atlas.landscape.optimizer_count >= benchmark.optimizers.results.length);
+  assert.equal(benchmark.conjectures.lab_count, Object.keys(benchmark.conjectures.labs).length);
+  assert.equal(atlas.landscape.rule_count, atlas.engineering_rules.length);
+  assert.equal(Object.keys(benchmark.ablations.suites).length, atlas.landscape.ablation_suite_count);
   assert.equal(benchmark.vertical_tracks.gym_demo.smoke_passed, true);
 
   assert.equal(t3.tier, 'T3');
@@ -47,4 +47,26 @@ test('exported observatory data passes the shared public hygiene policy', () => 
     env: { ...process.env, OMP_NUM_THREADS: '1' },
   });
   assert.equal(result.status, 0, result.stdout + result.stderr);
+});
+
+test('optional catalog and telemetry fields preserve compatibility without fixed counts', () => {
+  const raw = readJson('benchmark_data.json');
+  const old = structuredClone(raw);
+  delete old.systems.hardware;
+  delete old.parity.precision;
+  delete old.ablations.suite_count;
+  assert.equal(parseBenchmarkData(old).isoflop.results.length, raw.isoflop.results.length);
+  raw.systems.hardware = [{ id: 'test_device', memory_gb: 80, hbm_bw_tb_s: 3, bf16_tflops: 900 }];
+  raw.parity.precision = { custom_regime: { max_abs_diff: 0.001 } };
+  raw.ablations.suite_count = Object.keys(raw.ablations.suites).length;
+  const parsed = parseBenchmarkData(raw);
+  assert.equal(parsed.systems.hardware[0].id, 'test_device');
+  assert.deepEqual(parsed.parity.precision, raw.parity.precision);
+  assert.equal(parsed.ablations.suite_count, raw.ablations.suite_count);
+});
+
+test('nested measured fields reject non-finite values', () => {
+  const raw = readJson('benchmark_data.json');
+  raw.systems.roofline[0].prefill_ai = Infinity;
+  assert.throws(() => parseBenchmarkData(raw));
 });

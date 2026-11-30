@@ -1,0 +1,115 @@
+---
+title: Optimizers, Precision & Training Objectives
+description: Optimizers, Precision & Training Objectives reference mechanisms, interfaces, and evidence boundaries.
+---
+
+Optimizer, precision, and training objective are orthogonal to architecture. A mechanism comparison must record all three. The public interfaces live in `lmhub/optim/optimizers.py`, `optim/precision.py`, `rl/algorithms.py`, and `dlm/diffusion.py`. [Compare optimizers](https://zaychikliu.github.io/lm-hub/#ablations?suite=optimizer_comparison).
+
+## The 22 optimizer choices
+
+`build_optimizer(model, name, lr, weight_decay, group_mode)` dispatches the following `SUPPORTED_OPTIMIZERS`. Names describe local implementations and hybrid compositions, not a claim that every original training recipe has been reproduced.
+
+| Family | Registered choices |
+|---|---|
+| Adaptive and sign | `adamw`, `cautious_adamw`, `ademamix`, `lion`, `schedule_free`, `adam_atan2` |
+| Polar and matrix | `muon_hybrid`, `normuon_hybrid`, `cautious_muon`, `muon_clip`, `contra_soft_muon`, `transport_muon`, `muonr_hybrid`, `polar_adamw` |
+| Preconditioned and low-rank | `soap_hybrid`, `dion_hybrid`, `mars_hybrid`, `sso_hybrid`, `galore_hybrid` |
+| Constrained and spectral | `hyperball_hybrid`, `scion_hybrid`, `echelon_hybrid` |
+
+```text
+Adam direction: m̂_t / (sqrt(v̂_t) + ε)
+Polar direction: U Vᵀ, where momentum M = U Σ Vᵀ
+Low-rank direction: project gradient → update reduced state → lift
+```
+
+Muon uses an iterative matrix map; reference alternatives may use SVD or eigendecomposition. Their compute and state costs differ. A small CPU run does not establish accelerator efficiency. Original-paper equivalence for every optimizer is not independently verified here; source docstrings state approximation boundaries, including retracted updates that differ from a paper's tangent solver.
+
+
+CautiousMuon applies the [cautious-optimizer rule](https://arxiv.org/abs/2411.16085) to the computed matrix update `u`: retain coordinates where `u ⊙ g > 0`, then divide the mask by its mean (with a zero-count guard). This is a local composition with Muon, not a paper titled CautiousMuon.
+
+```text
+mask = 1[u ⊙ g > 0];  u_cautious = u ⊙ mask / max(mean(mask), 1/N)
+AdEMAMix: u = (m_fast/(1−β1^t) + α_t m_slow) / (sqrt(v/(1−β2^t)) + ε)
+α_t = α min(1, t/max(1,T_alpha))
+```
+
+[AdEMAMix](https://arxiv.org/abs/2409.03137) mixes fast and slow gradient EMAs; local slow momentum deliberately has no bias correction. The supplied identifier [2409.03141](https://arxiv.org/abs/2409.03141) concerns intrusion detection and is not the AdEMAMix paper.
+
+Local `MuonClip` runs the hybrid optimizer, then rescales Q/K projections when measured or conservatively bounded attention logits exceed a threshold. Projection-norm products give a Cauchy–Schwarz logit bound; transformed Q/K require measured peaks. The supplied [2605.26459](https://arxiv.org/abs/2605.26459) is **MuCon**, which instead clips singular values, `U diag(min(σ_i,τ)) Vᵀ`. Its spectral clipping operator must not be attributed to this local QK-clipping facade.
+
+## Role protection before matrix grouping
+
+The builder assigns `embedding`, `lm_head`, `router`, `norm_1d`, `gate_1d`, and `memory_no_wd` to protected AdamW groups. No-decay roles take priority; tied parameters are deduplicated by identity. Unclassified parameters remain on AdamW. A two-dimensional tensor is therefore not automatically eligible for a matrix optimizer.
+
+Only eligible `matrix_muon` weights enter headwise or joint grouping. Group wrappers synchronize real weights with serialized grouped state. Verify parameter coverage, disjoint groups, tied-weight identity, and state-dict round trips before attributing a loss difference to the update rule. Optimizer comparisons use fixed architecture and token counts; update FLOPs should be disclosed separately.
+
+
+`ModularLM.parameter_groups_by_role()` checks explicit `_lmhub_role` tags before names and shapes. For Inkling, the relative-position `nn.Embedding` is protected as `embedding`; its ordinary query projection remains matrix-eligible. The two-dimensional `log_linear.scale_logits` is explicitly tagged `gate_1d`, so shape-based classification would be wrong. Decay/beta/indexer/halting projections and output gates match protected routing rules; other scalar or vector gates fall back to `gate_1d`.
+
+## Precision is a numerical experiment
+
+`optim/precision.py` implements quantize/dequantize simulations with FP32 format arithmetic. E4M3 models finite FP8 values; E2M1 models FP4 levels; four-over-six uses block-32 compute with optional E3M2 master rounding. These functions are not hardware low-precision kernels.
+
+```text
+stochastic lattice rounding:
+z = x / scale;  Q(x) = scale × (floor(z) + Bernoulli(z − floor(z)))
+E[Q(x)] = x       (positive scale, before clipping)
+RHT(x) = H D x;   inverse(y) = D H y
+```
+
+The randomized Hadamard transform uses deterministic signs and power-of-two padding. Keep the padded dimension until inversion; early truncation destroys orthogonality. `apply_2_4_sparsity` keeps two magnitudes per group of four and rejects incomplete groups. It validates a structured mask, not a hardware speedup. Compare quantization error, clipping, gradient behavior and end-to-end loss separately from storage estimates.
+
+
+| Simulation | Scale and distortion mechanism |
+|---|---|
+| `fp8_tensor` / `fp8_block` | E4M3 with tensor-wide / 128-element scales; large outliers coarsen smaller values |
+| MXFP8 (`mxfp8`) | E4M3, blocks of 32, power-of-two scales; scale rounding adds error |
+| MXFP4 + RHT (`mxfp4_rht`) | E2M1, blocks of 32, power-of-two scales after RHT; inverse transform spreads quantization error |
+| NVFP4 (`nvfp4`) | E2M1, blocks of 16, E4M3 block scales plus a tensor scale; both values and scales are quantized |
+
+`measure_precision_distortion` quantizes eligible Linear inputs/weights without modifying parameters and reports logit parity metrics. Norms, routers, output heads and recurrent gates remain FP32 islands. Compare `||logits_q−logits_fp32||`, maximum error and distributional drift; nominal bit width alone does not order distortion across different activation distributions.
+
+## Twelve RLVR objective references
+
+`rl/algorithms.py` provides GRPO, DAPO, REINFORCE++, RLOO, MaxRL pass-at-k, GSPO, Dr. GRPO, GMPO, CISPO, SAPO, REINFORCE-zero, and VIMCO objective functions. Log probabilities usually have shape `(..., G, T)`, rewards `(..., G)`, and masks match log probabilities. VIMCO takes log weights and sampled log probabilities, so it is not interchangeable with every outcome-reward function.
+
+```text
+A_i = (r_i − mean(r)) / max(std(r), ε)
+ρ_it = exp(log π_current − log π_rollout)
+L_clip = −mean_mask min(ρ A, clip(ρ, 1−ε_low, 1+ε_high) A)
+```
+
+This describes a clipped group-relative core, not all twelve losses. GRPO averages equally over responses; DAPO uses global valid-token averaging and asymmetric clipping. Old/reference policy quantities and advantages are detached. Validate unequal response lengths, all-masked groups, zero reward variance and extreme log ratios. These are portable objective references, not evidence of a distributed rollout system or large-scale reasoning gains. Exact bibliographic matching for all twelve variants remains outside this page's verified citations.
+
+
+Local Dr. GRPO removes reward-standard-deviation whitening and uses one fixed completion capacity `T_max` for every response. Ignoring the optional KL and correction terms, its loss is:
+
+```text
+A_i = r_i − mean_j(r_j)
+L_Dr = −Σ_(i,t) mask_it min(ρ_it A_i, clip(ρ_it,1−ε,1+ε) A_i) / (G T_max)
+```
+
+[2607.00152](https://arxiv.org/abs/2607.00152) is a later analysis comparing GRPO, Dr. GRPO and DAPO, not the original Dr. GRPO proposal. Local [GMPO](https://arxiv.org/abs/2507.20673) instead clips token log-ratios pessimistically before geometric aggregation:
+
+```text
+l_it = log π_current − log π_old; c_it = clip(l_it,−ε,+ε)
+p_it = min(l_it,c_it) if A_i >= 0 else max(l_it,c_it)
+r_i = exp(Σ_t mask_it p_it / max(1,T_i))
+L_GMPO = −mean_valid-responses(A_i r_i)
+```
+
+Its ratio bounds are `[exp(−ε), exp(ε)]`. This differs from clipping a response's geometric mean after aggregation, as GSPO does.
+
+## Diffusion and dual-cache semantics
+
+`MaskedDiffusionLM` corrupts tokens and predicts masked content; `BlockDiffusionLM` uses a block-causal structure. Bidirectional denoising and autoregressive next-token training have different conditioning and likelihood accounting. Multi-epoch synthetic comparisons cannot be read as pretraining scaling results.
+
+[Fast-dLLM](https://arxiv.org/abs/2505.22618) motivates selective cache reuse. Local `FastDLLMDualCache` works at the projected-QKV attention interface. Call `refresh(k, v)` with full `[B,Hkv,T,D]` tensors, then `cached_step(q, active_k, active_v, start=...)` for a contiguous active region. Positions and rotary phases must already be applied; use one cache per attention layer and refresh after shape or model changes.
+
+`mode='prefix'` reads the prefix and active region; `mode='dual'` also reads the cached suffix. Reusing outside-region KV after bidirectional hidden states change is approximate. Equality against the same cached tensors does not imply equality against freshly computed full KV. `parity_check` measures the latter drift and can fail; `analytical_step_cost` reports operation counts, not measured speedups.
+
+## Reporting requirements
+
+Record architecture, optimizer role map, learning rate, decay, precision simulation, objective reduction, tokens, and random seed. Equivalent FP32 paths require `max_abs_diff < 1e-4`; approximations require their own error and quality reports. Keep T0 synthetic diagnostics, shard pretraining, analytical systems estimates, and planned T3 scaling results explicitly separate.
+
+A useful normalized distortion statistic is `NMSE = sum((Q(x)−x)^2) / max(sum(x^2), ε)`; separately count saturation at the finite format limits. MX formats share a power-of-two block scale, while NVFP4 here quantizes block scales through E4M3 plus a tensor scale. These simulations characterize numerical error; they do not measure accelerator packing, throughput, or energy.

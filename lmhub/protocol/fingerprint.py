@@ -3,10 +3,17 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+from functools import lru_cache
 from pathlib import Path
 
 
 class _StripDocstrings(ast.NodeTransformer):
+    def visit(self, node):
+        node = super().visit(node)
+        if getattr(node, "type_params", None) == []:
+            node._fields = tuple(field for field in node._fields if field != "type_params")
+        return node
+
     def _strip(self, node):
         self.generic_visit(node)
         if node.body and isinstance(node.body[0], ast.Expr):
@@ -21,12 +28,30 @@ class _StripDocstrings(ast.NodeTransformer):
     visit_AsyncFunctionDef = _strip
 
 
+@lru_cache(maxsize=512)
+def _source_metadata(filename: str, mtime_ns: int, size: int) -> tuple[str, frozenset[str]]:
+    """Share one parse between portable source hashing and dependency discovery."""
+    tree = ast.parse(Path(filename).read_text(encoding="utf-8"))
+    imports = frozenset(
+        alias.asname or (alias.name.split('.')[0] if isinstance(node, ast.Import) else alias.name)
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.Import, ast.ImportFrom)) for alias in node.names
+    )
+    normalized = ast.dump(_StripDocstrings().visit(tree), annotate_fields=True, include_attributes=False)
+    return normalized, imports
+
+
+def _file_metadata(path: str | Path) -> tuple[str, frozenset[str]]:
+    path = Path(path)
+    stat = path.stat()
+    return _source_metadata(str(path), stat.st_mtime_ns, stat.st_size)
+
+
 def ast_source_hash(paths: list[str | Path]) -> str:
     """Hash an order-independent source set without including host filenames."""
     trees = []
     for path in paths:
-        tree = _StripDocstrings().visit(ast.parse(Path(path).read_text(encoding="utf-8")))
-        trees.append(ast.dump(tree, annotate_fields=True, include_attributes=False))
+        trees.append(_file_metadata(path)[0])
     return hashlib.sha256(json.dumps(sorted(trees), separators=(",", ":")).encode()).hexdigest()
 
 
@@ -100,11 +125,7 @@ def method_source_fingerprint(config) -> str:
             paths.add(path)
         # Import machinery attaches loaded children to package namespaces. Those
         # implicit attributes are not source dependencies of the parent package.
-        imports = {
-            alias.asname or (alias.name.split('.')[0] if isinstance(node, ast.Import) else alias.name)
-            for node in ast.walk(ast.parse(path.read_text(encoding='utf-8')))
-            if isinstance(node, (ast.Import, ast.ImportFrom)) for alias in node.names
-        }
+        imports = _file_metadata(path)[1]
         for binding, value in vars(module).items():
             if isinstance(value, types.ModuleType) and binding not in imports:
                 continue

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import React, { useEffect, useMemo, useRef, useState, useSyncExternalStore, lazy, Suspense } from 'react';
 import type {
   ArenaCard,
   BenchmarkData,
@@ -21,43 +21,18 @@ import { FAMILY_ORDER, toneForFamily } from './lib/palette';
 import { Constellation } from './components/Constellation';
 import { ResultsWorkbench } from './components/ResultsWorkbench';
 import { LeaderboardView } from './components/LeaderboardView';
-import { AblationsView } from './components/AblationsView';
-import { ArenaGymView } from './components/ArenaGymView';
-import { ScalingSystemsView } from './components/ScalingSystemsView';
-import { ModelAtlasView } from './components/ModelAtlasView';
-import {
-  DisclosureModal,
-  ExperimentModal,
-  ModelDrawer,
-  ProtocolModal,
-} from './components/Modals';
-
-const VALID_TABS = new Set<TabId>([
-  'results',
-  'leaderboard',
-  'ablations',
-  'arena',
-  'scaling',
-  'atlas',
-]);
-
-interface ParsedHash {
-  tab: TabId;
-  params: URLSearchParams;
-}
-
-function readHash(): ParsedHash {
-  const raw = window.location.hash.replace(/^#/, '');
-  const [tabPart, queryPart = ''] = raw.split('?');
-  const cand = tabPart.toLowerCase();
-  const alias = cand === 'contribute' ? 'atlas' : cand;
-  const tab = VALID_TABS.has(alias as TabId) ? (alias as TabId) : 'results';
-  const params = new URLSearchParams(queryPart);
-  if (cand === 'contribute' && !params.has('section')) {
-    params.set('section', 'contribute');
-  }
-  return { tab, params };
-}
+import { parseHash, docsUrl, compareNames } from './lib/routes';
+import { CompareTray } from './components/CompareTray';
+import { CommandPalette } from './components/CommandPalette';
+const AblationsView = lazy(() => import('./components/AblationsView').then(m => ({ default: m.AblationsView })));
+const ArenaGymView = lazy(() => import('./components/ArenaGymView').then(m => ({ default: m.ArenaGymView })));
+const ScalingSystemsView = lazy(() => import('./components/ScalingSystemsView').then(m => ({ default: m.ScalingSystemsView })));
+const ModelAtlasView = lazy(() => import('./components/ModelAtlasView').then(m => ({ default: m.ModelAtlasView })));
+const ModelDrawer = lazy(() => import('./components/Modals').then(m => ({ default: m.ModelDrawer })));
+const ExperimentModal = lazy(() => import('./components/Modals').then(m => ({ default: m.ExperimentModal })));
+const ProtocolModal = lazy(() => import('./components/Modals').then(m => ({ default: m.ProtocolModal })));
+const DisclosureModal = lazy(() => import('./components/Modals').then(m => ({ default: m.DisclosureModal })));
+const CompareModal = lazy(() => import('./components/CompareModal').then(m => ({ default: m.CompareModal })));
 
 function subscribeHash(cb: () => void) {
   window.addEventListener('hashchange', cb);
@@ -74,7 +49,7 @@ export const App: React.FC = () => {
     () => window.location.hash,
     () => '#results',
   );
-  const { tab, params: hashParams } = useMemo(() => readHash(), [hashStr]);
+  const { tab, params: hashParams } = useMemo(() => parseHash(hashStr), [hashStr]);
 
   const [lang, setLang] = useState<Lang>(() => {
     const saved = window.localStorage.getItem('lmhub_lang');
@@ -82,7 +57,7 @@ export const App: React.FC = () => {
   });
   const [theme, setTheme] = useState<Theme>(() => {
     const saved = window.localStorage.getItem('lmhub_theme');
-    return saved === 'dark' ? 'dark' : 'light';
+    return saved === 'dark' || (!saved && window.matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light';
   });
   const [family, setFamily] = useState<string>('all');
 
@@ -97,6 +72,20 @@ export const App: React.FC = () => {
   const [selectedCard, setSelectedCard] = useState<ArenaCard | null>(null);
   const [protocolOpen, setProtocolOpen] = useState(false);
   const [composerPreset, setComposerPreset] = useState<PresetRecord | null>(null);
+
+  const [pinned, setPinned] = useState<string[]>([]);
+  const [compareOpen, setCompareOpen] = useState(false);
+  const pinPreset = (name: string) => setPinned(current => current.includes(name) || current.length >= 3 ? current : [...current, name]);
+  useEffect(() => {
+    if (!atlas) return;
+    const name = hashParams.get('preset');
+    if (tab === 'atlas') setDrawerPreset(name ? atlas.presets.find(p => p.name === name) ?? null : null);
+    const compare = hashParams.get('compare');
+    if (compare) {
+      const names = compareNames(compare).filter(name => atlas.presets.some(p => p.name === name));
+      setPinned(names); setCompareOpen(names.length >= 2);
+    }
+  }, [hashStr, atlas, hashParams, tab]);
 
   const tabsRef = useRef<HTMLDivElement>(null);
 
@@ -204,22 +193,22 @@ export const App: React.FC = () => {
       const suiteCount = Array.isArray(benchmark.ablations?.suites)
         ? benchmark.ablations.suites.length
         : Object.keys(benchmark.ablations?.suites ?? {}).length;
-      return `${suiteCount} suites · ${benchmark.conjectures.lab_count} labs`;
+      return `${benchmark.ablations.suite_count ?? suiteCount} ${lang === 'zh' ? '套实验' : 'suites'} · ${benchmark.conjectures.lab_count} ${lang === 'zh' ? '验证实验' : 'labs'}`;
     }
     if (tab === 'arena') {
-      return `${arenaCards.length} entries · 6 MCP tools`;
+      return `${arenaCards.length} ${lang === 'zh' ? '项记录' : 'entries'}`;
     }
     if (tab === 'scaling') {
-      return `16 T3 open cells · ${benchmark.systems.roofline.length ? '10 GPUs' : ''}`;
+      return `${t3?.cells.length ?? 0} T3 · ${benchmark.systems.hardware?.length ?? new Set(benchmark.systems.roofline.map(r => r.hw_id)).size} ${lang === 'zh' ? '加速器' : 'accelerators'}`;
     }
     const n =
       family === 'all'
         ? runs.length
         : runs.filter((r) => (presetMap.get(r.preset)?.family ?? 'others') === family).length;
     return `${t(lang, 'showingCount')} ${n} ${t(lang, 'ofTotal')} ${runs.length} ${t(lang, 'runsWord')}`;
-  }, [benchmark, atlas, tab, family, runs, presetMap, lang, arenaCards.length]);
+  }, [benchmark, atlas, tab, family, runs, presetMap, lang, arenaCards.length, t3]);
 
-  const docsHref = lang === 'zh' ? './docs/zh-cn/' : './docs/';
+  const docsHref = docsUrl(lang);
 
   return (
     <div className="dream-sky">
@@ -305,11 +294,11 @@ export const App: React.FC = () => {
                         <span>{t(lang, 'statPlugins')}</span>
                       </div>
                       <div className="hero-stat">
-                        <strong>{atlas.landscape.ablation_suite_count}</strong>
+                        <strong>{benchmark.ablations.suite_count ?? Object.keys(benchmark.ablations.suites).length}</strong>
                         <span>{t(lang, 'statAblations')}</span>
                       </div>
                       <div className="hero-stat">
-                        <strong>{atlas.landscape.conjecture_lab_count}</strong>
+                        <strong>{benchmark.conjectures.lab_count}</strong>
                         <span>{t(lang, 'statLabs')}</span>
                       </div>
                     </div>
@@ -338,9 +327,11 @@ export const App: React.FC = () => {
                   <Constellation
                     runs={runs}
                     presets={presetMap}
+                    activeFamily={family}
                     lang={lang}
                     theme={theme}
                     onSelectPreset={openDrawerByName}
+                    onPinPreset={pinPreset}
                   />
                 </section>
               )}
@@ -425,14 +416,18 @@ export const App: React.FC = () => {
                 )}
               </nav>
 
+              <Suspense fallback={<div className="card" role="status">{lang === 'zh' ? '正在加载工作区…' : 'Loading workspace…'}</div>}>
               <div id={`panel-${tab}`} role="tabpanel" aria-labelledby={`tab-${tab}`}>
                 {tab === 'results' && (
                   <ResultsWorkbench
                     runs={runs}
+                    onPinPreset={pinPreset}
                     baseline={baseline}
                     presets={presetMap}
                     optimizers={benchmark.optimizers?.results ?? []}
                     parity={benchmark.parity?.results ?? []}
+                    precision={benchmark.parity.precision}
+                    precisionScope={benchmark.parity.precision_scope}
                     activeFamily={family}
                     costScope={benchmark.isoflop?.cost_scope}
                     initialRunId={hashParams.get('run')}
@@ -453,13 +448,15 @@ export const App: React.FC = () => {
                     theme={theme}
                     onSelectRun={setSelectedRun}
                     onOpenDrawer={openDrawerByName}
-                    onCompareRun={(presetName) => navigateTab('results', `run=${encodeURIComponent(presetName)}`)}
+                    onCompareRun={pinPreset}
                     onResetFamily={() => setFamily('all')}
                   />
                 )}
 
                 {tab === 'ablations' && (
                   <AblationsView
+                    initialSuiteId={hashParams.get('suite')}
+                    initialLabId={hashParams.get('lab')}
                     suitesInput={benchmark.ablations?.suites ?? []}
                     labsInput={benchmark.conjectures?.labs ?? []}
                     verticalTracks={benchmark.vertical_tracks}
@@ -479,6 +476,7 @@ export const App: React.FC = () => {
 
                 {tab === 'scaling' && (
                   <ScalingSystemsView
+                    initialHardwareId={hashParams.get('hardware')}
                     scaling={benchmark.scaling?.results ?? []}
                     scalingScope={benchmark.scaling?.scope}
                     mup={benchmark.mup}
@@ -506,19 +504,24 @@ export const App: React.FC = () => {
                   <ModelAtlasView
                     presets={atlas.presets}
                     pluginsInput={atlas.plugins}
+                    engineeringRules={atlas.engineering_rules}
+                    designTimeline={atlas.design_timeline}
                     runs={runs}
                     t3={t3}
                     activeFamily={family}
+                    initialRuleId={hashParams.get('rule')}
                     initialSection={hashParams.get('section')}
                     initialCellId={hashParams.get('cell')}
                     lang={lang}
                     theme={theme}
                     onSelectPreset={openDrawerByName}
-                    onCompareRun={(presetName) => navigateTab('results', `run=${encodeURIComponent(presetName)}`)}
+                    onPinPreset={pinPreset}
+                    onCompareRun={pinPreset}
                     onResetFamily={() => setFamily('all')}
                   />
                 )}
               </div>
+              </Suspense>
             </>
           )}
         </main>
@@ -532,19 +535,28 @@ export const App: React.FC = () => {
               </span>
             </footer>
 
-            <ModelDrawer
+            <CommandPalette atlas={atlas} benchmark={benchmark} lang={lang} />
+            <CompareTray names={pinned} lang={lang} onRemove={name => setPinned(current => current.filter(p => p !== name))} onClear={() => setPinned([])} onOpen={() => setCompareOpen(true)} />
+            <Suspense fallback={<div role="status">{lang === 'zh' ? '正在加载…' : 'Loading…'}</div>}>
+            {compareOpen && <CompareModal names={pinned} presets={presetMap} runs={runs} lang={lang} onClose={() => setCompareOpen(false)} />}
+            {drawerPreset && <ModelDrawer
+              onPinPreset={pinPreset}
               preset={drawerPreset}
               run={drawerPreset ? runs.find((r) => r.preset === drawerPreset.name) : undefined}
               lang={lang}
               theme={theme}
-              onClose={() => setDrawerPreset(null)}
+              onClose={() => {
+                setDrawerPreset(null);
+                if (hashParams.get('preset')) navigateTab('atlas');
+              }}
               onLoadInComposer={(p) => {
                 setComposerPreset(p);
                 navigateTab('scaling', 'sub=composer');
               }}
             />
 
-            <ExperimentModal
+            }
+            {selectedRun && <ExperimentModal
               run={selectedRun}
               baseline={baseline}
               preset={selectedRun ? presetMap.get(selectedRun.preset) : undefined}
@@ -553,7 +565,8 @@ export const App: React.FC = () => {
               onOpenDrawer={openDrawerByName}
             />
 
-            <ProtocolModal
+            }
+            {protocolOpen && <ProtocolModal
               open={protocolOpen}
               fingerprint={protocolFingerprint}
               scope={protocolScope}
@@ -561,12 +574,15 @@ export const App: React.FC = () => {
               onClose={() => setProtocolOpen(false)}
             />
 
-            <DisclosureModal
+            }
+            {selectedCard && <DisclosureModal
               card={selectedCard}
               lang={lang}
               onClose={() => setSelectedCard(null)}
               onOpenDrawer={openDrawerByName}
             />
+            }
+            </Suspense>
           </>
         )}
       </div>

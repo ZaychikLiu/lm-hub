@@ -15,8 +15,9 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 DATA = ROOT / "website/src/data"
 DOCS = ROOT / "docs/src/content/docs"
-ASSETS = ROOT / "assets"
-SITE = "https://zaychikliu.github.io/lm-hub/"
+ASSETS = ROOT / "docs/public/charts"
+OBSERVATORY_URL = "https://zaychikliu.github.io/lm-hub/"
+SITE = OBSERVATORY_URL
 DOCS_SITE = "https://zaychikliu.github.io/lm-hub/docs/"
 
 FAMILY_ORDER = [
@@ -82,26 +83,26 @@ def zoo_page(atlas: dict, *, zh: bool) -> str:
         for p in items:
             cs = p["config_summary"]
             axes = f"`{cs['mixer']}` / `{cs['pe']}` / `{cs['residual']}` / `{cs['ffn']}` / `{cs['loop_mode']}`"
-            ref = p["arxiv_id"] or "—"
-            lines.append(f"| `{p['name']}` ({clean_cell(p['title'])}) | {axes} | {clean_cell(p['tagline'])} | {ref} |")
+            ref = f"[arXiv:{p['arxiv_id']}](https://arxiv.org/abs/{p['arxiv_id']})" if p.get("arxiv_id") else "—"
+            lines.append(f"| [`{p['name']}`]({OBSERVATORY_URL}#atlas?preset={p['name']}) ({clean_cell(p['title'])}) | {axes} | {clean_cell(p['tagline'])} | {ref} |")
         sections.append("\n".join(lines))
 
     if zh:
         header = f"""---
 title: 模型预设目录（{len(presets)} 个架构）
-description: 按 10 大家族分类的 {len(presets)} 个规范五轴架构预设清单。
+description: 按 {len(by_family)} 大家族分类的 {len(presets)} 个规范五轴架构预设清单。
 ---
 
-本页由 `website/src/data/research_atlas.json` 自动生成，覆盖全部 **10 个架构家族、{len(presets)} 个规范预设**。在[观测台图谱]({SITE}#atlas)可按家族筛选、预览架构图或载入五轴设计器。
+本页由 `website/src/data/research_atlas.json` 自动生成，覆盖全部 **{len(by_family)} 个架构家族、{len(presets)} 个规范预设**。在[观测台图谱]({SITE}#atlas)可按家族筛选、预览架构图或载入五轴设计器。
 
 """
     else:
         header = f"""---
 title: Model Zoo ({len(presets)} Presets)
-description: Complete catalog of {len(presets)} five-axis architecture presets across 10 families.
+description: Complete catalog of {len(presets)} five-axis architecture presets across {len(by_family)} families.
 ---
 
-Auto-generated from `website/src/data/research_atlas.json`, covering all **10 architecture families and {len(presets)} canonical presets**. Inspect diagrams, cost audits, and side-by-side curves in the [Interactive Atlas]({SITE}#atlas).
+Auto-generated from `website/src/data/research_atlas.json`, covering all **{len(by_family)} architecture families and {len(presets)} canonical presets**. Inspect diagrams, cost audits, and side-by-side curves in the [Interactive Atlas]({SITE}#atlas).
 
 """
     return header + "\n\n".join(sections) + "\n"
@@ -127,7 +128,7 @@ def leaderboard_page(bench: dict, atlas: dict, *, zh: bool) -> str:
         d_bpb = r["val_bpb"] - base["val_bpb"]
         state_str = f"{int(r['kv_or_state_bytes_per_token'])} B/tok · {int(r['fixed_state_bytes'])} B"
         rows.append(
-            f"| {rank} | `{r['preset']}` | `{fam}` | {r['val_bpb']:.3f} | {d_bpb:+.3f} | "
+            f"| {rank} | [`{r['preset']}`]({OBSERVATORY_URL}#results?run={r['preset']}) | `{fam}` | {r['val_bpb']:.3f} | {d_bpb:+.3f} | "
             f"{100 * r['mqar_acc']:.1f}% | {100 * r['induction_acc']:.1f}% | "
             f"{int(r['params_active']):,} | {state_str} | {100 * r['rel_flops_err']:.2f}% |"
         )
@@ -138,10 +139,11 @@ title: T0 IsoFLOP 排行榜（{len(runs)} 条运行）
 description: 同构计算预算、统一数据与双指标（Val BPB + MQAR）的 T0 微型基准排行榜。
 ---
 
-> [!NOTE]
-> 以下全部运行属于 **T0 Micro-CPU Reference（60 步、合成序列，非大规模 GPU 50B 训练结果）**，仅用于在同一算力锚点下对比结构机制表现与数值稳定性。
+:::note
+以下全部运行属于 **T0 Micro-CPU Reference（60 步、合成序列，非大规模 GPU 50B 训练结果）**，仅用于在同一算力锚点下对比结构机制表现与数值稳定性。
+:::
 
-所有运行以 `dense_gqa` 为算力锚点（`525,345` FLOPs/tok），预检误差均小于 1%、累计误差小于 2%，并同步报告三维度对齐参数。图表示意图见 [`assets/isoflop-results-zh.svg`](../../../../assets/isoflop-results-zh.svg)，交互回放见[排行榜页面]({SITE}#leaderboard)。
+所有运行以 `dense_gqa` 为算力锚点（`{round(bench['isoflop']['anchor_flops_per_token']):,}` FLOPs/tok），预检误差均小于 1%、累计误差小于 2%，并同步报告三维度对齐参数。图表示意图见 [SVG 图表](/lm-hub/docs/charts/isoflop-results-zh.svg)，交互回放见[排行榜页面]({SITE}#leaderboard)。
 
 {chr(10).join(rows)}
 """
@@ -150,10 +152,11 @@ title: T0 IsoFLOP Leaderboard ({len(runs)} Runs)
 description: Compute-matched T0 Micro-CPU benchmark rankings combining Val BPB, MQAR recall, induction, and triple alignment.
 ---
 
-> [!NOTE]
-> **Tier disclosure:** All runs below belong to the **T0 Micro-CPU Reference suite (60 steps, synthetic byte-token tasks)** and demonstrate protocol fairness and architectural mechanism behavior—not large-scale GPU pretraining.
+:::note
+**Tier disclosure:** All runs below belong to the **T0 Micro-CPU Reference suite (60 steps, synthetic byte-token tasks)** and demonstrate protocol fairness and architectural mechanism behavior—not large-scale GPU pretraining.
+:::
 
-Every run is calibrated against `dense_gqa` (`{int(bench['isoflop']['anchor_flops_per_token']):,}` FLOPs/token, &lt; 1% preflight, &lt; 2% cumulative FLOPs error). See the [interactive leaderboard & replay]({SITE}#leaderboard).
+Every run is calibrated against `dense_gqa` (`{round(bench['isoflop']['anchor_flops_per_token']):,}` FLOPs/token, &lt; 1% preflight, &lt; 2% cumulative FLOPs error). See the [SVG chart](/lm-hub/docs/charts/isoflop-results-en.svg) and [interactive leaderboard & replay]({SITE}#leaderboard).
 
 {chr(10).join(rows)}
 """
@@ -176,7 +179,7 @@ def labs_page(bench: dict, *, zh: bool) -> str:
     for lab in labs:
         cmd = f"`python3 -m lmhub conjectures --lab {lab['id']}`"
         rows.append(
-            f"| `{lab['id']}` | `{clean_cell(lab['category'])}` | {clean_cell(lab['title'])} | {cmd} | {clean_cell(lab['verdict'])} |"
+            f"| [`{lab['id']}`]({OBSERVATORY_URL}#ablations?lab={lab['id']}) | `{clean_cell(lab['category'])}` | {clean_cell(lab['title'])} | {cmd} | {clean_cell(lab['verdict'])} |"
         )
 
     if zh:
@@ -206,6 +209,27 @@ python3 -m lmhub conjectures --all
 
 {chr(10).join(rows)}
 """
+
+
+def ablations_page(bench: dict, *, zh: bool) -> str:
+    raw = bench["ablations"]["suites"]
+    suites = list(raw.values()) if isinstance(raw, dict) else list(raw)
+    title = f"消融实验（{len(suites)} 组）" if zh else f"Ablation Suites ({len(suites)} Suites)"
+    intro = ("本页直接读取导出的基准数据。合成任务用于机制验证；宽度校准属于需记录的干扰变量，不能据此推断规模训练排名。"
+             if zh else "Generated directly from the benchmark export. Synthetic tasks probe mechanisms; width calibration is a recorded nuisance adjustment and does not establish rankings at scale.")
+    sections = [f"---\ntitle: {title}\ndescription: {title}\n---\n\n{intro}\n"]
+    for suite in suites:
+        sid = suite["suite"]
+        rows = [f"## [{sid}]({OBSERVATORY_URL}#ablations?suite={sid})\n",
+                clean_cell(suite["description"]), "",
+                f"`axis={suite['axis']}` · `anchor={suite['anchor_arm']}` · `comparison={suite['comparison_basis']}`",
+                f"`steps={suite['steps']}` · `seed={suite['seed']}` · `preflight={suite['preflight_tolerance']:.1%}` · `cumulative={suite['cumulative_tolerance']:.1%}`", "",
+                "| 实验臂 | Val BPB ↓ | MQAR ↑ | 预检误差 | 累计误差 | 准入 |" if zh else "| Arm | Val BPB ↓ | MQAR ↑ | Preflight error | Cumulative error | Admitted |",
+                "|---|---:|---:|---:|---:|---|"]
+        for row in suite["results"]:
+            rows.append(f"| `{clean_cell(row['arm'])}` | {row['val_bpb']:.4f} | {row['mqar_acc']:.2%} | {row['rel_flops_err']:.2%} | {row['cumulative_flops_err']:.2%} | {row['admitted']} |")
+        sections.append("\n".join(rows))
+    return "\n\n".join(sections) + "\n"
 
 
 def playbook_page(atlas: dict, *, zh: bool) -> str:
@@ -332,14 +356,14 @@ def readme_leaderboard_block(bench: dict, atlas: dict, *, zh: bool) -> str:
 
     if zh:
         lines = [
-            f'<a href="{SITE}#leaderboard"><img src="assets/isoflop-results-zh.svg" alt="T0 IsoFLOP 微型参考基准图" width="100%"></a>\n',
+            f'<a href="{SITE}#leaderboard"><img src="https://zaychikliu.github.io/lm-hub/docs/charts/isoflop-results-zh.svg" alt="T0 IsoFLOP 微型参考基准图" width="100%"></a>\n',
             "> **Tier 披露**：下表全部运行属于 **T0 Micro-CPU Reference（60 步、合成序列，非 50B GPU 训练成绩）**。每行均与 `dense_gqa` 完成 1% 预检 / 2% 累计 FLOPs 对齐。\n",
             "| 排名 | 预设 | 家族 | Val BPB ↓ | Δ BPB | MQAR ↑ | 归纳 ↑ | 激活参数 |",
             "|---:|---|---|---:|---:|---:|---:|---:|",
         ]
     else:
         lines = [
-            f'<a href="{SITE}#leaderboard"><img src="assets/isoflop-results-en.svg" alt="T0 IsoFLOP Micro-CPU Benchmark Results" width="100%"></a>\n',
+            f'<a href="{SITE}#leaderboard"><img src="https://zaychikliu.github.io/lm-hub/docs/charts/isoflop-results-en.svg" alt="T0 IsoFLOP Micro-CPU Benchmark Results" width="100%"></a>\n',
             "> **Tier disclosure**: All runs below belong to the **T0 Micro-CPU Reference suite (60 steps, synthetic byte-token tasks; not full-scale 50B GPU pretraining)**, matched within 1% preflight / 2% cumulative FLOPs.\n",
             "| Rank | Preset | Family | Val BPB ↓ | Δ BPB | MQAR ↑ | Induction ↑ | Active Params |",
             "|---:|---|---|---:|---:|---:|---:|---:|",
@@ -348,7 +372,7 @@ def readme_leaderboard_block(bench: dict, atlas: dict, *, zh: bool) -> str:
         fam = preset_meta.get(r["preset"], {}).get("family", "others")
         d_bpb = r["val_bpb"] - base["val_bpb"]
         lines.append(
-            f"| {rank} | `{r['preset']}` | `{fam}` | {r['val_bpb']:.3f} | {d_bpb:+.3f} | "
+            f"| {rank} | [`{r['preset']}`]({OBSERVATORY_URL}#results?run={r['preset']}) | `{fam}` | {r['val_bpb']:.3f} | {d_bpb:+.3f} | "
             f"{100 * r['mqar_acc']:.1f}% | {100 * r['induction_acc']:.1f}% | {int(r['params_active']):,} |"
         )
     lines.append("")
@@ -412,7 +436,34 @@ def check_parity() -> list[str]:
         errs.append(f"Missing zh-cn doc for: {m}")
     for m in missing_en:
         errs.append(f"Missing EN doc for zh-cn/{m}")
-    return errs
+    for relative in sorted(en_files & zh_files):
+        def heading_count(path: Path) -> int:
+            # Fenced examples do not contribute navigation headings.
+            body = re.sub(r"(?ms)^```.*?^```[^\n]*", "", path.read_text(encoding="utf-8"))
+            return len(re.findall(r"^##\s+", body, re.MULTILINE))
+        en_count = heading_count(DOCS / relative)
+        zh_count = heading_count(zh_dir / relative)
+        if en_count != zh_count:
+            errs.append(f"Heading parity mismatch: {relative}: EN={en_count}, ZH={zh_count}")
+    atlas = load_json("research_atlas.json")
+    bench = load_json("benchmark_data.json")
+    counts = {
+        "architecture": len(atlas["presets"]),
+        "lab": len(bench["conjectures"]["labs"]),
+        "suite": len(bench["ablations"]["suites"]),
+    }
+    # Catalog size differs from the measured optimizer subset in the export.
+    document = (ROOT / "website/index.html").read_text(encoding="utf-8")
+    metadata = " ".join(re.findall(r"<title\b[^>]*>.*?</title>|<meta\b[^>]*>", document, re.IGNORECASE | re.DOTALL))
+    for number, plus, category in re.findall(
+        r"(\d+)(\+?)\s+(?:LLM\s+|verification\s+|ablation\s+)?(architectures?|presets?|labs?|suites?)\b",
+        metadata, re.IGNORECASE,
+    ):
+        key = "architecture" if category.lower().startswith(("architecture", "preset")) else ("lab" if category.lower().startswith("lab") else "suite")
+        claimed, actual = int(number), counts[key]
+        if (plus and claimed > actual) or (not plus and claimed != actual):
+            errs.append(f"Website metadata count mismatch: {category} claims {number}{plus}, export has {actual}")
+    return list(dict.fromkeys(errs))
 
 
 def main() -> int:
@@ -428,6 +479,8 @@ def main() -> int:
         DOCS / "zh-cn/methods/zoo.md": zoo_page(atlas, zh=True),
         DOCS / "results/leaderboard.md": leaderboard_page(bench, atlas, zh=False),
         DOCS / "zh-cn/results/leaderboard.md": leaderboard_page(bench, atlas, zh=True),
+        DOCS / "experiments/ablations.md": ablations_page(bench, zh=False),
+        DOCS / "zh-cn/experiments/ablations.md": ablations_page(bench, zh=True),
         DOCS / "experiments/verification-labs.md": labs_page(bench, zh=False),
         DOCS / "zh-cn/experiments/verification-labs.md": labs_page(bench, zh=True),
         DOCS / "guides/engineering-playbook.md": playbook_page(atlas, zh=False),

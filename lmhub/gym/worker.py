@@ -11,6 +11,7 @@ def main(stage):
     from pathlib import Path
     import torch
     from lmhub.models.registry import build_model, get_preset
+    from lmhub.optim.optimizers import build_optimizer
     from lmhub.protocol.spec import Protocol
     from lmhub.protocol.audit import build_run_audit
     from .server import GymController
@@ -54,8 +55,8 @@ def main(stage):
     values.pop("description", None)
     config = get_preset(name, **values)
     model = build_model(config)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=protocol.lr,
-                                  weight_decay=protocol.weight_decay, betas=protocol.betas, eps=protocol.eps)
+    optimizer = build_optimizer(model, name="adamw", lr=protocol.lr,
+                                weight_decay=protocol.weight_decay, betas=protocol.betas, eps=protocol.eps)
     # Token IDs 0..255 each stand for one byte; dev_bpb has a literal byte denominator.
     generator = torch.Generator().manual_seed(protocol.seed + 1)
     data = torch.randint(min(256, config.vocab_size), (steps + 1, config.seq_len + 1), generator=generator)

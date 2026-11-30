@@ -12,6 +12,7 @@ from functools import lru_cache
 from fnmatch import fnmatchcase
 import importlib.util
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -27,6 +28,28 @@ ROOT = Path(__file__).resolve().parents[1] / "methods"
 FAMILIES = ("baseline", "linear", "sparse", "kv_friendly", "hybrid", "residual", "moe", "looped", "memory", "others")
 HOOKS = ("mixer", "ffn", "block", "model", "init", "stages", "check", "config_overrides", "frozen")
 NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
+_DISCOVERY_CACHE: dict[tuple[tuple[str, float], ...], dict[str, dict]] = {}
+
+
+def clear_plugin_cache() -> None:
+    """Invalidate cached plugin manifest discovery and loaded plugin modules."""
+    _DISCOVERY_CACHE.clear()
+    _load_plugin.cache_clear()
+
+
+def _dir_signature(roots: list[Path]) -> tuple[tuple[str, float], ...]:
+    entries: list[tuple[str, float]] = []
+    for root in roots:
+        if not root.is_dir():
+            entries.append((str(root), -1.0))
+            continue
+        try:
+            entries.append((str(root), root.stat().st_mtime))
+            for manifest in sorted(root.glob("*/method.json")):
+                entries.append((str(manifest), manifest.stat().st_mtime))
+        except OSError:
+            entries.append((str(root), -2.0))
+    return tuple(entries)
 
 
 def _value(value):
@@ -40,8 +63,13 @@ def discover_plugins(extra_paths=None) -> dict[str, dict]:
     roots = [ROOT, *(Path(p).expanduser() for p in os.environ.get("LMHUB_METHOD_PATHS", "").split(os.pathsep) if p)]
     if extra_paths is not None:
         roots.extend([Path(extra_paths)] if isinstance(extra_paths, (str, os.PathLike)) else map(Path, extra_paths))
+    unique_roots = list(dict.fromkeys(p.resolve() for p in roots))
+    sig = _dir_signature(unique_roots)
+    cached = _DISCOVERY_CACHE.get(sig)
+    if cached is not None:
+        return {k: dict(v, options=dict(v["options"])) for k, v in cached.items()}
     found = {}
-    for root in dict.fromkeys(p.resolve() for p in roots):
+    for root in unique_roots:
         for path in sorted(root.glob("*/method.json")):
             spec = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(spec, dict):
@@ -67,6 +95,9 @@ def discover_plugins(extra_paths=None) -> dict[str, dict]:
             if not (path.parent / "__init__.py").is_file():
                 raise ValueError(f"Plugin {name}: missing __init__.py")
             found[name] = dict(spec, options=options, path=str(path.parent))
+    if len(_DISCOVERY_CACHE) > 32:
+        _DISCOVERY_CACHE.clear()
+    _DISCOVERY_CACHE[sig] = {k: dict(v, options=dict(v["options"])) for k, v in found.items()}
     return found
 
 
@@ -125,9 +156,12 @@ class _HookConfig:
         self._config, self._options = config, options
 
     def __getattr__(self, key):
-        if key in self._options:
-            return self._options[key]
-        return getattr(self._config, key)
+        if key.startswith("_"):
+            raise AttributeError(key)
+        options = object.__getattribute__(self, "_options")
+        if key in options:
+            return options[key]
+        return getattr(object.__getattribute__(self, "_config"), key)
 
     def option(self, key):
         return self._options[key]
@@ -175,6 +209,11 @@ def _install(model, view, hooks):
             block.ffn = hooks.ffn(view, i)
         if hooks.block:
             model.blocks[i] = hooks.block(block, view, i)
+            block = model.blocks[i]
+        if hooks.mixer or hooks.block:
+            sig_params = inspect.signature(block.mixer.forward).parameters
+            block.mixer_keywords = frozenset(sig_params)
+            block.mixer_var_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
     if hooks.init:
         hooks.init(model)
     for name, parameter in model.named_parameters():

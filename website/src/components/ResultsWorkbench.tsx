@@ -1,3 +1,4 @@
+import { useStepReplay } from '../lib/useStepReplay';
 import React, { useEffect, useMemo, useState } from 'react';
 import type {
   IsoFlopRow,
@@ -28,6 +29,9 @@ interface ResultsWorkbenchProps {
   presets: Map<string, PresetRecord>;
   optimizers: OptimizerRow[];
   parity: ParityRow[];
+  precisionScope?: string;
+  precision?: Record<string, unknown>;
+  onPinPreset?: (name: string) => void;
   activeFamily: string;
   costScope?: string;
   initialRunId?: string | null;
@@ -40,6 +44,12 @@ interface ResultsWorkbenchProps {
 
 type ViewMode = 'multiples' | 'vs_dense' | 'all' | 'delta';
 const PAGE_SIZE = 6;
+function precisionMeasurements(source: Record<string, unknown>, path = '', depth = 0): Array<{ name: string; values: Record<string, unknown> }> {
+  if (depth > 5) return [];
+  if (['max_abs_diff', 'cosine_sim', 'top1_flip_rate'].some(key => typeof source[key] === 'number')) return [{ name: path, values: source }];
+  return Object.entries(source).flatMap(([key, value]) => value && typeof value === 'object' && !Array.isArray(value)
+    ? precisionMeasurements(value as Record<string, unknown>, path ? `${path} / ${key}` : key, depth + 1) : []);
+}
 
 export const ResultsWorkbench: React.FC<ResultsWorkbenchProps> = ({
   runs,
@@ -47,6 +57,9 @@ export const ResultsWorkbench: React.FC<ResultsWorkbenchProps> = ({
   presets,
   optimizers,
   parity,
+  precisionScope,
+  precision,
+  onPinPreset,
   activeFamily,
   costScope,
   initialRunId,
@@ -56,6 +69,8 @@ export const ResultsWorkbench: React.FC<ResultsWorkbenchProps> = ({
   onOpenDrawer,
   onResetFamily,
 }) => {
+  const extraPrecision = precisionMeasurements(precision ?? {});
+  const precisionValue = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? fmtNum(value, 5) : '—';
   const [view, setView] = useState<ViewMode>(initialRunId ? 'vs_dense' : 'all');
   const [metric, setMetric] = useState<CurveMetric>('val_bpb');
   const [page, setPage] = useState(0);
@@ -63,7 +78,6 @@ export const ResultsWorkbench: React.FC<ResultsWorkbenchProps> = ({
   const [pinned, setPinned] = useState<string | null>(initialRunId ?? null);
   const [allRange, setAllRange] = useState(true);
   const [hiddenRuns, setHiddenRuns] = useState<Set<string>>(() => new Set());
-  const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState<1 | 2 | 4>(1);
 
   useEffect(() => {
@@ -78,25 +92,8 @@ export const ResultsWorkbench: React.FC<ResultsWorkbenchProps> = ({
     return first ? first.learning_curve.map((p) => p.step) : [1];
   }, [runs]);
 
-  const [stepIdx, setStepIdx] = useState<number>(-1);
-  const activeStepIdx = stepIdx >= 0 && stepIdx < steps.length ? stepIdx : steps.length - 1;
-  const currentStep = steps[activeStepIdx] ?? steps[steps.length - 1];
-
-  useEffect(() => {
-    if (!playing) return;
-    const ms = speed === 4 ? 260 : speed === 2 ? 480 : 850;
-    const timer = window.setInterval(() => {
-      setStepIdx((prev) => {
-        const cur = prev < 0 || prev >= steps.length ? 0 : prev;
-        if (cur >= steps.length - 1) {
-          setPlaying(false);
-          return steps.length - 1;
-        }
-        return cur + 1;
-      });
-    }, ms);
-    return () => window.clearInterval(timer);
-  }, [playing, speed, steps.length]);
+  const { activeStepIdx, setStepIdx, playing, setPlaying } = useStepReplay(steps.length, speed === 4 ? 260 : speed === 2 ? 480 : 850);
+  const currentStep = steps[activeStepIdx] ?? 1;
 
   const filtered = useMemo(() => {
     if (activeFamily === 'all') return runs;
@@ -174,7 +171,7 @@ export const ResultsWorkbench: React.FC<ResultsWorkbenchProps> = ({
       >
         {playing ? t(lang, 'pauseLabel') : t(lang, 'playLabel')}
       </button>
-      <div className="seg-group" role="group" aria-label="Replay speed">
+      <div className="seg-group" role="group" aria-label={lang === 'zh' ? '回放速度' : 'Replay speed'}>
         {([1, 2, 4] as const).map((sp) => (
           <button
             key={sp}
@@ -198,7 +195,7 @@ export const ResultsWorkbench: React.FC<ResultsWorkbenchProps> = ({
           setPlaying(false);
           setStepIdx(Number(e.target.value));
         }}
-        aria-label="Training step scrubber"
+        aria-label={lang === 'zh' ? '训练步数' : 'Training step scrubber'}
       />
       <button
         type="button"
@@ -228,7 +225,7 @@ export const ResultsWorkbench: React.FC<ResultsWorkbenchProps> = ({
       </div>
 
       <div className="sub-toolbar">
-        <div className="seg-group" role="tablist" aria-label="Results view mode">
+        <div className="seg-group" role="tablist" aria-label={lang === 'zh' ? '结果视图' : 'Results view mode'}>
           {([
             ['all', t(lang, 'viewAll')],
             ['multiples', t(lang, 'viewMultiples')],
@@ -249,7 +246,7 @@ export const ResultsWorkbench: React.FC<ResultsWorkbenchProps> = ({
         </div>
 
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-          <div className="seg-group" role="tablist" aria-label="Metric selector">
+          <div className="seg-group" role="tablist" aria-label={lang === 'zh' ? '指标选择' : 'Metric selector'}>
             {(['val_bpb', 'val_loss', 'mqar_acc', 'induction_acc'] as CurveMetric[]).map((m) => (
               <button
                 key={m}
@@ -343,7 +340,7 @@ export const ResultsWorkbench: React.FC<ResultsWorkbenchProps> = ({
                       style={{ fontSize: 11.5, color: 'var(--blue)' }}
                       onClick={() => setHiddenRuns(new Set())}
                     >
-                      Show all
+                      {lang === 'zh' ? '显示全部' : 'Show all'}
                     </button>
                   )}
                 </div>
@@ -380,11 +377,12 @@ export const ResultsWorkbench: React.FC<ResultsWorkbenchProps> = ({
                           {formatMetric(val, metric)}
                         </span>
                       </button>
+                      {onPinPreset && <button type="button" className="sort-btn" style={{ padding: '4px 6px', flexShrink: 0 }} onClick={() => onPinPreset(row.preset)} aria-label={`${lang === 'zh' ? '加入对比' : 'Pin to compare'}: ${row.preset}`} title={lang === 'zh' ? '加入对比' : 'Pin to compare'}>＋</button>}
                       {view === 'all' && (
                         <button
                           type="button"
                           className="sort-btn"
-                          title={hidden ? 'Show curve' : 'Hide curve'}
+                          title={lang === 'zh' ? (hidden ? '显示曲线' : '隐藏曲线') : (hidden ? 'Show curve' : 'Hide curve')}
                           style={{ padding: '4px 6px', fontSize: 11, color: 'var(--muted)' }}
                           onClick={() => toggleVisibility(row.preset)}
                         >
@@ -622,10 +620,22 @@ export const ResultsWorkbench: React.FC<ResultsWorkbenchProps> = ({
 
       {(costScope || runs[0]?.throughput_scope) && (
         <div className="scope-banner">
-          {costScope && <div><strong>Compute scope:</strong> {costScope}</div>}
-          {runs[0]?.throughput_scope && <div><strong>Throughput scope:</strong> {runs[0].throughput_scope}</div>}
+          {costScope && <div><strong>{lang === 'zh' ? '计算范围：' : 'Compute scope:'}</strong> {costScope}</div>}
+          {runs[0]?.throughput_scope && <div><strong>{lang === 'zh' ? '吞吐范围：' : 'Throughput scope:'}</strong> {runs[0].throughput_scope}</div>}
         </div>
       )}
+
+      <details className="disclosure">
+        <summary>{lang === 'zh' ? '精度方案 · 数值模拟' : 'Precision regimes · numerical simulation'}</summary>
+        <div className="disclosure-body">
+          <p>{precisionScope ?? (lang === 'zh' ? '仅数值模拟，不代表低精度内核速度。' : 'Numerical simulation only; no low-precision kernel speed claims.')}</p>
+          <div className="table-wrap"><table className="ed-table"><thead><tr><th>{lang === 'zh' ? '预设' : 'Preset'}</th><th>{lang === 'zh' ? '精度方案' : 'Regime'}</th><th>{lang === 'zh' ? '最大 |Δ|' : 'Max |Δ|'}</th><th>{lang === 'zh' ? '余弦相似度' : 'Cosine'}</th><th>{lang === 'zh' ? '首选项翻转率' : 'Top-1 flip'}</th></tr></thead><tbody>
+            {parity.flatMap(row => Object.entries(row.precision ?? {}).map(([regime, values]) => <tr key={`${row.preset}-${regime}`}><td>{row.preset}</td><td>{regime}</td><td>{values.max_abs_diff == null ? '—' : fmtNum(values.max_abs_diff, 5)}</td><td>{values.cosine_sim == null ? '—' : fmtNum(values.cosine_sim, 5)}</td><td>{values.top1_flip_rate == null ? '—' : fmtPct(values.top1_flip_rate, 2)}</td></tr>))}
+            {extraPrecision.map(({ name, values }) => <tr key={`extra-${name}`}><td>{lang === 'zh' ? '汇总导出' : 'Summary export'}</td><td>{name}</td><td>{precisionValue(values.max_abs_diff)}</td><td>{precisionValue(values.cosine_sim)}</td><td>{typeof values.top1_flip_rate === 'number' && Number.isFinite(values.top1_flip_rate) ? fmtPct(values.top1_flip_rate, 2) : '—'}</td></tr>)}
+          </tbody></table></div>
+          {precision && !extraPrecision.length && <p>{lang === 'zh' ? '精度汇总中没有可识别的数值测量；上表展示每次运行的可用结果。' : 'The precision summary has no recognized numerical measurements; the table shows available per-run results.'}</p>}
+        </div>
+      </details>
 
       <details className="disclosure">
         <summary>
@@ -646,9 +656,9 @@ export const ResultsWorkbench: React.FC<ResultsWorkbenchProps> = ({
                   <th className="num">{t(lang, 'valBpb')}</th>
                   <th className="num">{t(lang, 'mqarAcc')}</th>
                   <th className="num">{t(lang, 'inductionAcc')}</th>
-                  <th className="num hide-mobile">Max Logit</th>
-                  <th className="num hide-mobile">Update/W RMS</th>
-                  <th className="num hide-mobile">Eff Rank</th>
+                  <th className="num hide-mobile">{lang === 'zh' ? '最大 Logit' : 'Max Logit'}</th>
+                  <th className="num hide-mobile">{lang === 'zh' ? '更新/权重 RMS' : 'Update/W RMS'}</th>
+                  <th className="num hide-mobile">{lang === 'zh' ? '有效秩' : 'Eff Rank'}</th>
                 </tr>
               </thead>
               <tbody>
@@ -747,20 +757,20 @@ export const ResultsWorkbench: React.FC<ResultsWorkbenchProps> = ({
               <thead>
                 <tr>
                   <th>{t(lang, 'modelWord')}</th>
-                  <th className="num">Grad Norm</th>
-                  <th className="num">Head Grad</th>
-                  <th className="num">Upd/W RMS</th>
-                  <th className="num">Max Logit</th>
-                  <th className="num">Entropy</th>
-                  <th className="num hide-mobile">Hidden RMS</th>
-                  <th className="num hide-mobile">Abs/RMS</th>
-                  <th className="num hide-mobile">MoE Vio</th>
-                  <th className="num hide-mobile">MoE CV</th>
-                  <th className="num hide-mobile">MoE Dead</th>
-                  <th className="num hide-mobile">MoE Tie</th>
-                  <th className="num">Eff Rank</th>
-                  <th className="num">NLL P99</th>
-                  <th>Alerts</th>
+                  <th className="num">{lang === 'zh' ? '梯度范数' : 'Grad Norm'}</th>
+                  <th className="num">{lang === 'zh' ? '输出头梯度' : 'Head Grad'}</th>
+                  <th className="num">{lang === 'zh' ? '更新/权重 RMS' : 'Upd/W RMS'}</th>
+                  <th className="num">{lang === 'zh' ? '最大 Logit' : 'Max Logit'}</th>
+                  <th className="num">{lang === 'zh' ? '熵' : 'Entropy'}</th>
+                  <th className="num hide-mobile">{lang === 'zh' ? '隐藏状态 RMS' : 'Hidden RMS'}</th>
+                  <th className="num hide-mobile">{lang === 'zh' ? '绝对峰值/RMS' : 'Abs/RMS'}</th>
+                  <th className="num hide-mobile">{lang === 'zh' ? 'MoE 负载偏差' : 'MoE Vio'}</th>
+                  <th className="num hide-mobile">{lang === 'zh' ? 'MoE 变异系数' : 'MoE CV'}</th>
+                  <th className="num hide-mobile">{lang === 'zh' ? 'MoE 闲置比例' : 'MoE Dead'}</th>
+                  <th className="num hide-mobile">{lang === 'zh' ? 'MoE 并列比例' : 'MoE Tie'}</th>
+                  <th className="num">{lang === 'zh' ? '有效秩' : 'Eff Rank'}</th>
+                  <th className="num">{lang === 'zh' ? 'NLL 第 99 百分位' : 'NLL P99'}</th>
+                  <th>{lang === 'zh' ? '告警' : 'Alerts'}</th>
                 </tr>
               </thead>
               <tbody>

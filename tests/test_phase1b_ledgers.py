@@ -114,7 +114,11 @@ def test_resealed_false_claims_fail(tmp_path, relative, mutation):
     methods=tmp_path/'results/methods/index.json';methods.parent.mkdir(parents=True,exist_ok=True)
     # The arena lookup needs the actual corresponding method proof.
     if relative.startswith('results/arena'):
-        methods.write_bytes((root/'results/methods/index.json').read_bytes())
+        catalog = json.loads((root/'results/methods/index.json').read_text())
+        catalog.pop('record_fingerprint', None)
+        catalog['methods'] = [entry for entry in catalog['methods'] if entry['id'] == 'loop_urm']
+        assert len(catalog['methods']) == 1
+        methods.write_text(json.dumps(sealed(catalog)))
     assert relative+': invalid evidence' in check(tmp_path)['errors']
 
 

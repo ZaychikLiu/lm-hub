@@ -47,7 +47,7 @@ export const FAMILY_ORDER = [
 
 export function toneForFamily(family: string, theme: Theme = 'light'): FamilyTone {
   const table = theme === 'dark' ? DARK_TONES : TONES;
-  return table[family] ?? table.others;
+  return table[family] ?? table.others!;
 }
 
 /** Deterministic distinct hue shift within a family so sibling curves separate cleanly. */

@@ -24,10 +24,10 @@
   "internetUsed": false,
   "llms": [],
   "methodId": "attnres_canon_abcd",
-  "modelHash": "2542946f8be0efc9",
+  "modelHash": "475544c9aa934865",
   "noveltySummary": "Native executable mechanism with independently traced forward/backward and optimizer cost.",
-  "protocolHash": "201baaf0ec6faf7ce6c9373b7f102923677ecf5b35b56a975b79a60f8b81c57e",
-  "record_fingerprint": "d9274e583041b5a80792859eae69ee1292b4698f3545f7fc3ea8ba1a8779398b",
+  "protocolHash": "1d12b3498f79b7ce8b3a4ecc81de8de6accf6293c47edc197228d16262d0fb32",
+  "record_fingerprint": "c2ca1cc60fe88d719495425de213bdebe4eb59a9dde0bac72e1d3df10b2e0ae0",
   "researchers": [],
   "runIds": [],
   "schema": "lmhub-arena-card-v1",
@@ -38,7 +38,7 @@
   "verification": "cost-only",
   "verificationMetrics": {
     "dev_bpb": null,
-    "flops_per_token": 18011213.2578125,
-    "params_total": 606088
+    "flops_per_token": 526113.6666666667,
+    "params_total": 45896
   }
 }

@@ -46,9 +46,9 @@ def plan_3d_parallelism(params_total_b: float, params_active_b: float, n_layers:
     hw = HARDWARE_CATALOG[hw_id]
     dp = n_gpus // (tp * pp * ep * cp)
     sequences = global_batch_tokens // seq_len
-    if sequences % dp:
-        raise ValueError("global batch sequences must be divisible by data-parallel degree")
-    microbatches = sequences // dp
+    if sequences % (dp * ep):
+        raise ValueError("global batch sequences must be divisible by DP times EP")
+    microbatches = sequences // (dp * ep)
     warnings: list[str] = []
     if cp_mode == "ulysses" and (cp > n_kv_heads or n_kv_heads % cp):
         warnings.append("Ulysses requires CP <= n_kv_heads and n_kv_heads divisible by CP")
@@ -85,7 +85,9 @@ def plan_3d_parallelism(params_total_b: float, params_active_b: float, n_layers:
     link = hw.interconnect_bw_gb_s or hw.hbm_bw_tb_s * 1000
     def comm_ms(byte_count: float) -> float:
         return byte_count / (link * 1e9) * 1000
-    local_step_tokens = global_batch_tokens / (dp * cp)
+    # EP ranks own disjoint token shards before expert dispatch. TP and CP
+    # collectives operate on these local tokens, not the entire EP group.
+    local_step_tokens = global_batch_tokens / (dp * ep * cp)
     hidden_bytes = local_step_tokens * d_model * 2
     tp_comm = comm_ms(4 * layers * hidden_bytes * (tp - 1) / tp)
     cp_comm = comm_ms(4 * layers * hidden_bytes * (n_kv_heads / n_heads) * (cp - 1) / cp)
@@ -106,7 +108,7 @@ def plan_3d_parallelism(params_total_b: float, params_active_b: float, n_layers:
             "tp_sp_comm_ms": tp_comm, "pp_bubble_frac": bubble,
             "ep_alltoall_ms": ep_comm, "cp_comm_ms": cp_comm, "fsdp_comm_ms": fsdp_comm,
             "mfu": ideal_ms / step, "step_time_ms": step, "dp": dp,
-            "microbatches": microbatches, "warnings": warnings,
+            "microbatches": microbatches, "local_step_tokens": local_step_tokens, "warnings": warnings,
             "assumptions": {"memory_unit": "decimal GB", "weights_bytes": 2,
                 "grads_bytes": 2, "master_weights_bytes": 4,
                 "optimizer_moment_bytes_per_param": moment_bytes,

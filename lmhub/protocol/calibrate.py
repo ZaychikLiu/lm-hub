@@ -59,39 +59,61 @@ def calibrate_to_anchor(
             _, aud = eval_cache[width]
             return aud[cost_key].get(opt_key, aud["flops_per_token"])
 
-        lower, upper = lo, hi
         f_lo = evaluate(lo)
         f_hi = evaluate(hi)
-        if f_lo < anchor_flops_per_token < f_hi and hi - lo > 2:
-            est = max(lo + 1, min(hi - 1, round(
-                lo + (anchor_flops_per_token - f_lo) / (f_hi - f_lo) * (hi - lo))))
-            f_est = evaluate(est)
-            neighbor = min(hi, est + 1) if f_est < anchor_flops_per_token else max(lo, est - 1)
-            f_nb = evaluate(neighbor)
-            left, right = sorted((est, neighbor))
-            f_left, f_right = (f_est, f_nb) if est == left else (f_nb, f_est)
-            # The secant proposes widths only; exact adjacent audits certify the
-            # crossing for the same monotone cost assumption as binary search.
-            # Keep the original search if sampled costs violate monotonicity.
-            if f_lo <= f_left < f_right <= f_hi:
-                if f_left < anchor_flops_per_token <= f_right:
-                    lower, upper = right, left
-                elif f_right < anchor_flops_per_token:
-                    lower = right + 1
-                else:
-                    upper = left - 1
-        while lower <= upper:
-            middle = (lower + upper) // 2
-            cost = evaluate(middle)
-            if cost < anchor_flops_per_token:
-                lower = middle + 1
+        # Only ordered boundary costs certify an out-of-range budget.
+        if f_lo <= f_hi and (anchor_flops_per_token <= f_lo or lo == hi):
+            cand, aud = eval_cache[lo * grid_step]
+            return cand, aud, abs(f_lo / anchor_flops_per_token - 1)
+        if f_lo <= f_hi and f_hi <= anchor_flops_per_token:
+            cand, aud = eval_cache[hi * grid_step]
+            return cand, aud, abs(f_hi / anchor_flops_per_token - 1)
+
+        lower, upper = lo, hi
+        lower_cost, upper_cost = f_lo, f_hi
+        # Each proposal uses the latest adjacent audited pair. The bracket,
+        # not the secant estimate, certifies the nearest grid costs.
+        secant_left, secant_right = lo, hi
+        secant_left_cost, secant_right_cost = f_lo, f_hi
+        stalls = 0
+        monotone = f_lo <= f_hi
+        while upper - lower > 1:
+            span = upper - lower
+            slope = secant_right_cost - secant_left_cost
+            use_midpoint = not monotone or stalls >= 2 or slope <= 0
+            if use_midpoint:
+                estimate = (lower + upper) // 2
+                stalls = 0
             else:
-                upper = middle - 1
-        for i in (upper, lower):
-            if lo <= i <= hi:
-                evaluate(i)
+                fraction = (anchor_flops_per_token - secant_left_cost) / slope
+                proposal = secant_left + fraction * (secant_right - secant_left)
+                estimate = (max(lower + 1, min(upper - 1, round(proposal)))
+                            if math.isfinite(proposal) else (lower + upper) // 2)
+            estimate_cost = evaluate(estimate)
+            neighbor = (min(upper, estimate + 1) if estimate_cost < anchor_flops_per_token
+                        else max(lower, estimate - 1))
+            neighbor_cost = evaluate(neighbor)
+            left, right = sorted((estimate, neighbor))
+            left_cost, right_cost = ((estimate_cost, neighbor_cost) if estimate == left
+                                     else (neighbor_cost, estimate_cost))
+            sampled_monotone = lower_cost <= left_cost <= right_cost <= upper_cost
+            if not sampled_monotone:
+                # A sampled violation invalidates interpolation; retain the
+                # deterministic midpoint fallback used by binary search.
+                monotone = False
+            secant_left, secant_right = left, right
+            secant_left_cost, secant_right_cost = left_cost, right_cost
+            samples = (((left, left_cost), (right, right_cost)) if sampled_monotone
+                       else ((estimate, estimate_cost),))
+            for index, cost in samples:
+                if cost < anchor_flops_per_token and index > lower:
+                    lower, lower_cost = index, cost
+                elif cost >= anchor_flops_per_token and index < upper:
+                    upper, upper_cost = index, cost
+            stalls = stalls + 1 if upper - lower > span * .75 else 0
         best_width = min(
-            (idx * grid_step for idx in range(lo, hi + 1) if (idx * grid_step) in eval_cache),
+            (width for width in sorted(eval_cache)
+             if lo * grid_step <= width <= hi * grid_step and width % grid_step == 0),
             key=lambda w: abs(eval_cache[w][1][cost_key].get(opt_key, eval_cache[w][1]["flops_per_token"]) / anchor_flops_per_token - 1),
         )
         cand, aud = eval_cache[best_width]
@@ -177,7 +199,16 @@ def admit_config(
                 audit = dict(audit)
                 audit["optimizer"] = optimizer
                 audit["flops_per_token"] = audit["flops_per_token_by_optimizer"][optimizer_key]
-                error = abs(audit["flops_per_token"] / anchor_flops_per_token - 1)
+                is_moe = config.ffn in ("moe", "latent_moe") or config.loop_mode == "foil"
+                cost_basis = "algorithmic" if is_moe else "executed"
+                cost_key = ("algorithmic_flops_per_token_by_optimizer" if is_moe
+                            else "flops_per_token_by_optimizer")
+                audit["executed_reference_flops_per_token"] = audit["flops_per_token"]
+                audit["cost_basis"] = cost_basis
+                audit["calibration_flops_per_token"] = audit[cost_key][optimizer_key]
+                if is_moe:
+                    audit["algorithmic_flops_per_token"] = audit[cost_key][optimizer_key]
+                error = abs(audit["calibration_flops_per_token"] / anchor_flops_per_token - 1)
             if audit.get("unknown_ops"):
                 reasons.append("Unaccounted operations in cost trace: " + ", ".join(sorted(audit["unknown_ops"])))
             if not math.isfinite(error) or error > protocol.preflight_flops_tol:

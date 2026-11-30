@@ -28,7 +28,9 @@ def _layer_counts(arch: str, layers: int) -> tuple[int, int, int]:
         return layers // 6, 0, layers - layers // 6
     if arch == "swa":
         return 0, 0, layers
-    if arch == "yoco":
+    if arch == "hymba":
+        return layers / 2, layers / 2, 0
+    if arch in {"yoco", "yoco_u"}:
         return layers - layers // 2, layers // 2, 0
     return layers, 0, 0
 
@@ -43,6 +45,7 @@ def analyze_roofline(
     params_compute_active_b: float | None = None,
     loop_repeats: int = 1, num_experts: int = 1, top_k: int = 1,
     expert_fraction: float = 0.0,
+    tpa_rank: int = 2, memory_profile: ArchMemoryProfile | None = None,
 ) -> dict[str, Any]:
     """Estimate prefill/decode FLOPs, traffic and latency on one accelerator.
 
@@ -82,15 +85,19 @@ def analyze_roofline(
              "fp8": hw.fp8_tflops, "fp4": hw.fp4_tflops}
     if precision not in peaks or not peaks[precision]:
         raise ValueError(f"Unsupported precision {precision!r} for {hw_id}")
-    profile = ArchMemoryProfile(
+    profile = memory_profile or ArchMemoryProfile(
         arch_name=arch, n_layers=n_layers, loop_repeats=loop_repeats, d_model=n_heads * head_dim,
         n_heads=n_heads, n_kv_heads=n_kv_heads, head_dim=head_dim,
         kv_lora_rank=kv_lora_rank, rope_head_dim=rope_head_dim,
-        window_size=4096, kv_bytes_per_elem=kv_bytes,
+        window_size=4096, kv_bytes_per_elem=kv_bytes, tpa_rank=tpa_rank,
     )
     cache = compute_cache_bytes(profile, seq_len, batch_size)
     count_arch = "hybrid_3_1_kda_mla" if arch == "Hybrid KDA+MLA Looped-MoE" else arch
     full, linear, window = _layer_counts(count_arch, n_layers)
+    if count_arch.startswith("hybrid_") and profile.hybrid_global_every:
+        full = n_layers // profile.hybrid_global_every
+        linear, window = ((0, n_layers - full) if count_arch == "hybrid_5_1_swa_full"
+                          else (n_layers - full, 0))
     full, linear, window = (v * loop_repeats for v in (full, linear, window))
     s, b, h, d = seq_len, batch_size, n_heads, head_dim
     w = min(s, profile.window_size)
@@ -108,17 +115,25 @@ def analyze_roofline(
                     + 8 * b * linear * h * d * d)
     expert_union = num_experts * (1 - (1 - top_k / num_experts) ** (batch_size * loop_repeats))
     touched = unique * (1 - expert_fraction) + params_total_b * expert_fraction * expert_union / num_experts
+    touched = max(params_active_b, touched)
     unique_weights = touched * 1e9 * weight_bytes
     l2_resident = unique_weights <= hw.l2_cache_mb * 1e6
     # Resident weights are fetched once; larger working sets are reread per pass.
     weights = unique_weights if l2_resident else unique_weights * loop_repeats
     state_traffic = 2 * cache["recurrent_state_bytes"]
     kv_traffic = cache["kv_bytes"]
+    kv_l2_resident = (arch in {"yoco", "yoco_u"} and hw.l2_cache_mb > 0
+                      and unique_weights + cache["total_bytes"] <= hw.l2_cache_mb * 1e6)
+    if arch in {"yoco", "yoco_u"} and not kv_l2_resident:
+        # Separate caches per loop already include their repetition in storage.
+        cache_copies = (profile.cache_repeats if arch == "yoco" and not profile.share_loop_kv else 1)
+        kv_traffic *= full / cache_copies
     # New-token writes are counted separately from the cached prefix read.
     cache_write = compute_cache_bytes(profile, 1, b)["kv_bytes"]
-    decode_traffic = weights + kv_traffic + cache_write + state_traffic
+    decode_activation_io = 4 * b * n_layers * profile.d_model * weight_bytes * loop_repeats
+    decode_traffic = weights + kv_traffic + cache_write + state_traffic + decode_activation_io
     # Linear chunkwise states stay on-chip; final state and residual IO counted.
-    activation_io = 4 * b * s * n_layers * h * d * weight_bytes
+    activation_io = 4 * b * s * n_layers * profile.d_model * weight_bytes * loop_repeats
     prefill_traffic = weights + cache["total_bytes"] + activation_io
     efficiency = ((_FULL_EFFICIENCY * (full + window)
                    + _LINEAR_EFFICIENCY * linear) / (n_layers * loop_repeats))
@@ -164,6 +179,8 @@ def analyze_roofline(
         "prefill_hbm_bytes": prefill_traffic, "decode_hbm_bytes": decode_traffic,
         "params_unique_active_b": unique, "params_compute_active_b": compute,
         "expert_union": expert_union, "loop_weight_regime": "L2" if l2_resident else "HBM",
+        "kv_l2_resident": kv_l2_resident,
+        "decode_activation_io_bytes": decode_activation_io,
         "unique_weight_read_bytes": unique_weights,
         "weight_read_bytes": weights, "kv_read_bytes": kv_traffic,
         "state_read_write_bytes": state_traffic,
@@ -205,3 +222,83 @@ def linear_vs_full_crossover(
             "calibration": "illustrative 65% full / 52% linear kernel efficiency; not measured",
         })
     return rows
+
+
+def analyze_lm_config_systems(config, hardware_id="h100_sxm", *, batch_size=1,
+                              seq_len=None, precision="bf16") -> dict[str, Any]:
+    """Bridge configuration dimensions to analytical roofline/cache estimates.
+
+    Parameter counts approximate projection and FFN matrices plus embeddings;
+    norms, biases, auxiliary heads and architecture-specific gates are excluded.
+    This does not instantiate a model or claim measured kernel performance.
+    Loops use fixed maximum depth, with uniformly repeated physical layers.
+    """
+    sizes = {"bf16": 2.0, "fp16": 2.0, "fp8": 1.0, "fp4": 0.5}
+    if precision not in sizes:
+        raise ValueError(f"Unsupported precision {precision!r}")
+    length = config.seq_len if seq_len is None else seq_len
+    repeats = config.loop_repeats if config.loop_mode != "none" else 1
+    arch = "gva_kv" if config.mixer == "gva" else config.mixer
+    if getattr(config, "layer_mixers", ()):
+        raise ValueError("Explicit layer_mixers require per-layer systems analysis")
+    every = getattr(config, "hybrid_global_every", 0)
+    if every and arch in {"gdn", "kda", "swa"}:
+        global_mixer = getattr(config, "hybrid_global_mixer", "gqa")
+        hybrids = {("gdn", "gqa"): "hybrid_3_1_gdn_full",
+                   ("kda", "mla"): "hybrid_3_1_kda_mla",
+                   ("swa", "mha"): "hybrid_5_1_swa_full"}
+        if (arch, global_mixer) not in hybrids:
+            raise ValueError("Unsupported hybrid mixer combination")
+        arch = hybrids[arch, global_mixer]
+    if config.loop_mode == "yoco_u":
+        arch = "yoco_u"
+    profile = ArchMemoryProfile(
+        arch_name=arch, n_layers=config.n_layers, d_model=config.d_model,
+        n_heads=config.n_heads, n_kv_heads=config.n_kv_heads, head_dim=config.head_dim,
+        kv_lora_rank=config.kv_lora_rank, rope_head_dim=config.rope_head_dim,
+        window_size=config.window_size, hybrid_global_every=every,
+        kv_bytes_per_elem=sizes[precision], tpa_rank=getattr(config, "tpa_rank", 2),
+        loop_repeats=repeats, cache_repeats=repeats,
+        share_loop_kv=(config.loop_share_global_kv or config.loop_mode == "plt")
+                      and arch != "swa")
+    cache = compute_cache_bytes(profile, length, batch_size)
+    d, h, k, hd = config.d_model, config.n_heads, config.n_kv_heads, config.head_dim
+    # Q/O projections plus the selected K/V projection representation.
+    q_out = 2 * d * h * hd
+    kv_proj = 2 * d * k * hd
+    if arch == "mha":
+        kv_proj = 2 * d * h * hd
+    elif arch == "mqa":
+        kv_proj = 2 * d * hd
+    elif arch == "tpa":
+        kv_proj = 2 * d * profile.tpa_rank * (h + hd)
+    elif arch == "mla":
+        kv_proj = d * (config.kv_lora_rank + config.rope_head_dim) + 2 * config.kv_lora_rank * h * hd
+    moe = config.ffn in {"moe", "latent_moe"}
+    experts, top_k = (config.moe_num_experts, config.moe_top_k) if moe else (1, 1)
+    if experts < 1 or not 1 <= top_k <= experts:
+        raise ValueError("Invalid expert routing proportions")
+    multiplier = 2 if config.ffn in {"gelu", "relu", "relu2"} else 3
+    expert_width = getattr(config, "moe_expert_dim", config.d_ff) if moe else config.d_ff
+    expert = multiplier * d * expert_width
+    shared = (getattr(config, "moe_num_shared", 0) * expert + d * experts) if moe else 0
+    total_layer = q_out + kv_proj + shared + expert * experts
+    active_layer = q_out + kv_proj + shared + expert * top_k
+    embeddings = config.vocab_size * d * (1 if config.tie_embeddings else 2)
+    total = embeddings + config.n_layers * total_layer
+    active = embeddings + config.n_layers * active_layer
+    compute = embeddings + config.n_layers * active_layer * repeats
+    result = analyze_roofline(
+        hardware_id, arch, active / 1e9, total / 1e9, config.n_layers,
+        h, k, hd, length, batch_size=batch_size, precision=precision,
+        weight_bytes=sizes[precision], kv_bytes=sizes[precision],
+        kv_lora_rank=config.kv_lora_rank, rope_head_dim=config.rope_head_dim,
+        params_unique_active_b=active / 1e9, params_compute_active_b=compute / 1e9,
+        loop_repeats=repeats, num_experts=experts, top_k=top_k,
+        expert_fraction=config.n_layers * expert * experts / total if moe else 0.0,
+        tpa_rank=profile.tpa_rank, memory_profile=profile)
+    result["cache"] = {key: value for key, value in cache.items() if not callable(value)}
+    result["params_total_b"] = total / 1e9
+    result["assumptions"]["parameter_count"] = "Analytical matrix estimate; excludes norms, biases and auxiliary modules"
+    result["assumptions"]["loop_depth"] = "All physical layers repeated at fixed maximum depth"
+    return result

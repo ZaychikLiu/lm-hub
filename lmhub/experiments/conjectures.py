@@ -766,6 +766,101 @@ def _mla_oracle(fast, seed):
     return {'qk_normalization':rows,'loop_counts':counts}, 'verified' if ok else 'falsified'
 
 
+def _norm_jacobian_bounds(fast, seed):
+    from lmhub.models.norms import Derf, DyT, ParamFreeRMSNorm, SeedNorm, AVNorm
+    from lmhub.protocol.compute import CostLedger
+    dim = 8
+    rows = {}
+    for cls in (Derf, DyT, ParamFreeRMSNorm, SeedNorm, AVNorm):
+        model = cls(dim)
+        # Bounds apply to these initialized parameters, including epsilon.
+        gain = 2 ** -.5 if cls is SeedNorm else 1.
+        jacobian_bound = (1 / torch.pi ** .5 if cls is Derf else
+                          .5 if cls is DyT else gain / model.eps ** .5)
+        forward_bound = gain * dim ** .5
+        probes = []
+        for scale in (0., 1e-6, 1., 100.):
+            x = (torch.randn(dim) * scale).requires_grad_()
+            cotangent = F.normalize(torch.randn(dim), dim=0)
+            forward, backward = CostLedger(), CostLedger()
+            with forward:
+                y = model(x)
+            with backward:
+                gradients = torch.autograd.grad(y, (x, *model.parameters()), cotangent)
+            jacobian = torch.autograd.functional.jacobian(model, x)
+            spectral_norm = torch.linalg.matrix_norm(jacobian, ord=2)
+            checks = {
+                'finite_forward_backward': bool(torch.isfinite(y).all() and
+                    all(torch.isfinite(g).all() for g in gradients)),
+                'forward_bound': bool(y.norm() <= forward_bound + 1e-4),
+                'jacobian_bound': bool(spectral_norm <= jacobian_bound * (1 + 1e-5)),
+                'input_gradient_bound': bool(gradients[0].norm() <= jacobian_bound * (1 + 1e-5)),
+                'ledger_coverage': not forward.unknown_ops and not backward.unknown_ops,
+                'positive_cost': forward.theory_flops > 0 and backward.theory_flops > 0,
+            }
+            probes.append({'input_scale': scale, 'output_norm': y.norm(),
+                'input_gradient_norm': gradients[0].norm(),
+                'parameter_gradient_norms': [g.norm() for g in gradients[1:]],
+                'jacobian_spectral_norm': spectral_norm, 'checks': checks,
+                'forward_cost': forward.as_dict(), 'backward_cost': backward.as_dict()})
+        rows[cls.__name__] = {'forward_norm_bound': forward_bound,
+            'jacobian_and_unit_cotangent_bound': jacobian_bound, 'probes': probes}
+    ok = all(all(p['checks'].values()) for row in rows.values() for p in row['probes'])
+    return {'norms': rows, 'scope': 'Finite FP32 CPU probes at initialized parameters; parameter gradients are checked for finiteness only.'}, 'verified' if ok else 'falsified'
+
+
+def _rl_bias_variance(fast, seed):
+    from lmhub.rl.algorithms import dr_grpo_loss, gmpo_loss, grpo_loss, dapo_loss, group_advantages
+    algorithms = {'dr_grpo': dr_grpo_loss, 'gmpo': gmpo_loss,
+                  'grpo': grpo_loss, 'dapo': dapo_loss}
+    lengths = torch.tensor([[1, 2, 4, 8]])
+    mask = (torch.arange(8) < lengths.unsqueeze(-1)).float()
+    rewards = torch.tensor([[-2., -1., 1., 2.]])
+    old = torch.full_like(mask, -4.)
+    rows = {}
+    checks = {}
+    for name, objective in algorithms.items():
+        cur = old.clone().requires_grad_()
+        loss = objective(cur, old, old, rewards, mask, kl_coef=0.)
+        grad, = torch.autograd.grad(loss, cur)
+        advantage = group_advantages(rewards, 'none' if name == 'dr_grpo' else 'group_std')
+        denominator = (32 if name == 'dr_grpo' else mask.sum() if name == 'dapo'
+                       else 4 * lengths.unsqueeze(-1))
+        expected = -advantage.unsqueeze(-1) * mask / denominator
+        scaled = cur.detach().requires_grad_()
+        scaled_loss = objective(scaled, old, old, 3 * rewards, mask, kl_coef=0.)
+        scaled_grad, = torch.autograd.grad(scaled_loss, scaled)
+        checks[name + '_normalization_oracle'] = bool(torch.allclose(grad, expected, atol=1e-7))
+        checks[name + '_reward_scale'] = bool(torch.allclose(scaled_grad, grad * (3 if name == 'dr_grpo' else 1), atol=1e-7))
+        rows[name] = {'on_policy_loss': loss, 'per_response_gradient_mass': grad.sum(-1),
+                      'per_token_gradient': grad[..., 0]}
+    # Same bounded finite log-ratio rollouts for every objective. Pessimistic
+    # PPO/GMPO clipping does not globally cap adverse-side importance ratios.
+    delta = torch.linspace(-2., 2., mask.numel()).reshape_as(mask)
+    ratio = delta.exp()[mask.bool()]
+    variance_bound = (torch.exp(torch.tensor(2.)) - torch.exp(torch.tensor(-2.))).square() / 4
+    checks['finite_rollout_ratio_variance_bound'] = bool(ratio.var(unbiased=False) <= variance_bound)
+    advantage = group_advantages(rewards).unsqueeze(-1)
+    clipped = delta.clamp(-.4, .4)
+    pessimistic = torch.where(advantage >= 0, torch.minimum(delta, clipped), torch.maximum(delta, clipped))
+    geometric_ratio = ((pessimistic * mask).sum(-1) / lengths).exp()
+    checks['finite_gmpo_ratio_variance_bound'] = bool(geometric_ratio.var(unbiased=False) <= variance_bound)
+    for name, objective in algorithms.items():
+        cur = (old + delta).requires_grad_()
+        loss = objective(cur, old, old, rewards, mask, kl_coef=0.)
+        gradient, = torch.autograd.grad(loss, cur)
+        checks[name + '_finite_off_policy'] = bool(torch.isfinite(loss) and torch.isfinite(gradient).all())
+        checks[name + '_masked_gradient_zero'] = bool((gradient[~mask.bool()] == 0).all())
+        rows[name].update({'off_policy_loss': loss, 'off_policy_gradient_norm': gradient.norm()})
+        if name == 'gmpo':
+            oracle = -(geometric_ratio * advantage.squeeze(-1)).mean()
+            checks['gmpo_geometric_oracle'] = bool(torch.allclose(loss, oracle, atol=1e-6))
+    return {'algorithms': rows, 'checks': checks, 'token_ratio_variance': ratio.var(unbiased=False),
+        'gmpo_pessimistic_ratio_variance': geometric_ratio.var(unbiased=False),
+        'finite_rollout_variance_bound': variance_bound,
+        'scope': 'Dr GRPO removes the response-length denominator and reward-standard-deviation normalization on this probe. DAPO shares token weights but retains reward whitening; GRPO and GMPO retain response-length averaging. No general bias elimination or variance superiority claim.'}, 'verified' if all(checks.values()) else 'falsified'
+
+
 _SPECS = [
  ('beta_householder_bf16_ceiling','Householder beta ceiling','numerics','Householder delta-rule BF16 stability analysis','Beta above two amplifies a repeated unit-key component.',_beta,'Same initial state, keys and recurrence count.','Repeated-key worst case; BF16 arithmetic is a diagnostic, production state stays FP32.'),
  ('v_quant_mxfp8_causality_leak','Causal V quantization','causality','Causal V MXFP8 quantization analysis','Shared sequence scales leak suffix outliers into prefix outputs.',_vquant,'Fixed causal Q/K; only future V changes.','Portable E4M3 simulation, not a hardware MXFP8 kernel.'),
@@ -797,6 +892,8 @@ _SPECS = [
  ('mor_moe_joint_routing_and_fragmentation','Joint depth and expert routing','routing','Joint depth and expert routing','Joint depth and expert routing',_mor_fragmentation,'Identical features, deterministic hash expert routing and monotone halting.','Padded slots are analytical; no device dispatch speed claim.'),
  ('sparse_moe_algorithmic_vs_executed_flops_audit','Sparse expert cost accounting','compute','Sparse expert cost accounting','Sparse expert cost accounting',_sparse_cost,'Same architecture dimensions and optimizer amortization.','Algorithmic top-k cost differs from dense reference execution.'),
  ('mla_qknorm_absorption_and_loop_count_params_oracle','Latent attention and depth oracles','oracles','Latent attention and depth oracles','Latent attention and depth oracles',_mla_oracle,'Identical attention weights; independent parameter and execution counts.','Single-token FP32 attention algebra and micro-model counts.'),
+ ('derf_vs_dyt_and_norm_jacobian_bounds','Normalization Jacobian bounds','numerics','Normalization finite gradient probes','Initialized norms satisfy explicit forward and Jacobian bounds on finite probes.',_norm_jacobian_bounds,'Shared dimensions and input scales with unit cotangents; forward/backward CostLedger coverage.','Finite initialized-parameter checks, not a proof about learned parameters or training stability.'),
+ ('dr_grpo_and_gmpo_variance_stability','Policy normalization and ratio variance','rl','Policy objective finite rollout probes','Fixed-denominator Dr GRPO and geometric GMPO match their normalization oracles.',_rl_bias_variance,'Identical rewards, variable lengths, finite log ratios and zero KL.','Finite rollout bounds do not establish universal variance reduction or statistical unbiasedness.'),
 ]
 CONJECTURE_LABS: dict[str, dict] = {
     key: {'id':key,'title':title,'category':category,'source_provenance':source,
@@ -822,6 +919,12 @@ def run_conjecture(lab_id: str, *, fast: bool = False, seed: int = 42) -> dict:
         serialized = json.dumps(result,allow_nan=False)
         if re.search(r'(?:[A-Za-z]:[\\/]|/(?:Users|home)/)', serialized):
             raise ValueError('Local path in conjecture result')
+        # Execution verification is separate from the scientific verdict:
+        # mixed/mechanism-only outcomes remain visible without being promoted.
+        result['status'] = 'failed' if verdict == 'falsified' else 'verified'
+        result['verification_scope'] = (
+            'finite seeded probe execution; hypothesis outcome is reported separately in verdict'
+        )
         return result
     finally:
         torch.set_num_threads(threads)
@@ -830,5 +933,6 @@ def run_conjecture(lab_id: str, *, fast: bool = False, seed: int = 42) -> dict:
 def run_all_conjectures(*, fast: bool = False, seed: int = 42) -> dict:
     """Run every registered lab in stable registration order."""
     return {'schema':'lmhub-conjectures-v1','seed':seed,'fast':fast,
+            'tier':'T0','tier_label':'T0 Micro-CPU Reference',
             'lab_count':len(CONJECTURE_LABS),
             'labs':[run_conjecture(key,fast=fast,seed=seed) for key in CONJECTURE_LABS]}

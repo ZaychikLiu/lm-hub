@@ -16,7 +16,9 @@ from torch.optim import Optimizer
 
 from ..models.registry import build_model, get_preset
 from ..optim.parity import check_chunk_vs_recurrent_parity
-from ..optim.optimizers import build_optimizer, HybridOptimizer, Muon, HyperballOptimizer
+from ..optim.optimizers import (build_optimizer, HybridOptimizer, Muon, HyperballOptimizer,
+                                SUPPORTED_OPTIMIZERS, SSO, MuonR, Scion,
+                                ScheduledMuon, TransportMuon, Dion, Echelon, PolarAdamW)
 
 
 def apply_mup_scaling(
@@ -32,7 +34,7 @@ def apply_mup_scaling(
     if (not all(math.isfinite(v) for v in (base_width, base_lr, weight_decay))
             or base_width <= 0 or base_lr <= 0 or weight_decay < 0):
         raise ValueError("base_width/base_lr must be positive; decay nonnegative")
-    supported = {"adamw", "muon_hybrid", "normuon_hybrid", "cautious_adamw", "hyperball_hybrid"}
+    supported = SUPPORTED_OPTIMIZERS
     if optimizer_name not in supported:
         raise ValueError(f"Unknown optimizer: {optimizer_name}")
     width, depth = model.config.d_model, model.config.n_layers
@@ -74,7 +76,7 @@ def apply_mup_scaling(
         groups = []
         for original in child.param_groups:
             for p in original["params"]:
-                role = role_by_id[id(p)]
+                role = role_by_id.get(id(p), original.get("role", "unclassified"))
                 group = {**original, "params": [p], "role": role}
                 lr, decay = base_lr, weight_decay
                 if role in {"norm_1d", "gate_1d", "memory_no_wd"} or p.ndim < 2:
@@ -86,7 +88,11 @@ def apply_mup_scaling(
                     ratio = p.shape[0] / p.reshape(p.shape[0], -1).shape[1]
                     # Muon already multiplies by sqrt(max(1, ratio)).
                     lr = base_lr * math.sqrt(ratio / max(1.0, ratio))
-                if isinstance(child, HyperballOptimizer):
+                if isinstance(child, (Muon, ScheduledMuon, TransportMuon, Dion, Echelon, PolarAdamW)):
+                    # Polar steps carry their own matrix scaling. Their decay
+                    # must not acquire the Adam-specific sqrt(width) factor.
+                    decay = weight_decay
+                if isinstance(child, (HyperballOptimizer, SSO, MuonR, Scion)):
                     decay = 0.0
                 group.update(lr=lr, weight_decay=decay)
                 groups.append(group)
@@ -112,6 +118,8 @@ def run_coordinate_check(
     activations would trivially make every width look stable. Slopes are ordinary
     least-squares log(metric) versus log(width), with zero differences undefined.
     """
+    from ..models.mixers.linear import LINEAR_MIXER_TYPES
+
     if steps < 1 or len(widths) < 2 or len(set(widths)) != len(widths):
         raise ValueError("Require positive steps and at least two distinct widths")
     if any(w < 16 or w % 8 for w in widths):
@@ -151,9 +159,7 @@ def run_coordinate_check(
                         for group in optimizer.param_groups:
                             if group.get("role") in {"norm_1d", "gate_1d", "memory_no_wd"}:
                                 group["weight_decay"] = 0.0
-                    linear_mixers = {"deltaformer", "retnet", "gla", "deltanet", "gdn", "kda",
-                                     "gdn2", "stable_gdn2", "mamba2", "ttt_linear", "titans"}
-                    applicable = (bool(linear_mixers.intersection(config.resolved_layer_mixers()))
+                    applicable = (bool(set(LINEAR_MIXER_TYPES).intersection(config.resolved_layer_mixers()))
                                   or config.family in {"linear", "hybrid"})
                     parity = {"skipped": True, "reason": "No linear/recurrent mixer configured"}
                     if applicable:

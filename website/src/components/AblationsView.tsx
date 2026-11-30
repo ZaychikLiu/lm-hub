@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { useElementWidth } from '../lib/useElementWidth';
+import React, { useEffect, useMemo, useState } from 'react';
 import type {
   AblationSuite,
   ConjectureLab,
@@ -13,6 +14,8 @@ interface AblationsViewProps {
   labsInput: Record<string, ConjectureLab> | ConjectureLab[];
   verticalTracks: VerticalTracks;
   lang: Lang;
+  initialSuiteId?: string | null;
+  initialLabId?: string | null;
 }
 
 const LABS_PER_PAGE = 8;
@@ -28,8 +31,9 @@ function formatScalar(v: unknown): string {
   return String(v);
 }
 
-const Sparkline: React.FC<{ values: number[]; stroke?: string }> = ({
+const Sparkline: React.FC<{ values: number[]; stroke?: string; lang: Lang }> = ({
   values,
+  lang,
   stroke = 'var(--blue)',
 }) => {
   const finite = values.filter(Number.isFinite);
@@ -54,14 +58,14 @@ const Sparkline: React.FC<{ values: number[]; stroke?: string }> = ({
         <polyline fill="none" stroke={stroke} strokeWidth={1.8} points={pts} />
       </svg>
       <span className="mono nowrap-num" style={{ fontSize: 11.5, color: 'var(--ink-soft)' }}>
-        {formatScalar(finite[0])} → {formatScalar(finite[finite.length - 1])} ({finite.length} pts)
+        {formatScalar(finite[0])} → {formatScalar(finite[finite.length - 1])} ({finite.length} {lang === 'zh' ? '点' : 'pts'})
       </span>
     </div>
   );
 };
 
 /** Recursive formatter: guarantees ZERO literal "[object Object]" and ZERO float-CSV walls. */
-const MetricValueNode: React.FC<{ value: unknown; depth?: number }> = ({ value, depth = 0 }) => {
+const MetricValueNode: React.FC<{ value: unknown; depth?: number; lang: Lang }> = ({ value, depth = 0, lang }) => {
   if (value === null || value === undefined || typeof value === 'number' || typeof value === 'boolean' || typeof value === 'string') {
     return <span className="mono">{formatScalar(value)}</span>;
   }
@@ -69,14 +73,14 @@ const MetricValueNode: React.FC<{ value: unknown; depth?: number }> = ({ value, 
   if (Array.isArray(value)) {
     if (value.every((x) => typeof x === 'number')) {
       const nums = value as number[];
-      if (nums.length >= 4) return <Sparkline values={nums} />;
+      if (nums.length >= 4) return <Sparkline values={nums} lang={lang} />;
       return <span className="mono">[{nums.map((n) => formatScalar(n)).join(', ')}]</span>;
     }
     if (value.every((x) => Array.isArray(x) && (x as unknown[]).every((y) => typeof y === 'number'))) {
       const flat = (value as number[][]).flat();
       return (
         <span className="mono">
-          {value.length}×{(value[0] as number[])?.length ?? 0} matrix ({formatScalar(Math.min(...flat))}..{formatScalar(Math.max(...flat))})
+          {value.length}×{(value[0] as number[])?.length ?? 0} {lang === 'zh' ? '矩阵' : 'matrix'} ({formatScalar(Math.min(...flat))}..{formatScalar(Math.max(...flat))})
         </span>
       );
     }
@@ -85,7 +89,7 @@ const MetricValueNode: React.FC<{ value: unknown; depth?: number }> = ({ value, 
     }
     if (value.length > 0 && value.every((x) => x && typeof x === 'object' && !Array.isArray(x))) {
       const rows = value as Array<Record<string, unknown>>;
-      const cols = Object.keys(rows[0]).slice(0, 4);
+      const cols = Object.keys(rows[0] ?? {}).slice(0, 4);
       return (
         <div className="lab-subpills">
           {rows.slice(0, 4).map((r, i) => (
@@ -93,11 +97,11 @@ const MetricValueNode: React.FC<{ value: unknown; depth?: number }> = ({ value, 
               {cols.map((c) => `${c}=${formatScalar(r[c])}`).join(' ')}
             </span>
           ))}
-          {rows.length > 4 && <span className="lab-subpill">+{rows.length - 4} more</span>}
+          {rows.length > 4 && <span className="lab-subpill">+{rows.length - 4} {lang === 'zh' ? '项' : 'more'}</span>}
         </div>
       );
     }
-    return <span className="mono">{value.length} items</span>;
+    return <span className="mono">{value.length} {lang === 'zh' ? '项' : 'items'}</span>;
   }
 
   if (typeof value === 'object') {
@@ -108,7 +112,7 @@ const MetricValueNode: React.FC<{ value: unknown; depth?: number }> = ({ value, 
         <div className="lab-subpills">
           {entries.map(([k, v]) => (
             <span key={k} className="lab-subpill mono">
-              {k}: <MetricValueNode value={v} depth={depth + 1} />
+              {k}: <MetricValueNode lang={lang} value={v} depth={depth + 1} />
             </span>
           ))}
         </div>
@@ -119,7 +123,7 @@ const MetricValueNode: React.FC<{ value: unknown; depth?: number }> = ({ value, 
         {entries.map(([k, v]) => (
           <div key={k} style={{ fontSize: 12, display: 'flex', flexWrap: 'wrap', gap: '4px 8px', alignItems: 'baseline' }}>
             <span className="mono" style={{ color: 'var(--muted)' }}>{k}:</span>
-            <MetricValueNode value={v} depth={depth + 1} />
+            <MetricValueNode lang={lang} value={v} depth={depth + 1} />
           </div>
         ))}
       </div>
@@ -134,6 +138,8 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
   labsInput,
   verticalTracks,
   lang,
+  initialSuiteId,
+  initialLabId,
 }) => {
   const suites = useMemo(
     () => (Array.isArray(suitesInput) ? suitesInput : Object.values(suitesInput)),
@@ -144,25 +150,23 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
     [labsInput],
   );
 
-  const [selectedSuiteId, setSelectedSuiteId] = useState<string>(suites[0]?.suite ?? '');
+  const [selectedSuiteId, setSelectedSuiteId] = useState<string>(initialSuiteId ?? suites[0]?.suite ?? '');
   const [labCategory, setLabCategory] = useState<string>('all');
-  const [labSearch, setLabSearch] = useState('');
+  const [labSearch, setLabSearch] = useState(initialLabId ?? '');
   const [labPage, setLabPage] = useState(0);
   const [armSort, setArmSort] = useState<'default' | 'val_bpb' | 'mqar_acc'>('default');
   const [hoverArm, setHoverArm] = useState<string | null>(null);
 
-  const barWrapRef = useRef<HTMLDivElement>(null);
-  const [barWidth, setBarWidth] = useState(740);
-
+  useEffect(() => { if (initialSuiteId) setSelectedSuiteId(initialSuiteId); }, [initialSuiteId]);
   useEffect(() => {
-    const el = barWrapRef.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
-    const obs = new ResizeObserver(([entry]) => {
-      if (entry) setBarWidth(Math.max(300, Math.round(entry.contentRect.width)));
-    });
-    obs.observe(el);
-    return () => obs.disconnect();
-  }, []);
+    if (!initialLabId) return;
+    setLabSearch(initialLabId); setLabCategory('all'); setLabPage(0);
+  }, [initialLabId]);
+  useEffect(() => {
+    if (initialLabId) document.getElementById(`lab-${initialLabId}`)?.scrollIntoView?.({ block: 'start' });
+  }, [initialLabId, labSearch]);
+
+  const [barWrapRef, barWidth] = useElementWidth<HTMLDivElement>(740);
 
   const activeSuite = suites.find((s) => s.suite === selectedSuiteId) ?? suites[0];
 
@@ -256,9 +260,9 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
           <h2 style={{ margin: 0, fontSize: 17, fontWeight: 650, color: 'var(--ink-strong)' }}>
             {t(lang, 'suitesHeading')}
           </h2>
-          <div className="seg-group" role="group" aria-label="Sort ablation arms">
+          <div className="seg-group" role="group" aria-label={lang === 'zh' ? '消融组排序' : 'Sort ablation arms'}>
             <button type="button" className={`seg-btn ${armSort === 'default' ? 'active' : ''}`} onClick={() => setArmSort('default')}>
-              Order
+              {lang === 'zh' ? '默认顺序' : 'Order'}
             </button>
             <button type="button" className={`seg-btn ${armSort === 'val_bpb' ? 'active' : ''}`} onClick={() => setArmSort('val_bpb')}>
               {t(lang, 'valBpb')}
@@ -269,7 +273,7 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
           </div>
         </div>
 
-        <div className="chip-list" role="tablist" aria-label="Ablation suites">
+        <div className="chip-list" role="tablist" aria-label={lang === 'zh' ? '消融套件' : 'Ablation suites'}>
           {suites.map((s) => (
             <button
               key={s.suite}
@@ -298,9 +302,9 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
                   {t(lang, 'anchorWord')}: <strong className="mono">{activeSuite.anchor_arm}</strong>
                 </div>
                 <div>{activeSuite.source_provenance}</div>
-                {Boolean((activeSuite as unknown as Record<string, unknown>).comparison_basis) && (
+                {Boolean(activeSuite.comparison_basis) && (
                   <div className="mono" style={{ fontSize: 11.5 }}>
-                    {String((activeSuite as unknown as Record<string, unknown>).comparison_basis)}
+                    {String(activeSuite.comparison_basis)}
                   </div>
                 )}
               </div>
@@ -459,7 +463,7 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
           <input
             type="search"
             className="search-input"
-            placeholder={lang === 'zh' ? '筛选验证实验室（如 rope, fp4, muon）...' : 'Filter 30 labs (e.g. rope, fp4, muon)...'}
+            placeholder={lang === 'zh' ? `筛选 ${labs.length} 个验证实验室（如 rope, fp4, muon）...` : `Filter ${labs.length} labs (e.g. rope, fp4, muon)...`}
             value={labSearch}
             onChange={(e) => {
               setLabSearch(e.target.value);
@@ -468,7 +472,7 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
           />
         </div>
 
-        <div className="chip-list" role="tablist" aria-label="Verification lab categories">
+        <div className="chip-list" role="tablist" aria-label={lang === 'zh' ? '验证实验类别' : 'Verification lab categories'}>
           {categories.map((cat) => (
             <button
               key={cat}
@@ -515,7 +519,7 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
                   verdictLower.includes('demonstrated');
                 const metricEntries = Object.entries(lab.metrics ?? {});
                 return (
-                  <article key={lab.id} className="card">
+                  <article key={lab.id} id={`lab-${lab.id}`} className="card">
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10, marginBottom: 8, flexWrap: 'wrap' }}>
                       <div>
                         <span className="status-badge info" style={{ marginBottom: 6 }}>
@@ -545,7 +549,7 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
                         {metricEntries.map(([k, v]) => (
                           <div key={k} className="lab-metric-card">
                             <div className="lab-metric-label">{k}</div>
-                            <MetricValueNode value={v} />
+                            <MetricValueNode lang={lang} value={v} />
                           </div>
                         ))}
                       </div>
@@ -558,7 +562,7 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
             {labPageCount > 1 && (
               <div className="pagination-bar">
                 <span>
-                  {t(lang, 'pageWord')} {safeLabPage + 1} / {labPageCount} · {filteredLabs.length} labs
+                  {t(lang, 'pageWord')} {safeLabPage + 1} / {labPageCount} · {filteredLabs.length} {lang === 'zh' ? '实验' : 'labs'}
                 </span>
                 <div className="page-nums">
                   <button
@@ -669,7 +673,7 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
                   {t(lang, 'hmacLabel')}: {String(verticalTracks.gym_demo.evidence_verified)}
                 </span>
               </div>
-              <MetricValueNode value={verticalTracks.gym_demo.budget_after} />
+              <MetricValueNode lang={lang} value={verticalTracks.gym_demo.budget_after} />
             </div>
           </div>
 

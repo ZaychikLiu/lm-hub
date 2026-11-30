@@ -29,7 +29,7 @@ def test_canonical_isoflop_shootout_admission_and_required_measurements():
     assert result['anchor'] == 'dense_gqa'
     rows = {row['preset']: row for row in result['results']}
     assert set(rows) == set(DEFAULT_PRESETS)
-    assert len(rows) == 22
+    assert len(rows) == len(DEFAULT_PRESETS)
     assert rows['dense_mha']['config']['n_kv_heads'] == rows['dense_mha']['config']['n_heads']
     assert 'dense_gqa' in rows
     for name, row in rows.items():
@@ -82,7 +82,7 @@ def test_public_mechanism_ablation_arms_and_bilingual_rules():
     assert ABLATION_SUITES['residual_highways']['arms']['Model Carving'] == dict(carving_gates=True)
     assert ABLATION_SUITES['loop_depth_triple_aligned']['arms']['URM (ConvSwiGLU+TBPTL)'] == dict(
         ffn='conv_swiglu', loop_mode='fixed_recursive', loop_repeats=4, loop_truncate_bptt=2)
-    assert [rule['rank'] for rule in ENGINEERING_RULES] == list(range(1, 32))
+    assert [rule['rank'] for rule in ENGINEERING_RULES] == list(range(1, len(ENGINEERING_RULES) + 1))
     for rule in ENGINEERING_RULES[-3:]:
         for field in ('domain', 'pitfall', 'rule', 'zh_domain', 'zh_pitfall', 'zh_rule'):
             assert rule[field]
@@ -163,12 +163,14 @@ def test_all_thirty_conjecture_labs_return_finite_portable_evidence():
         'mor_moe_joint_routing_and_fragmentation',
         'sparse_moe_algorithmic_vs_executed_flops_audit',
         'mla_qknorm_absorption_and_loop_count_params_oracle',
+        'derf_vs_dyt_and_norm_jacobian_bounds',
+        'dr_grpo_and_gmpo_variance_stability',
     }
-    assert len(expected) == 30
+    assert len(expected) == 32
     assert set(CONJECTURE_LABS) == expected
     report = run_all_conjectures(fast=True)
-    assert report['lab_count'] == 30
-    assert len(report['labs']) == 30
+    assert report['lab_count'] == 32
+    assert len(report['labs']) == 32
     assert {lab['id'] for lab in report['labs']} == expected
     for lab in report['labs']:
         assert isinstance(lab['metrics'], dict) and lab['metrics'], lab['id']
@@ -306,7 +308,7 @@ def test_observatory_export_wiring_atlas_counts_and_strict_json(monkeypatch, tmp
     monkeypatch.setattr(ablations, 'run_all_ablation_suites', lambda *, fast: {
         'suites': {name: {'suite': name} for name in ablations.ABLATION_SUITES}})
     monkeypatch.setattr(conjectures, 'run_all_conjectures', lambda *, fast: {
-        'labs': [{'id': name} for name in conjectures.CONJECTURE_LABS], 'lab_count': 30})
+        'labs': [{'id': name} for name in conjectures.CONJECTURE_LABS], 'lab_count': 32})
     vertical = {name: {'completed': True} for name in ('dlm_multiepoch', 'rlvr_compare', 'gym_demo')}
     monkeypatch.setattr(module, 'run_vertical_tracks', lambda *, fast: vertical)
     paths = module.export_observatory_data(tmp_path, fast=True)
@@ -314,18 +316,20 @@ def test_observatory_export_wiring_atlas_counts_and_strict_json(monkeypatch, tmp
     exported, atlas = [json.loads(path.read_text()) for path in paths]
     assert set(exported) == {*sections, 'ablations', 'conjectures', 'vertical_tracks'}
     for name in sections:
-        assert exported[name] == ({**benchmark[name], "tier": "T0"} if name in ("isoflop", "scaling", "mup") else benchmark[name])
+        expected_sec = ({**benchmark[name], "tier": "T0", "tier_label": "T0 Micro-CPU Reference"}
+                        if name in ("isoflop", "scaling", "mup") else benchmark[name])
+        assert exported[name] == expected_sec
     assert set(exported['ablations']['suites']) == set(ablations.ABLATION_SUITES)
     assert len(exported['ablations']['suites']) == 14
     assert {lab['id'] for lab in exported['conjectures']['labs']} == set(conjectures.CONJECTURE_LABS)
-    assert exported['conjectures']['lab_count'] == len(exported['conjectures']['labs']) == 30
+    assert exported['conjectures']['lab_count'] == len(exported['conjectures']['labs']) == 32
     assert exported['vertical_tracks'] == vertical
-    assert atlas['preset_count'] == len(atlas['presets']) == len(audited) == 143
+    assert atlas['preset_count'] == len(atlas['presets']) == len(audited) == 201
     assert atlas['plugin_count'] == len(atlas['plugins']) == 8
     assert len(atlas['engineering_rules']) == 31
     assert atlas['schema'] == 'lmhub-research-atlas-v1'
     assert len(atlas['design_timeline']) == 7
-    assert atlas['landscape']['preset_count'] == 143
+    assert atlas['landscape']['preset_count'] == 201
     assert atlas['landscape']['plugin_count'] == 8
     assert atlas['landscape']['domain_count'] == len(atlas['landscape']['domains']) == 12
     assert atlas['landscape']['rule_count'] == 31

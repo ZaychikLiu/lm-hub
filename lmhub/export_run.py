@@ -158,6 +158,14 @@ def check(root='.'):
     from lmhub.protocol.spec import Protocol
     root = Path(root)
     errors, checked, error_codes = [], [], {}
+    shared_json, source_fingerprints = {}, {}
+    shared_paths = {root / 'website/src/data/benchmark_data.json', root / 'results/methods/index.json'}
+
+    def read_shared(path):
+        if path not in shared_json:
+            shared_json[path] = read_json(path)
+        return shared_json[path]
+
     paths = sorted({path for pattern in ('results/runs/*.json', 'results/methods/*.json',
         'results/arena/*.json', 'evidence/audits/*.json', 'evidence/costs/*.json', 'configs/scaling/t3.json')
         for path in root.glob(pattern)})
@@ -167,7 +175,8 @@ def check(root='.'):
     for path in paths:
         label = path.relative_to(root).as_posix()
         try:
-            item = read_json(path)
+            # Keep the cached index sealed for subsequent cross-artifact lookups.
+            item = dict(read_shared(path)) if path in shared_paths else read_json(path)
             _portable(item)
             seal = item.pop('record_fingerprint')
             if seal != digest(item):
@@ -197,7 +206,10 @@ def check(root='.'):
                     if not _cost_proof_matches(proof, actual):
                         raise ValueError('Cost proof mismatch')
                     # Trace costs first so lazy model imports cannot enter the source trace.
-                    if entry['source_fingerprint'] != method_source_fingerprint(config):
+                    config_key = json.dumps(config.to_dict(), sort_keys=True, separators=(',', ':'))
+                    if config_key not in source_fingerprints:
+                        source_fingerprints[config_key] = method_source_fingerprint(config)
+                    if entry['source_fingerprint'] != source_fingerprints[config_key]:
                         raise ValueError('Source mismatch')
                 if isinstance(entry.get('protocol'), dict):
                     protocol_hash = (hashlib.sha256(json.dumps(entry['protocol'], sort_keys=True).encode()).hexdigest()
@@ -205,7 +217,7 @@ def check(root='.'):
                     if protocol_hash != entry['protocol_fingerprint']:
                         raise ValueError('Protocol mismatch')
                 if entry.get('benchmark_section'):
-                    benchmark = read_json(root / 'website/src/data/benchmark_data.json')
+                    benchmark = read_shared(root / 'website/src/data/benchmark_data.json')
                     row = next(row for row in benchmark[entry['benchmark_section']]['results'] if row['preset'] == entry['method_id'])
                     if entry['benchmark_row_fingerprint'] != digest(row):
                         raise ValueError('Benchmark mismatch')
@@ -250,7 +262,7 @@ def check(root='.'):
             if item['schema'] == 'lmhub-cost-proof-v1' and item['anchor_flops_per_token'] != item['cost_proof']['flops_per_token']:
                 raise ValueError('Anchor mismatch')
             if item['schema'] == 'lmhub-arena-card-v1':
-                method = next(m for m in read_json(root / 'results/methods/index.json')['methods'] if m['id'] == item['methodId'])
+                method = next(m for m in read_shared(root / 'results/methods/index.json')['methods'] if m['id'] == item['methodId'])
                 if item['modelHash'] != method['config_fingerprint'] or item['protocolHash'] != method['protocol_fingerprint']:
                     raise ValueError('Arena fingerprint mismatch')
                 expected_metrics = {'flops_per_token': method['cost_proof']['flops_per_token'], 'params_total': method['cost_proof']['params_total'], 'dev_bpb': None}

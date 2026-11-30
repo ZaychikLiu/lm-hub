@@ -1,26 +1,11 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useState } from 'react';
+import { DialogShell } from './DialogShell';
+import { docsUrl } from '../lib/routes';
 import type { ArenaCard, IsoFlopRow, Lang, PresetRecord, Theme } from '../lib/types';
 import { familyLabel, t } from '../lib/i18n';
 import { toneForFamily } from '../lib/palette';
 import { fmtBytes, fmtCount, fmtFlops, fmtNum, fmtPct } from '../lib/math';
 import { ArchDiagram } from './ArchDiagram';
-
-function useModalLock(isOpen: boolean, closeRef: React.RefObject<HTMLButtonElement | null>, onClose: () => void) {
-  useEffect(() => {
-    if (!isOpen) return;
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    closeRef.current?.focus();
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => {
-      document.body.style.overflow = prevOverflow;
-      window.removeEventListener('keydown', onKey);
-    };
-  }, [isOpen, closeRef, onClose]);
-}
 
 interface ModelDrawerProps {
   preset: PresetRecord | null;
@@ -28,6 +13,7 @@ interface ModelDrawerProps {
   lang: Lang;
   theme: Theme;
   onClose: () => void;
+  onPinPreset?: (name: string) => void;
   onLoadInComposer: (preset: PresetRecord) => void;
 }
 
@@ -38,17 +24,20 @@ export const ModelDrawer: React.FC<ModelDrawerProps> = ({
   theme,
   onClose,
   onLoadInComposer,
+  onPinPreset,
 }) => {
-  const closeRef = useRef<HTMLButtonElement>(null);
-  useModalLock(Boolean(preset), closeRef, onClose);
 
+  const [copyStatus, setCopyStatus] = useState('');
   if (!preset) return null;
+  const copy = async (format: string) => {
+    const text = format === "JSON" ? JSON.stringify(preset.config_summary, null, 2) : format === "Python" ? `from lmhub.models.registry import get_preset\nconfig = get_preset("${preset.name}")` : `python3 -m lmhub train --preset ${preset.name} --steps 60 --output runs/${preset.name}`;
+    try { await navigator.clipboard.writeText(text); setCopyStatus(lang === "zh" ? "已复制" : "Copied"); } catch { setCopyStatus(lang === "zh" ? "复制失败" : "Copy failed"); }
+  };
   const tone = toneForFamily(preset.family, theme);
   const cfg = preset.config_summary;
 
   return (
-    <div className="drawer-backdrop" onClick={onClose} role="dialog" aria-modal="true" aria-label={preset.title}>
-      <div className="drawer-panel" onClick={(e) => e.stopPropagation()}>
+    <DialogShell label={preset.title} onClose={onClose} drawer>
         <div className="modal-head">
           <div>
             <span
@@ -62,11 +51,20 @@ export const ModelDrawer: React.FC<ModelDrawerProps> = ({
               {preset.name} · #{preset.config_fingerprint.slice(0, 10)}
             </div>
           </div>
-          <button ref={closeRef} type="button" className="close-btn" onClick={onClose} aria-label={t(lang, 'closeWord')}>
+          <button type="button" className="close-btn" onClick={onClose} aria-label={t(lang, 'closeWord')}>
             ×
           </button>
         </div>
 
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 12 }}>
+          {['JSON', 'Python', 'CLI'].map((format) => (
+            <button key={format} type="button" className="btn-secondary" onClick={() => void copy(format)}>
+              {format === 'JSON' ? (lang === 'zh' ? '复制摘要 JSON' : 'Copy Summary JSON') : `${lang === 'zh' ? '复制' : 'Copy'} ${format}`}
+            </button>
+          ))}
+          {onPinPreset && <button type="button" className="btn-secondary" onClick={() => onPinPreset(preset.name)}>{lang === 'zh' ? '加入对比' : 'Pin to compare'}</button>}
+          <span role="status">{copyStatus}</span>
+        </div>
         <p style={{ margin: '0 0 14px', fontSize: 14.5, color: 'var(--ink)' }}>{preset.tagline}</p>
 
         <div className="card" style={{ padding: 12, marginBottom: 14 }}>
@@ -74,7 +72,7 @@ export const ModelDrawer: React.FC<ModelDrawerProps> = ({
         </div>
 
         <div style={{ fontSize: 12, fontWeight: 650, color: 'var(--muted)', marginBottom: 6 }}>
-          Static Preflight Cost Audit (d={cfg.d_model}, L={cfg.n_layers}, zero weight alloc)
+          {lang === 'zh' ? '静态成本预检' : 'Static Preflight Cost Audit'} (d={cfg.d_model}, L={cfg.n_layers}, {lang === 'zh' ? '不分配权重' : 'zero weight alloc'})
         </div>
         <div className="kv-grid" style={{ marginBottom: 14 }}>
           <div className="kv-item">
@@ -136,19 +134,19 @@ export const ModelDrawer: React.FC<ModelDrawerProps> = ({
 
         <div className="kv-grid" style={{ marginBottom: 18 }}>
           <div className="kv-item">
-            <span>Mixer / PE</span>
+            <span>{lang === 'zh' ? '混合器 / 位置编码' : 'Mixer / PE'}</span>
             <strong>{cfg.mixer} · {cfg.pe}</strong>
           </div>
           <div className="kv-item">
-            <span>Residual / Norm</span>
+            <span>{lang === 'zh' ? '残差 / 归一化' : 'Residual / Norm'}</span>
             <strong>{cfg.residual} · {cfg.norm}</strong>
           </div>
           <div className="kv-item">
-            <span>FFN / Loop</span>
+            <span>{lang === 'zh' ? '前馈 / 循环' : 'FFN / Loop'}</span>
             <strong>{cfg.ffn} · {cfg.loop_mode}</strong>
           </div>
           <div className="kv-item">
-            <span>Width / Layers / Heads</span>
+            <span>{lang === 'zh' ? '宽度 / 层数 / 注意力头' : 'Width / Layers / Heads'}</span>
             <strong>d={cfg.d_model} · L={cfg.n_layers} · H={cfg.n_heads}/{cfg.n_kv_heads}</strong>
           </div>
         </div>
@@ -177,8 +175,7 @@ export const ModelDrawer: React.FC<ModelDrawerProps> = ({
             {t(lang, 'loadInComposer')}
           </button>
         </div>
-      </div>
-    </div>
+    </DialogShell>
   );
 };
 
@@ -199,8 +196,6 @@ export const ExperimentModal: React.FC<ExperimentModalProps> = ({
   onClose,
   onOpenDrawer,
 }) => {
-  const closeRef = useRef<HTMLButtonElement>(null);
-  useModalLock(Boolean(run), closeRef, onClose);
 
   if (!run) return null;
 
@@ -226,8 +221,7 @@ export const ExperimentModal: React.FC<ExperimentModalProps> = ({
   const triple = run.triple_alignment as Record<string, unknown> | null | undefined;
 
   return (
-    <div className="modal-backdrop" onClick={onClose} role="dialog" aria-modal="true" aria-label={run.preset}>
-      <div className="modal-dialog" onClick={(e) => e.stopPropagation()}>
+    <DialogShell label={run.preset} onClose={onClose}>
         <div className="modal-head">
           <div>
             <h3>{preset?.title ?? run.preset}</h3>
@@ -235,7 +229,7 @@ export const ExperimentModal: React.FC<ExperimentModalProps> = ({
               {run.preset} · {run.optimizer} · d={run.config_summary?.d_model ?? 32} · #{run.config_fingerprint.slice(0, 10)}
             </div>
           </div>
-          <button ref={closeRef} type="button" className="close-btn" onClick={onClose} aria-label={t(lang, 'closeWord')}>
+          <button type="button" className="close-btn" onClick={onClose} aria-label={t(lang, 'closeWord')}>
             ×
           </button>
         </div>
@@ -275,11 +269,11 @@ export const ExperimentModal: React.FC<ExperimentModalProps> = ({
             <strong>{fmtPct(run.mqar_acc, 1)} · {fmtPct(run.induction_acc, 1)}</strong>
           </div>
           <div className="kv-item">
-            <span>Calibrated T0 {t(lang, 'paramsTotal')} / {t(lang, 'paramsActive')}</span>
+            <span>{lang === 'zh' ? '校准后 T0' : 'Calibrated T0'} {t(lang, 'paramsTotal')} / {t(lang, 'paramsActive')}</span>
             <strong>{fmtCount(run.params_total)} · {fmtCount(run.params_active)}</strong>
           </div>
           <div className="kv-item">
-            <span>Calibrated {t(lang, 'kvPerTok')} / {t(lang, 'fixedState')}</span>
+            <span>{lang === 'zh' ? '校准后' : 'Calibrated'} {t(lang, 'kvPerTok')} / {t(lang, 'fixedState')}</span>
             <strong>{fmtBytes(run.kv_or_state_bytes_per_token)} · {fmtBytes(run.fixed_state_bytes)}</strong>
           </div>
         </div>
@@ -287,7 +281,7 @@ export const ExperimentModal: React.FC<ExperimentModalProps> = ({
         {triple && (
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
             <span className={`status-badge ${triple.triple_aligned ? 'ok' : 'info'}`}>
-              Triple alignment: {String(triple.triple_aligned ?? false)}
+              {lang === 'zh' ? '三维对齐：' : 'Triple alignment:'} {String(triple.triple_aligned ?? false)}
             </span>
             {triple.active_param_ratio !== undefined && (
               <span className="status-badge info">active_param_ratio={fmtNum(Number(triple.active_param_ratio), 2)}</span>
@@ -300,7 +294,7 @@ export const ExperimentModal: React.FC<ExperimentModalProps> = ({
 
         <div className="card" style={{ padding: 12, marginBottom: 12, background: 'var(--surface-tint)' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-            <strong style={{ fontSize: 13 }}>14-Metric Health Snapshot</strong>
+            <strong style={{ fontSize: 13 }}>{lang === 'zh' ? '14 项健康指标快照' : '14-Metric Health Snapshot'}</strong>
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
               {alerts.length ? (
                 alerts.map((al) => (
@@ -319,6 +313,7 @@ export const ExperimentModal: React.FC<ExperimentModalProps> = ({
             <div>attn_entropy: <strong className="mono">{fmtNum(hl?.attn_entropy, 2)}</strong></div>
             <div>hidden_rms_max: <strong className="mono">{fmtNum(hl?.hidden_rms_max, 2)}</strong></div>
             <div>absmax/RMS: <strong className="mono">{fmtNum(hl?.absmax_to_rms, 2)}</strong></div>
+            {(['moe_max_vio', 'moe_load_cv', 'moe_dead_frac', 'moe_tie_ratio'] as const).map((key) => <div key={key}>{key}: <strong className="mono">{fmtNum(hl?.[key], 3)}</strong></div>)}
             <div>effective_rank: <strong className="mono">{fmtNum(hl?.effective_rank, 1)}</strong></div>
             <div>nll_p99: <strong className="mono">{fmtNum(hl?.nll_p99, 2)}</strong></div>
           </div>
@@ -326,8 +321,8 @@ export const ExperimentModal: React.FC<ExperimentModalProps> = ({
 
         {run.calibration && (
           <div style={{ fontSize: 12.5, color: 'var(--ink-soft)', marginBottom: 14 }}>
-            Calibration: <span className="mono">{run.calibration.adjusted_field}={run.calibration.calibrated_width}</span> (rel error{' '}
-            {fmtPct(run.calibration.rel_error, 2)}, {run.admitted ? 'admitted' : 'not admitted'}).
+            {lang === 'zh' ? '校准：' : 'Calibration:'} <span className="mono">{run.calibration.adjusted_field}={run.calibration.calibrated_width}</span> ({lang === 'zh' ? '相对误差' : 'rel error'}{' '}
+            {fmtPct(run.calibration.rel_error, 2)}, {run.admitted ? (lang === 'zh' ? '已准入' : 'admitted') : (lang === 'zh' ? '未准入' : 'not admitted')}).
           </div>
         )}
 
@@ -346,8 +341,7 @@ export const ExperimentModal: React.FC<ExperimentModalProps> = ({
             {t(lang, 'closeWord')}
           </button>
         </div>
-      </div>
-    </div>
+    </DialogShell>
   );
 };
 
@@ -366,16 +360,13 @@ export const ProtocolModal: React.FC<ProtocolModalProps> = ({
   lang,
   onClose,
 }) => {
-  const closeRef = useRef<HTMLButtonElement>(null);
-  useModalLock(open, closeRef, onClose);
 
   if (!open) return null;
 
   const title = lang === 'zh' ? 'LM Hub 等算力公平评测协议' : 'LM Hub Fair Compute-Matched Protocol';
 
   return (
-    <div className="modal-backdrop" onClick={onClose} role="dialog" aria-modal="true" aria-label={title}>
-      <div className="modal-dialog" onClick={(e) => e.stopPropagation()}>
+    <DialogShell label={title} onClose={onClose}>
         <div className="modal-head">
           <div>
             <h3>{title}</h3>
@@ -383,7 +374,7 @@ export const ProtocolModal: React.FC<ProtocolModalProps> = ({
               #{fingerprint.slice(0, 16)}
             </div>
           </div>
-          <button ref={closeRef} type="button" className="close-btn" onClick={onClose} aria-label={t(lang, 'closeWord')}>
+          <button type="button" className="close-btn" onClick={onClose} aria-label={t(lang, 'closeWord')}>
             ×
           </button>
         </div>
@@ -416,15 +407,14 @@ export const ProtocolModal: React.FC<ProtocolModalProps> = ({
         </div>
 
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-          <a className="btn-secondary" href="./docs/protocol/overview/">
-            Full Protocol Docs ↗
+          <a className="btn-secondary" href={docsUrl(lang, "protocol/overview")}>
+            {lang === 'zh' ? '完整协议文档 ↗' : 'Full Protocol Docs ↗'}
           </a>
           <button type="button" className="btn-primary" onClick={onClose}>
             {t(lang, 'closeWord')}
           </button>
         </div>
-      </div>
-    </div>
+    </DialogShell>
   );
 };
 
@@ -441,14 +431,11 @@ export const DisclosureModal: React.FC<DisclosureModalProps> = ({
   onClose,
   onOpenDrawer,
 }) => {
-  const closeRef = useRef<HTMLButtonElement>(null);
-  useModalLock(Boolean(card), closeRef, onClose);
 
   if (!card) return null;
 
   return (
-    <div className="modal-backdrop" onClick={onClose} role="dialog" aria-modal="true" aria-label={card.title}>
-      <div className="modal-dialog" onClick={(e) => e.stopPropagation()}>
+    <DialogShell label={card.title} onClose={onClose}>
         <div className="modal-head">
           <div>
             <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 6 }}>
@@ -461,7 +448,7 @@ export const DisclosureModal: React.FC<DisclosureModalProps> = ({
               {card.methodId} · modelHash #{card.modelHash} · protocol #{card.protocolHash.slice(0, 12)}
             </div>
           </div>
-          <button ref={closeRef} type="button" className="close-btn" onClick={onClose} aria-label={t(lang, 'closeWord')}>
+          <button type="button" className="close-btn" onClick={onClose} aria-label={t(lang, 'closeWord')}>
             ×
           </button>
         </div>
@@ -478,17 +465,17 @@ export const DisclosureModal: React.FC<DisclosureModalProps> = ({
             <strong>{fmtCount(card.verificationMetrics.params_total)}</strong>
           </div>
           <div className="kv-item">
-            <span>Selection Signal</span>
+            <span>{lang === 'zh' ? '筛选信号' : 'Selection Signal'}</span>
             <strong className="mono">{card.selectionSignal}</strong>
           </div>
           <div className="kv-item">
-            <span>Candidates / Formal</span>
+            <span>{lang === 'zh' ? '候选 / 正式尝试' : 'Candidates / Formal'}</span>
             <strong className="mono">{card.candidatesTrained} / {card.formalAttempts}</strong>
           </div>
         </div>
 
         <div className="card" style={{ padding: 12, marginBottom: 14, background: 'var(--surface-tint)', fontSize: 12.5, color: 'var(--ink-soft)' }}>
-          <strong style={{ color: 'var(--rose)' }}>Caveat:</strong> {card.designCaveat}
+          <strong style={{ color: 'var(--rose)' }}>{lang === 'zh' ? '注意：' : 'Caveat:'}</strong> {card.designCaveat}
         </div>
 
         <div className="kv-grid" style={{ marginBottom: 16 }}>
@@ -509,13 +496,12 @@ export const DisclosureModal: React.FC<DisclosureModalProps> = ({
               onOpenDrawer(card.methodId);
             }}
           >
-            Open Model Card
+            {lang === 'zh' ? '打开模型卡' : 'Open Model Card'}
           </button>
           <button type="button" className="btn-primary" onClick={onClose}>
             {t(lang, 'closeWord')}
           </button>
         </div>
-      </div>
-    </div>
+    </DialogShell>
   );
 };

@@ -34,15 +34,18 @@ def neumann_triangular_inverse(A: Tensor) -> Tensor:
         return result
 
 
+LINEAR_MIXER_TYPES: tuple[str, ...] = (
+    "retnet", "gla", "deltanet", "gdn", "kda", "gdn2", "stable_gdn2", "mamba2",
+    "mamba3", "rwkv7", "hgrn2", "deltaproduct", "path", "mesanet",
+    "log_linear", "elu_linear", "elu_norm", "elu_qknorm", "gsa",
+    "ttt_linear", "ttt_mlp", "titans", "lact",
+    "mom", "comba", "rodimus", "ham", "cyfa", "gsa2", "kla",
+    "eda", "lightning", "deltaformer", "mlstm",
+)
+
+
 class LinearAttentionMixer(nn.Module):
-    TYPES = {
-        "retnet", "gla", "deltanet", "gdn", "kda", "gdn2", "stable_gdn2", "mamba2",
-        "mamba3", "rwkv7", "hgrn2", "deltaproduct", "path", "mesanet",
-        "log_linear", "elu_linear", "elu_norm", "elu_qknorm", "gsa",
-        "ttt_linear", "ttt_mlp", "titans", "lact",
-        "mom", "comba", "rodimus", "ham", "cyfa", "gsa2", "kla",
-        "eda", "lightning", "deltaformer", "mlstm",
-    }
+    TYPES = set(LINEAR_MIXER_TYPES)
     _SPECIAL = TYPES - {"retnet", "gla", "deltanet", "gdn", "kda", "gdn2", "stable_gdn2",
                         "mamba2", "hgrn2", "ttt_linear", "titans", "lightning"}
 
@@ -67,7 +70,11 @@ class LinearAttentionMixer(nn.Module):
         self.out_proj = nn.Linear(width, config.d_model, bias=False)
         self.out_norm = RMSNorm(config.head_dim, config.norm_eps)
         self.output_gate = OutputGate(config.d_model, self.n_heads, self.head_dim, config.output_gate)
-        self.beta_proj = nn.Linear(config.d_model, config.n_heads)
+        self.beta_proj = None if mixer_type == "mamba2" else nn.Linear(config.d_model, config.n_heads)
+        if mixer_type == "mamba2":
+            self.mamba_D = nn.Parameter(torch.ones(config.n_heads))
+            self.mamba_D._lmhub_role = "gate_1d"
+            self.mamba_z_proj = nn.Linear(config.d_model, width, bias=False)
         channels = config.head_dim if mixer_type in {"gla", "kda", "rwkv7", "hgrn2"} else 1
         self.decay_proj = nn.Linear(config.d_model, config.n_heads * channels)
         self.A_log = nn.Parameter(torch.zeros(config.n_heads, channels, dtype=torch.float32))
@@ -94,6 +101,7 @@ class LinearAttentionMixer(nn.Module):
         if mixer_type == "log_linear":
             # Levels share projections, but have independent learned read weights.
             self.scale_logits = nn.Parameter(torch.zeros(config.n_heads, max(1, config.seq_len.bit_length())))
+            self.scale_logits._lmhub_role = "gate_1d"
         if mixer_type in {"ttt_mlp", "lact"}:
             self.fast_w1 = nn.Parameter(torch.randn(config.n_heads, config.head_dim, 2 * config.head_dim) * config.init_std)
             self.fast_w2 = nn.Parameter(torch.randn(config.n_heads, config.head_dim, config.head_dim) * config.init_std)
@@ -267,14 +275,15 @@ class LinearAttentionMixer(nn.Module):
                 outputs.append((q[:, :, i, None, :] @ state).squeeze(-2))
             return (torch.stack(outputs, 2) if outputs else v.new_empty(b, h, 0, d)), state
         if kind in {"elu_linear", "elu_norm", "elu_qknorm"}:
-            key_sum = torch.zeros_like(k[:, :, 0]) if t else q.new_zeros(b, h, d)
-            for i in range(t):
-                state = state + outer[:, :, i]
-                key_sum = key_sum + k[:, :, i]
-                y = (q[:, :, i, None, :] @ state).squeeze(-2)
-                if kind == "elu_linear":
-                    y = y / ((q[:, :, i] * key_sum).sum(-1, keepdim=True) + self.config.norm_eps)
-                outputs.append(y)
+            if t == 0:
+                return v.new_empty(b, h, 0, d), state
+            kv_cum = outer.cumsum(dim=2)
+            state = kv_cum[:, :, -1]
+            out = (q.unsqueeze(-2) @ kv_cum).squeeze(-2)
+            if kind == "elu_linear":
+                denom = (q * k.cumsum(dim=2)).sum(-1, keepdim=True) + self.config.norm_eps
+                out = out / denom
+            return out, state
         elif kind == "gsa":
             slots = self.config.gsa_num_slots
             mk, mv = q.new_zeros(b, h, slots, d), q.new_zeros(b, h, slots, d)
@@ -404,7 +413,7 @@ class LinearAttentionMixer(nn.Module):
                     state = torch.where(mask[:, :, i, :, None, None], candidate, state)
                     reads = torch.einsum("bhd,bhedv->bhev", qi, state)
                     y = (route[:, :, i, :, None] * reads).sum(-2)
-                elif kind in {"comba", "eda"}:
+                elif kind == "eda":
                     state = a.unsqueeze(-1) * state
                     prediction = torch.einsum("bhd,bhdv->bhv", ki, state)
                     error = vi - prediction
@@ -511,7 +520,8 @@ class LinearAttentionMixer(nn.Module):
             v = (v + value_shape(v0)) * 0.5
         if v_aug is not None:
             v = v + value_shape(v_aug)
-        beta = torch.sigmoid(self._project(self.beta_proj, x).float()).transpose(1, 2).unsqueeze(-1) * self.config.beta_max
+        beta = (q.new_ones(b, self.n_heads, t, 1) if self.beta_proj is None else
+                torch.sigmoid(self._project(self.beta_proj, x).float()).transpose(1, 2).unsqueeze(-1) * self.config.beta_max)
         kind = self.mixer_type
         if kind in {"retnet", "lightning"}:
             h = torch.arange(self.n_heads, device=x.device, dtype=torch.float32)
@@ -520,7 +530,10 @@ class LinearAttentionMixer(nn.Module):
             log_a = q.new_zeros(b, self.n_heads, t, 1)
         else:
             raw = self._project(self.decay_proj, x).float().reshape(b, t, self.n_heads, -1).transpose(1, 2)
-            log_a = -self.A_log.float().exp()[None, :, None, :] * F.softplus(raw)
+            dt = F.softplus(raw)
+            log_a = -self.A_log.float().exp()[None, :, None, :] * dt
+            if kind == "mamba2":
+                v = v * dt
             if kind == "kda":
                 log_a = log_a.clamp_min(self.config.kda_log_decay_floor)
         j = k
@@ -572,7 +585,8 @@ class LinearAttentionMixer(nn.Module):
                     # the decay budget. For bounded values, ||S_T|| <= M sqrt(T).
                     erase = beta[:, :, i] * torch.einsum("bhd,bhdv->bhv", k[:, :, i], state)
                     state = state - k[:, :, i, :, None] * erase[:, :, None, :]
-                    scale = (-torch.expm1(2 * log_a[:, :, i])).clamp_min(0).sqrt()
+                    u_decay = -torch.expm1(2 * log_a[:, :, i])
+                    scale = torch.where(u_decay > 0, u_decay.clamp_min(1e-12).sqrt(), torch.zeros_like(u_decay))
                     value = value * scale * (beta[:, :, i] / self.config.beta_max)
                 elif delta_rule:
                     value = beta[:, :, i] * (value - torch.einsum("bhd,bhdv->bhv", k[:, :, i], state))
@@ -605,7 +619,8 @@ class LinearAttentionMixer(nn.Module):
             propagated = prefix.exp().unsqueeze(-1) * state.unsqueeze(2)
             stable = self.mixer_type == "stable_gdn2"
             if stable:
-                scale = (-torch.expm1(2 * log_a[:, :, start:stop])).clamp_min(0).sqrt()
+                u_decay = -torch.expm1(2 * log_a[:, :, start:stop])
+                scale = torch.where(u_decay > 0, u_decay.clamp_min(1e-12).sqrt(), torch.zeros_like(u_decay))
                 external = vc * scale * (bc / self.config.beta_max)
                 # Known j-writes form the forcing term; only symmetric k-erases
                 # participate in the SAME unit-lower-triangular WY solve.
@@ -663,6 +678,12 @@ class LinearAttentionMixer(nn.Module):
         if self.qkvo_rope is not None:
             cos, sin = self.qkvo_rope(x.shape[1], device=x.device, dtype=torch.float32)
             result = inverse_rotary(result, cos, sin)
+        if self.mixer_type == "mamba2":
+            z = self._project(self.mamba_z_proj, x).float()
+            z = z.reshape(x.shape[0], x.shape[1], self.n_heads, self.head_dim).transpose(1, 2)
+            skip = self._project(self.v_proj, x).float()
+            skip = skip.reshape(x.shape[0], x.shape[1], self.n_heads, self.head_dim).transpose(1, 2)
+            result = (result + self.mamba_D.float()[None, :, None, None] * skip) * F.silu(z)
         if self.mixer_type != "elu_linear":
             result = self.out_norm(result)
         result = self.output_gate(x, result.to(x.dtype))

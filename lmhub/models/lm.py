@@ -51,11 +51,15 @@ class ModularBlock(nn.Module):
         self.alpha = (2 * config.n_layers) ** 0.25 if config.residual == "deepnorm" else 1.0
         self.hc = config.residual in HC_MODES
         self.attnres = config.residual in DEPTH_MODES
-        self.residual_update = ResidualUpdate(config) if not (self.hc or self.attnres) else None
+        update_config = config
+        if config.residual == "unet_skip" and layer_idx < (config.n_layers + 1) // 2:
+            update_config = config.with_updates(residual="prenorm")
+        self.residual_update = ResidualUpdate(update_config) if not (self.hc or self.attnres) else None
         self.canon = nn.ModuleList(CanonABCD(config.d_model, config.conv_kernel_size) for _ in range(4)) if config.canon_abcd else None
         self.x0_lambdas = nn.Parameter(torch.zeros(2)) if config.use_resid_x0_lambdas else None
-        self.mixer_keywords = inspect.signature(self.mixer.forward).parameters
-        self.mixer_var_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in self.mixer_keywords.values())
+        sig_params = inspect.signature(self.mixer.forward).parameters
+        self.mixer_keywords = frozenset(sig_params)
+        self.mixer_var_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
         if self.hc:
             self.routes = nn.ModuleList([
                 HyperConnectionRouter(config.d_model, config.hc_streams,
@@ -72,6 +76,11 @@ class ModularBlock(nn.Module):
             def pair():
                 modules = nn.ModuleList(DepthResidualAggregator(config, 1 + 2 * depth, size)
                                         for _ in range(2))
+                for module in modules:
+                    if config.residual in ("mhar", "lr_attnres", "moda", "whitematter"):
+                        module.register_parameter("query", None)
+                    if config.residual in ("mhar", "lr_attnres", "moda", "msar", "whitematter"):
+                        module.register_parameter("previous_bias", None)
                 if not config.attnres_separate_sublayers:
                     modules[1] = modules[0]
                 return modules
@@ -138,8 +147,9 @@ class ModularBlock(nn.Module):
             if self.hc:
                 x = self.routes[idx].write(x, out, ctx)
             elif self.attnres:
-                sources.append(out if active_mask is None else out * active_mask.unsqueeze(-1))
-                x = residual_input + out
+                masked_out = out if active_mask is None else out * active_mask.unsqueeze(-1)
+                x = residual_input + masked_out
+                sources.append(x if self.config.residual == "denseformer" else masked_out)
             else:
                 x = self.residual_update(self.alpha * x, out, bridge=bridge)
                 if self.config.residual in ("postnorm", "deepnorm"):
@@ -156,6 +166,9 @@ class ModularLM(nn.Module):
         memory_types = {"engram": EngramMemory, "xgram": XGramMemory, "pkm": ProductKeyMemory,
                         "ple_stem": PLEStemMemory, "cartridge": CartridgePrefix, "oe": OverEmbeddingMemory}
         self.memory = memory_types[config.memory_aug](config) if config.memory_aug in memory_types else None
+        if isinstance(self.memory, ProductKeyMemory):
+            # Hidden-state lookup uses the model embedding, not a second token stem.
+            self.memory.token_stem = None
         self.value_memory = MemoryAttentionValueAug(config) if config.memory_aug == "memory_attn" else None
         self.blocks = nn.ModuleList()
         shared_pool = None
@@ -173,6 +186,10 @@ class ModularLM(nn.Module):
         if config.residual == "simple_hc":
             for i, block in enumerate(self.blocks):
                 block.routes = self.blocks[i - i % config.simplehc_group].routes
+        self.hnet_gate = nn.Linear(config.d_model, 1) if config.use_hnet_chunk and config.n_layers >= 3 else None
+        if self.hnet_gate is not None:
+            for parameter in self.hnet_gate.parameters():
+                parameter._lmhub_role = "router"
         self.loop = LoopController(config)
         self.final_norm = build_norm(config.norm, config.d_model, config.norm_eps)
         self.lm_head = nn.Linear(config.d_model, config.vocab_size, bias=False)
@@ -208,7 +225,9 @@ class ModularLM(nn.Module):
                 module.set_step(step)
 
     def _stack(self, embedded: Tensor, ids: Tensor, v_aug: Tensor | None,
-               exec_mode: str | None, collect: bool, single_pass: bool = False) -> dict[str, Any]:
+               exec_mode: str | None, collect: bool, single_pass: bool = False,
+               layer_indices: range | None = None,
+               initial_bridges: dict[int, Tensor] | None = None) -> dict[str, Any]:
         x = embedded
         hc = self.config.residual in HC_MODES
         if hc:
@@ -217,7 +236,7 @@ class ModularLM(nn.Module):
         aux = embedded.new_zeros((), dtype=torch.float32)
         shared_kv = v0 = None
         index_cache = mirror_h = None
-        layer_bridges: dict[int, Tensor] = {}
+        layer_bridges: dict[int, Tensor] = dict(initial_bridges or {})
         loop_kv: dict[int, Any] = {}
         midpoint = None
         prediction = embedded + self.sps_token if self.sps_token is not None else None
@@ -237,6 +256,8 @@ class ModularLM(nn.Module):
         prediction_prelude = prediction
         truncated_steps: set[int] = set()
         plan = [(i, 0) for i in range(len(self.blocks))] if single_pass else self.loop.execution_plan()
+        if layer_indices is not None:
+            plan = [(i, 0) for i in layer_indices]
         total_steps = max(step for _, step in plan) + 1
         truncate = self.config.loop_truncate_bptt
         for pos, (layer_idx, step) in enumerate(plan):
@@ -246,7 +267,8 @@ class ModularLM(nn.Module):
                     recurrence = cumulative["recurrence"]
                     x = x + (recurrence - x.mean(-2)).unsqueeze(-2) if hc else recurrence
                 huginn_boundary = (self.config.loop_mode == "huginn" and self.training
-                    and step == max(0, self.loop.repeats - self.config.huginn_backprop_loops))
+                    and self.loop.repeats > self.config.huginn_backprop_loops
+                    and step > 0 and step == self.loop.repeats - self.config.huginn_backprop_loops)
                 if step not in truncated_steps and ((0 < truncate < total_steps and step == total_steps - truncate) or huginn_boundary):
                     truncated_steps.add(step)
                     x = x.detach()
@@ -283,7 +305,10 @@ class ModularLM(nn.Module):
                 else:
                     x = x + delta.unsqueeze(-2) if hc else x + delta
                 if block.attnres:
-                    sources = [source + delta for source in sources]
+                    if self.config.residual == "denseformer":
+                        sources = [*sources[:-1], sources[-1] + delta]
+                    else:
+                        sources = [source + delta for source in sources]
                 if prediction is not None:
                     pred_flat = prediction.mean(-2) if hc else prediction
                     pred_input = self.loop.reembed(pred_flat, self.token_embedding.weight) if self.config.loop_mode == "discoloop" and step > 0 else pred_flat
@@ -312,7 +337,10 @@ class ModularLM(nn.Module):
                     addition = addition * active_mask.unsqueeze(-1)
                 x = x + (addition.unsqueeze(-2) if hc else addition)
                 if block.attnres:
-                    sources = [source + addition for source in sources]
+                    if self.config.residual == "denseformer":
+                        sources = [*sources[:-1], sources[-1] + addition]
+                    else:
+                        sources = [source + addition for source in sources]
                 if prediction is not None:
                     pred_addition = self.memory(ids, prediction.mean(-2) if hc else prediction, layer_idx=layer_idx)
                     if active_mask is not None:
@@ -402,6 +430,43 @@ class ModularLM(nn.Module):
         return {"hidden": hidden, "aux": aux, "states": states,
                 "rms": rms, "telemetry": telemetry, "exits": exits, "halts": halts}
 
+    def _hnet_stack(self, embedded: Tensor, ids: Tensor, v_aug: Tensor | None,
+                    exec_mode: str | None, collect: bool) -> dict[str, Any]:
+        """Causal soft-boundary hierarchy inspired by arXiv:2507.07955.
+
+        EMA summaries are sampled at positions 0, stride, ...; left-held decoding
+        only reads summaries already available at that token. This fixed-grid
+        reference is a differentiable approximation to learned hard segmentation.
+        """
+        prelude = self._stack(embedded, ids, v_aug, exec_mode, collect,
+                              single_pass=True, layer_indices=range(1))
+        fast = prelude["hidden"]
+        probability = self.hnet_gate(fast).float().sigmoid()
+        state = torch.zeros_like(fast[:, 0], dtype=torch.float32)
+        pooled = []
+        for t in range(fast.shape[1]):
+            p = probability[:, t]
+            state = (1 - p) * state + p * fast[:, t].float()
+            pooled.append(state.to(fast.dtype))
+        stride = self.config.hnet_chunk_stride
+        summaries = torch.stack(pooled, 1)[:, ::stride]
+        middle = self._stack(summaries, ids[:, ::stride],
+                             v_aug[:, ::stride] if v_aug is not None else None,
+                             exec_mode, collect, single_pass=True,
+                             layer_indices=range(1, len(self.blocks) - 1),
+                             initial_bridges={0: summaries})
+        positions = torch.arange(ids.shape[1], device=ids.device) // stride
+        slow = middle["hidden"].index_select(1, positions)
+        fused = fast + probability.to(fast.dtype) * (slow - fast)
+        coda = self._stack(fused, ids, v_aug, exec_mode, collect,
+                           single_pass=True, layer_indices=range(len(self.blocks) - 1, len(self.blocks)),
+                           initial_bridges={0: fast})
+        coda["aux"] = coda["aux"] + prelude["aux"] + middle["aux"]
+        coda["states"] = prelude["states"] + middle["states"] + coda["states"]
+        coda["rms"] = prelude["rms"] + middle["rms"] + coda["rms"]
+        coda["telemetry"] = {**prelude["telemetry"], **middle["telemetry"], **coda["telemetry"]}
+        return coda
+
     def _logits(self, hidden: Tensor, input_ids: Tensor | None = None) -> Tensor:
         normalized = self.final_norm(hidden)
         logits = self.lm_head(normalized)
@@ -463,7 +528,10 @@ class ModularLM(nn.Module):
         if self.memory is not None and not isinstance(self.memory, PLEStemMemory):
             embedded = embedded + self.memory(input_ids, embedded)
         v_aug = self.value_memory(input_ids) if self.value_memory is not None else None
-        if self.config.loop_mode == "deq":
+        if self.hnet_gate is not None:
+            result = self._hnet_stack(embedded, input_ids, v_aug, exec_mode, collect_telemetry)
+            hidden = result["hidden"]
+        elif self.config.loop_mode == "deq":
             def fixed_map(state):
                 nonlocal result
                 result = self._stack(embedded + state, input_ids, v_aug, exec_mode,
@@ -532,13 +600,17 @@ class ModularLM(nn.Module):
             tag = getattr(p, "_lmhub_role", None)
             if tag in groups:
                 role = tag
-            elif id(p) in embedding_ids:
+            elif id(p) in embedding_ids or ("inkling." in name and name.endswith(".table")):
                 role = "embedding"
+            elif name.endswith("scale_logits"):
+                role = "gate_1d"
             elif name.startswith(("lm_head.", "mtp_heads.")):
                 role = "lm_head"
             elif any(k in name for k in ("router", "routes.", "halting", "aggregators.", "output_gate", "beta_proj",
                 "decay_proj", "index_", "branch_gate", "slot_proj", "alpha_proj", "dt_proj", "dt_bias",
-                "compress_", "residual_maps", "depth_queries", "depth_keys", "halter", "p_copy", ".gate.")):
+                "compress_", "residual_maps", "depth_queries", "depth_keys", "halter", "p_copy", ".gate.",
+                "forget_proj", "feedback_proj", "secondary_gate", "clock_proj", "noise_proj",
+                "angle_proj", "rate_proj", "fine_forget", "wall_gate", "gau_gate", "hnet_gate")):
                 role = "router"
             elif p.ndim != 2:
                 role = "norm_1d" if "norm" in name or ".post" in name else "gate_1d"
@@ -560,13 +632,21 @@ class ModularLM(nn.Module):
         total = sum(p.numel() for p in self.parameters())
         embeddings = {id(m.weight): m.weight for m in self.modules() if isinstance(m, nn.Embedding)}
         non_embedding = total - sum(p.numel() for p in embeddings.values())
+        def expert_fraction(module: MoEFFN) -> float:
+            if module.config.moe_balance in ("relu_routing", "zero_expert_top_p", "expert_choice"):
+                observed = module.last_telemetry.get("moe_active_frac")
+                if observed is not None and not _is_fake(observed):
+                    return float(observed)
+                return module.top_k / module.num_experts if module.config.moe_balance == "expert_choice" else 1.0
+            return module.top_k / module.num_experts
+
         inactive = 0
         counted_experts: set[int] = set()
         for module in self.modules():
             if isinstance(module, MoEFFN):
                 routed = sum(p.numel() for expert in module.experts for p in expert.parameters() if id(p) not in counted_experts)
                 counted_experts.update(id(p) for expert in module.experts for p in expert.parameters())
-                inactive += routed * (self.config.moe_num_experts - self.config.moe_top_k) // self.config.moe_num_experts
+                inactive += round(routed * (1 - expert_fraction(module)))
         active = total - inactive
         uses = [0] * len(self.blocks)
         for layer_idx, _ in self.loop.execution_plan():
@@ -581,13 +661,14 @@ class ModularLM(nn.Module):
             block_active = sum(p.numel() for p in block.parameters())
             if isinstance(block.ffn, MoEFFN):
                 routed = sum(p.numel() for expert in block.ffn.experts for p in expert.parameters())
-                block_active -= routed * (self.config.moe_num_experts - self.config.moe_top_k) // self.config.moe_num_experts
+                block_active -= round(routed * (1 - expert_fraction(block.ffn)))
             dense_equiv += count * block_active
         sparse_embeddings = {id(self.token_embedding.weight): self.token_embedding.weight}
         for memory in (self.memory, self.value_memory):
             if memory is not None:
                 sparse_embeddings.update({id(m.weight): m.weight for m in memory.modules() if isinstance(m, nn.Embedding)})
         active_non_embedding = active - sum(p.numel() for p in sparse_embeddings.values())
+        # Depth counts sequential blocks, not the reduced number of token positions.
         return {"total": total, "active": active, "non_embedding": non_embedding, "dense_equiv": dense_equiv,
                 "effective_depth": len(self.loop.execution_plan()), "params_active_non_embedding": active_non_embedding}
 

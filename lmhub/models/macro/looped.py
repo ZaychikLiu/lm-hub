@@ -95,7 +95,9 @@ class LoopController(nn.Module):
     def step_input(self, x: Tensor, embedded: Tensor, step: int) -> Tensor:
         if step < 0 or step >= self.repeats:
             raise ValueError("Recursion step outside configured range")
-        if self.mode == "huginn" and self.training and step == max(0, self.repeats - self.config.huginn_backprop_loops):
+        if (self.mode == "huginn" and self.training
+                and self.repeats > self.config.huginn_backprop_loops
+                and step > 0 and step == self.repeats - self.config.huginn_backprop_loops):
             x = x.detach()
         if self.mode == "fbt_shortcut" and step > 0:
             x = self.feedback(embedded, x) + self.shortcut_gate.sigmoid().to(x.dtype) * x

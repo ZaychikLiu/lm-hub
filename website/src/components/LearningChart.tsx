@@ -1,4 +1,5 @@
-import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useElementWidth } from '../lib/useElementWidth';
+import React, { useId, useMemo, useState } from 'react';
 import type { IsoFlopRow, Lang } from '../lib/types';
 import {
   deltaVsBaselineAtStep,
@@ -41,19 +42,10 @@ export const LearningChart: React.FC<LearningChartProps> = ({
   onSelectRun,
 }) => {
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '');
-  const wrapRef = useRef<HTMLDivElement>(null);
-  const [width, setWidth] = useState(740);
+  const [wrapRef, width] = useElementWidth<HTMLDivElement>(740);
   const [hoverStep, setHoverStep] = useState<number | null>(null);
 
-  useEffect(() => {
-    const el = wrapRef.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
-    const obs = new ResizeObserver(([entry]) => {
-      if (entry) setWidth(Math.max(300, Math.round(entry.contentRect.width)));
-    });
-    obs.observe(el);
-    return () => obs.disconnect();
-  }, []);
+
 
   const steps = useMemo(() => {
     const set = new Set<number>();
@@ -64,15 +56,15 @@ export const LearningChart: React.FC<LearningChartProps> = ({
     return sorted.length ? sorted : [1];
   }, [runs]);
 
-  const minStep = allRange || steps.length < 3 ? steps[0] : steps[Math.min(1, steps.length - 1)];
-  const maxStep = Math.max(minStep + 1, steps[steps.length - 1]);
+  const minStep = (allRange || steps.length < 3 ? steps[0] : steps[Math.min(1, steps.length - 1)]) ?? 1;
+  const maxStep = Math.max(minStep + 1, steps[steps.length - 1] ?? 1);
 
   const getValue = (row: IsoFlopRow, step: number): number =>
     deltaMode
       ? deltaVsBaselineAtStep(row, baseline, metric, step)
       : metricValueAtStep(row, metric, step);
 
-  const [yMin, yMax] = useMemo(() => {
+  const [yMin, yMax] = useMemo<[number, number]>(() => {
     const vals: number[] = [];
     for (const r of runs) {
       for (const p of r.learning_curve ?? []) {
@@ -115,7 +107,7 @@ export const LearningChart: React.FC<LearningChartProps> = ({
     if (hoverStep === null) return null;
     const valid = steps.filter((s) => s <= cursorStep && s >= minStep);
     if (!valid.length) return null;
-    return valid.reduce((a, b) => (Math.abs(b - hoverStep) < Math.abs(a - hoverStep) ? b : a), valid[0]);
+    return valid.reduce((a, b) => (Math.abs(b - hoverStep) < Math.abs(a - hoverStep) ? b : a), valid[0] ?? 1);
   }, [hoverStep, steps, cursorStep, minStep]);
 
   const gapPath = useMemo(() => {

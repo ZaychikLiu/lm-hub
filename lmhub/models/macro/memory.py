@@ -91,6 +91,8 @@ class ProductKeyMemory(nn.Module):
             table.weight._lmhub_role = 'memory_no_wd'
 
     def forward(self, token_ids: Tensor, hidden: Tensor | None = None) -> Tensor:
+        if hidden is None and self.token_stem is None:
+            raise ValueError("Product-key lookup requires hidden states when the token stem is disabled")
         context = self.token_stem(token_ids) if hidden is None else hidden
         q1, q2 = self.query(context).float().chunk(2, -1)
         with torch.autocast(device_type=context.device.type, enabled=False):

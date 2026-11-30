@@ -236,7 +236,7 @@ class LatentReasoningController:
             embedded = torch.cat((embedded, thought), dim=1)
             ids = torch.cat((ids, torch.zeros_like(ids[:, :1])), dim=1)
             result = self.model._stack(embedded, ids, None, None, False)
-        return {'logits': self.model._logits(result['hidden']), 'embeddings': embedded,
+        return {'logits': self.model._logits(result['hidden'], ids), 'embeddings': embedded,
                 'latent_ids': ids, 'thoughts': torch.cat(thoughts, 1) if thoughts else embedded[:, :0]}
 
     @torch.no_grad()
@@ -256,7 +256,7 @@ class LatentReasoningController:
                     embedded = torch.cat((embedded, self.model.token_embedding(token)), 1)
                     ids = torch.cat((ids, token), 1)
                     result = self.model._stack(embedded, ids, None, None, False)
-                    logits = self.model._logits(result['hidden'])
+                    logits = self.model._logits(result['hidden'], ids)
             return torch.cat([input_ids, *generated], 1)
         finally:
             self.model.train(training)

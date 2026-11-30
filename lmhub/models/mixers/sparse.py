@@ -13,7 +13,8 @@ import torch.nn.functional as F
 
 from ..config import LMConfig
 from ..norms import RMSNorm
-from ..pe import RotaryEmbedding, RoPE2D, apply_rotary_emb, build_alibi_bias
+from ..pe import DroPE, build_alibi_bias
+from .attention import _rope, _apply_position
 from .modifiers import CausalShortConv1d, OutputGate, _safe_float
 
 
@@ -54,14 +55,7 @@ class SparseAttentionMixer(nn.Module):
         self.v_norm = RMSNorm(self.head_dim, config.norm_eps) if config.v_norm else nn.Identity()
         self.k_conv = CausalShortConv1d(kv_width, config.conv_kernel_size) if mixer_type == "moba" else nn.Identity()
         self.output_gate = OutputGate(config.d_model, self.n_heads, self.head_dim, config.output_gate)
-        self.rope = None
-        if pe_type in {"rope", "partial_rope", "yarn", "fope"}:
-            self.rope = RotaryEmbedding(self.head_dim, base=config.rope_base,
-                yarn_scale=config.yarn_scale if pe_type == "yarn" else 1.0,
-                partial_ratio=config.partial_rope_ratio if pe_type == "partial_rope" else 1.0,
-                fope=pe_type == "fope")
-        if pe_type == "rope_2d":
-            self.rope = RoPE2D(self.head_dim, base=config.rope_base, grid_width=max(1, config.window_size))
+        self.rope = _rope(config, self.head_dim, pe_type)
         if mixer_type == "nsa":
             self.branch_gate = nn.Linear(config.d_model, self.n_heads * 3)
         if mixer_type == "seer":
@@ -77,6 +71,10 @@ class SparseAttentionMixer(nn.Module):
         self.indexer_aux_loss_coef = float(getattr(config, "dsa_aux_loss_coef", 0.01))
         self.value_residual_logit = nn.Parameter(torch.zeros(())) if config.residual == "value_residual" else None
         self.last_telemetry: dict[str, float] = {}
+
+    def set_step(self, step: int) -> None:
+        if isinstance(self.rope, DroPE):
+            self.rope.set_step(step)
 
     def _heads(self, x: Tensor) -> Tensor:
         return x.view(x.shape[0], x.shape[1], -1, self.head_dim).transpose(1, 2)
@@ -155,11 +153,7 @@ class SparseAttentionMixer(nn.Module):
             v = self.v_norm(self._heads(self.v_proj(x)))
         else:
             k, v = shared_kv
-        if self.rope is not None:
-            cos, sin = self.rope(length, device=x.device, dtype=q.dtype)
-            q = apply_rotary_emb(q, cos, sin)
-            if shared_kv is None:
-                k = apply_rotary_emb(k, cos, sin)
+        q, k = _apply_position(self.rope, q, k, shared_kv is not None)
         base_kv = (k, v)
         k = k.repeat_interleave(self.n_heads // k.shape[1], dim=1)
         v = v.repeat_interleave(self.n_heads // v.shape[1], dim=1)

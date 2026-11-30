@@ -221,7 +221,10 @@ class StandardAttentionMixer(nn.Module):
             raise ValueError("Summary references require aligned full sequences")
         pos = torch.arange(t, device=x.device)
         local = causal & (pos[None, :] > pos[:, None] - max(1, self.config.window_size))
-        local_out = scores.masked_fill(~local, -torch.inf).softmax(-1) @ v
+        local_probs = scores.masked_fill(~local, -torch.inf).softmax(-1)
+        local_out = local_probs @ v
+        with torch.no_grad():
+            self._summary_entropy = -(local_probs * local_probs.clamp_min(1e-30).log()).sum(-1).mean()
         if self.mixer_type == "nha":
             slots = self.config.gsa_num_slots
             assignment = F.linear(x.float(), self.slot_proj.weight.float(), self.slot_proj.bias.float())
@@ -275,7 +278,8 @@ class StandardAttentionMixer(nn.Module):
         # Autocast must not silently downcast attention scores or gate cumsums.
         with torch.autocast(device_type=x.device.type, enabled=False):
             score_q = q[:, ::2] if self.query_heads != self.n_heads else q
-            scores = score_q.float() @ k.float().transpose(-1, -2) / math.sqrt(self.head_dim)
+            scores = (score_q.float() @ k.float().transpose(-1, -2) / math.sqrt(self.head_dim)
+                      if self.wall_gate is None else None)
             row = torch.arange(t, device=x.device) + s - t
             col = torch.arange(s, device=x.device)
             mask = col[None, :] <= row[:, None]
@@ -307,9 +311,13 @@ class StandardAttentionMixer(nn.Module):
             if cfg.logit_softcap > 0:
                 scores = cfg.logit_softcap * torch.tanh(scores / cfg.logit_softcap)
             scores = scores.masked_fill(~mask, -torch.inf)
-            lse = torch.logsumexp(scores, dim=-1, keepdim=True)
-            probs = (_entmax(scores, mask, getattr(cfg, "entmax_alpha", 1.5))
-                     if self.mixer_type == "entmax_attn" else torch.softmax(scores, dim=-1))
+            lse = torch.logsumexp(scores, dim=-1, keepdim=True) if self.sink_bias is not None else None
+            summary = self.mixer_type in {"csa2", "ksa", "maglev", "nha"}
+            needs_probs = (self.q2_proj is not None or self.mixer_type == "entmax_attn"
+                           or (self.diff_attn is None and not summary))
+            probs = ((_entmax(scores, mask, getattr(cfg, "entmax_alpha", 1.5))
+                      if self.mixer_type == "entmax_attn" else torch.softmax(scores, dim=-1))
+                     if needs_probs else None)
             weights = probs if self.diff_attn is None else self.diff_attn.weights(q, k, mask, bias, x=x)
             if self.q2_proj is not None:
                 q2 = _heads(self.q2_proj(x.to(self.q2_proj.weight.dtype)), self.n_heads).float()
@@ -326,7 +334,8 @@ class StandardAttentionMixer(nn.Module):
             elif self.mixer_type == "row_l2_attn":
                 signed = scores.masked_fill(~mask, 0)
                 weights = signed / (signed.norm(dim=-1, keepdim=True) + cfg.norm_eps)
-            out = F.dropout(weights, cfg.dropout, self.training) @ v.float()
+            if self.mixer_type != "fix" and not summary:
+                out = F.dropout(weights, cfg.dropout, self.training) @ v.float()
             if self.mixer_type == "fix":
                 if t != s:
                     raise ValueError("FiX requires full-sequence gates")
@@ -347,9 +356,15 @@ class StandardAttentionMixer(nn.Module):
             if cfg.use_xsa:
                 out = apply_xsa(out, v[..., -t:, :].float())
             with torch.no_grad():
+                # Signed differential weights use normalized absolute mass.
+                diagnostic = probs if probs is not None else weights
+                if diagnostic is not None:
+                    diagnostic = diagnostic.abs()
+                    diagnostic = diagnostic / diagnostic.sum(-1, keepdim=True).clamp_min(1e-30)
                 self.last_telemetry = {
                     "max_attn_logit": _safe_float(scores.amax()),
-                    "attn_entropy": _safe_float(-(probs * probs.clamp_min(1e-30).log()).sum(-1).mean()),
+                    "attn_entropy": (_safe_float(self._summary_entropy) if diagnostic is None else _safe_float(
+                        -(diagnostic * diagnostic.clamp_min(1e-30).log()).sum(-1).mean())),
                     "qk_norm_rms": _safe_float(((q.float().square().mean() + k.float().square().mean()) / 2).sqrt()),
                 }
         return out.to(x.dtype)
@@ -537,3 +552,78 @@ class HySparse2Mixer(nn.Module):
         mix = self.mix_logit.sigmoid()
         return mix * full + (1 - mix) * local, aux + local_aux, {
             **extra, "full_kv": extra["kv"], "swa_kv": local_extra["kv"]}
+
+
+class TPAMixer(nn.Module):
+    """Contextual tensor-product attention reference (arXiv:2501.06425).
+
+    Cache only unrotated head and feature factors; reconstruct dense heads for
+    portable attention. Factor storage is 2*rank*(heads+head_dim) per token;
+    compression depends on the selected rank and model dimensions.
+    """
+    def __init__(self, config: LMConfig, layer_idx: int, pe_type: str):
+        super().__init__()
+        self.config, self.layer_idx, self.pe_type = config, layer_idx, pe_type
+        self.n_heads, self.head_dim = config.n_heads, config.head_dim
+        self.rank = max(1, getattr(config, "tpa_rank", 4))
+        self.a_proj = nn.ModuleDict({name: nn.Linear(config.d_model, self.rank * self.n_heads, bias=False)
+                                     for name in ("q", "k", "v")})
+        self.b_proj = nn.ModuleDict({name: nn.Linear(config.d_model, self.rank * self.head_dim, bias=False)
+                                     for name in ("q", "k", "v")})
+        self.rotary = _rope(config, self.head_dim, pe_type)
+        self.output_gate = OutputGate(config.d_model, self.n_heads, self.head_dim, config.output_gate)
+        self.out_proj = nn.Linear(self.n_heads * self.head_dim, config.d_model, bias=False)
+        self.last_telemetry = {}
+
+    def set_step(self, step: int) -> None:
+        if isinstance(self.rotary, DroPE):
+            self.rotary.set_step(step)
+
+    def _factors(self, x, name):
+        b, t, _ = x.shape
+        return (self.a_proj[name](x).reshape(b, t, self.rank, self.n_heads),
+                self.b_proj[name](x).reshape(b, t, self.rank, self.head_dim))
+
+    def _expand(self, a, b):
+        return torch.einsum("btrh,btrd->bhtd", a, b) / self.rank
+
+    def forward(self, x: Tensor, *, shared_kv=None, v0=None, v_aug=None,
+                token_ids=None, exec_mode: str | None = None):
+        q = self._expand(*self._factors(x, "q"))
+        if shared_kv is None:
+            ka, kb = self._factors(x, "k")
+            va, vb = self._factors(x, "v")
+            cache = {"kv_a": torch.stack((ka, va)), "kv_b": torch.stack((kb, vb))}
+        else:
+            cache = shared_kv
+        if isinstance(cache, dict):
+            ka, va = cache["kv_a"].unbind(0)
+            kb, vb = cache["kv_b"].unbind(0)
+            k, v = self._expand(ka, kb), self._expand(va, vb)
+            q, k = _apply_position(self.rotary, q, k)
+        else:
+            k, v = cache
+            k, v = _expand_heads(k, self.n_heads), _expand_heads(v, self.n_heads)
+            q, k = _apply_position(self.rotary, q, k, shared=True)
+        if v0 is not None:
+            v = (v + _value_like(v0, v)) * 0.5
+        if v_aug is not None:
+            v = v + _value_like(v_aug, v)
+        t, s = q.shape[-2], k.shape[-2]
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            scores = q.float() @ k.float().transpose(-1, -2) / math.sqrt(self.head_dim)
+            if self.pe_type == "alibi":
+                scores = scores + build_alibi_bias(self.n_heads, s, x.device, torch.float32)[..., -t:, :]
+            if self.config.logit_softcap > 0:
+                cap = self.config.logit_softcap
+                scores = cap * torch.tanh(scores / cap)
+            mask = torch.arange(s, device=x.device)[None, :] <= (torch.arange(t, device=x.device) + s - t)[:, None]
+            scores = scores.masked_fill(~mask, -torch.inf)
+            weights = scores.softmax(-1)
+            out = F.dropout(weights, self.config.dropout, self.training) @ v.float()
+        out = self.output_gate(x, out.to(x.dtype))
+        out = self.out_proj(out.transpose(1, 2).reshape(x.shape[0], t, -1))
+        with torch.no_grad():
+            self.last_telemetry = {"attn_entropy": _safe_float(-(weights * weights.clamp_min(1e-30).log()).sum(-1).mean()),
+                                   "max_attn_logit": _safe_float(scores.amax())}
+        return out, x.new_zeros(()), {"kv": cache, "v": v, "telemetry": self.last_telemetry}

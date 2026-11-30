@@ -22,6 +22,17 @@ class _DiffusionAttention(StandardAttentionMixer):
     def __init__(self, config, layer_idx, mixer_type, pe_type, block_size=None):
         super().__init__(config, layer_idx, mixer_type, pe_type)
         self.block_size = block_size
+        self.staircase_length = None
+
+    def _project(self, x, shared_kv=None):
+        if self.staircase_length is None:
+            return super()._project(x, shared_kv)
+        if shared_kv is not None:
+            raise ValueError('Staircase attention does not support shared KV')
+        # Both copies have the original positions, not positions [0, 2T).
+        clean = super()._project(x[:, :self.staircase_length])
+        noisy = super()._project(x[:, self.staircase_length:])
+        return tuple(torch.cat((a, b), -2) for a, b in zip(clean, noisy))
 
     def _attend(self, x, q, k, v):
         k, v = _expand_heads(k, self.n_heads), _expand_heads(v, self.n_heads)
@@ -30,7 +41,17 @@ class _DiffusionAttention(StandardAttentionMixer):
             if self.config.logit_softcap > 0:
                 cap = self.config.logit_softcap
                 scores = cap * torch.tanh(scores / cap)
-            if self.block_size is not None:
+            if self.staircase_length is not None:
+                length = self.staircase_length
+                blocks = torch.arange(length, device=x.device) // self.block_size
+                past = blocks[None, :] < blocks[:, None]
+                same = blocks[None, :] == blocks[:, None]
+                # Clean reads clean through its own block; noisy reads strictly
+                # earlier clean blocks and only its own noisy block.
+                allowed = torch.cat((torch.cat((past | same, torch.zeros_like(past)), 1),
+                                     torch.cat((past, same), 1)), 0)
+                scores = scores.masked_fill(~allowed, -torch.inf)
+            elif self.block_size is not None:
                 pos = torch.arange(x.shape[1], device=x.device) // self.block_size
                 scores = scores.masked_fill(pos[None, :] > pos[:, None], -torch.inf)
             probs = scores.softmax(-1)
@@ -139,7 +160,16 @@ class BlockDiffusionLM(MaskedDiffusionLM):
         self.block_size = block_size
         super().__init__(config, mask_token_id)
 
-    def loss(self, clean, t=None, *, generator=None):
+    def loss(self, clean, t=None, *, generator=None, single_pass_staircase: bool = False):
+        """Optionally train all blocks in one [clean | noisy] staircase pass.
+
+        The opt-in path shares corruption draws with the per-block reference.
+        FP32 eval/dropout-free losses and gradients agree for the supported
+        tokenwise backbone. Dense attention still materializes a 2T x 2T mask;
+        one forward does not imply lower FLOPs or a fused training kernel.
+        """
+        if single_pass_staircase:
+            return self._staircase_loss(clean, t, generator=generator)
         total = next(self.parameters()).new_zeros((), dtype=torch.float32)
         count = clean.ne(-100).sum().clamp_min(1)
         for start in range(0, clean.shape[1], self.block_size):
@@ -150,6 +180,44 @@ class BlockDiffusionLM(MaskedDiffusionLM):
             targets[:, :start] = -100
             total = total + self(ids, targets, t=time)['loss'] * targets.ne(-100).sum() / count
         return total
+
+    def _staircase_loss(self, clean, t, *, generator):
+        cfg = self.config
+        # These modules couple sequence positions outside the attention mask:
+        # copy heads scan concatenated IDs, Canon convolves across positions,
+        # H-Net pools/chunks the sequence, and SPS uses a separate shared cache.
+        unsupported = [name for name in ('use_cplm_head', 'canon_abcd',
+                                         'use_hnet_chunk', 'use_sps_stream')
+                       if getattr(cfg, name, False)]
+        if unsupported:
+            raise ValueError('Staircase does not support sequence-coupled modifiers: '
+                             + ', '.join(unsupported))
+        if (cfg.loop_mode != 'none' or cfg.residual != 'prenorm'
+                or cfg.ffn not in ('swiglu', 'relu2') or cfg.use_smear
+                or cfg.use_qkvo_rope):
+            raise ValueError('Staircase requires a tokenwise prenorm dense backbone without loops or smear')
+        if clean.ndim != 2 or clean.shape[1] == 0:
+            raise ValueError('clean must have shape [batch, positive length]')
+        noisy_parts, times = [], []
+        for start in range(0, clean.shape[1], self.block_size):
+            noisy, time = self.corrupt(clean[:, start:start + self.block_size], t, generator=generator)
+            noisy_parts.append(noisy)
+            times.append(torch.broadcast_to(time, noisy.shape))
+        noisy, time = torch.cat(noisy_parts, 1), torch.cat(times, 1)
+        ids = torch.cat((clean.masked_fill(clean.eq(-100), self.mask_token_id), noisy), 1)
+        mixers = [block.mixer for block in self.model.blocks]
+        previous = [m.staircase_length for m in mixers]
+        try:
+            for mixer in mixers:
+                mixer.staircase_length = clean.shape[1]
+            output = self.model(ids)
+        finally:
+            for mixer, length in zip(mixers, previous):
+                mixer.staircase_length = length
+        ce = F.cross_entropy(output['logits'][:, clean.shape[1]:].float().transpose(1, 2),
+                             clean, reduction='none')
+        mask = noisy.eq(self.mask_token_id) & clean.ne(-100)
+        return (ce * mask / time.clamp_min(1e-6)).sum() / clean.ne(-100).sum().clamp_min(1) + output['aux_loss']
 
     @torch.no_grad()
     def sample(self, shape=None, *, input_ids=None, **kwargs):
@@ -163,6 +231,129 @@ class BlockDiffusionLM(MaskedDiffusionLM):
             end = min(start + self.block_size, tokens.shape[1])
             tokens[:, :end] = super().sample(input_ids=tokens[:, :end], **kwargs)
         return tokens
+
+
+class FastDLLMDualCache:
+    """Projected-QKV reference for Fast-dLLM (https://arxiv.org/abs/2505.22618).
+
+    Call ``refresh(k, v)`` with full [B,Hkv,T,D] tensors, then ``cached_step``
+    with queries and freshly projected KV for an active contiguous region.
+    ``mode='prefix'`` reads cached prefix plus active region; ``'dual'`` also
+    reads cached suffix. Positions/rotary phases must already be applied.
+    Use one instance per attention layer and refresh after model/shape changes.
+
+    This skips outside-region KV updates at the attention interface. Reusing
+    bidirectional hidden-state KV after tokens change is an APPROXIMATION.
+    Parity is guaranteed only against attention over the same cached tensors;
+    ``parity_check`` reports drift against caller-supplied fresh full KV.
+    Cost ratios are analytical operation counts, never measured speedups.
+    """
+    def __init__(self, mode='dual'):
+        if mode not in ('prefix', 'dual'):
+            raise ValueError("mode must be 'prefix' or 'dual'")
+        self.mode = mode
+        self._k = self._v = None
+
+    def clear(self):
+        self._k = self._v = None
+
+    @torch.no_grad()
+    def refresh(self, k: Tensor, v: Tensor):
+        if k.ndim != 4 or v.shape != k.shape or min(k.shape) < 1:
+            raise ValueError('k and v must have matching nonempty [B,Hkv,T,D] shapes')
+        if k.device != v.device or k.dtype != v.dtype or not k.is_floating_point():
+            raise ValueError('k and v must share floating dtype and device')
+        self._k, self._v = k.detach().clone(), v.detach().clone()
+        return self
+
+    @staticmethod
+    def _attention(q, k, v):
+        k, v = _expand_heads(k, q.shape[1]), _expand_heads(v, q.shape[1])
+        with torch.autocast(device_type=q.device.type, enabled=False):
+            scores = q.float() @ k.float().transpose(-1, -2) / math.sqrt(q.shape[-1])
+            return (scores.softmax(-1) @ v.float()).to(q.dtype)
+
+    @torch.no_grad()
+    def cached_step(self, q: Tensor, active_k: Tensor, active_v: Tensor, *, start: int):
+        """Update the active KV region and return its bidirectional attention.
+
+        q is [B,Hq,A,D], active_k/v are [B,Hkv,A,D]. This inference-only
+        primitive performs A x T attention (A x end in prefix mode).
+        """
+        if self._k is None:
+            raise ValueError('refresh full KV before cached_step')
+        if q.ndim != 4 or active_k.ndim != 4 or active_v.shape != active_k.shape:
+            raise ValueError('q and active KV must be rank four with matching KV shapes')
+        end = start + q.shape[-2]
+        expected = (*self._k.shape[:2], q.shape[-2], self._k.shape[-1])
+        if (not isinstance(start, int) or start < 0 or end > self._k.shape[-2]
+                or q.shape[-2] < 1 or active_k.shape != expected
+                or q.shape[0] != self._k.shape[0] or q.shape[-1] != self._k.shape[-1]
+                or q.shape[1] < 1 or q.shape[1] % self._k.shape[1]):
+            raise ValueError('active region or attention head dimensions do not match cache')
+        if any(z.device != self._k.device or z.dtype != self._k.dtype for z in (q, active_k, active_v)):
+            raise ValueError('queries and updates must share cache device and dtype')
+        self._k[:, :, start:end] = active_k
+        self._v[:, :, start:end] = active_v
+        stop = end if self.mode == 'prefix' else self._k.shape[-2]
+        return self._attention(q, self._k[:, :, :stop], self._v[:, :, :stop])
+
+    @staticmethod
+    def analytical_step_cost(sequence_length: int, active_length: int, *,
+                             d_model: int, n_heads: int, n_kv_heads: int,
+                             head_dim: int, context_length: int | None = None):
+        """QKV-projection + QK/AV FLOPs, excluding refresh/FFN/output overhead.
+
+        Baseline computes all sequence queries; cached computes active queries
+        and projects only active KV. For prefix mode pass context_length=end.
+        The ratio is an idealized cached-step speedup, not a wall-clock claim.
+        """
+        context = sequence_length if context_length is None else context_length
+        values = (sequence_length, active_length, d_model, n_heads, n_kv_heads, head_dim, context)
+        if any(not isinstance(x, int) or isinstance(x, bool) or x < 1 for x in values):
+            raise ValueError('cost dimensions must be positive integers')
+        if active_length > context or context > sequence_length or n_heads % n_kv_heads:
+            raise ValueError('Require active <= context <= sequence and divisible KV heads')
+        projection = 2 * d_model * head_dim * (n_heads + 2 * n_kv_heads)
+        full = sequence_length * projection + 4 * n_heads * head_dim * sequence_length ** 2
+        cached = active_length * projection + 4 * n_heads * head_dim * active_length * context
+        return {'full_step_flops': full, 'cached_step_flops': cached,
+                'idealized_speedup': full / cached, 'saved_fraction': 1 - cached / full,
+                'scope': 'analytical QKV and attention only; excludes refresh and other layers'}
+
+    @staticmethod
+    def confidence_remask(confidence: Tensor, editable: Tensor, *, threshold=0.9):
+        """Retain confident proposals; report saved updates vs remasking all.
+
+        This is a threshold mechanism, not an accuracy or independence guarantee.
+        No forced-progress fallback is included: all positions may be remasked.
+        """
+        if (confidence.shape != editable.shape or editable.dtype != torch.bool
+                or confidence.device != editable.device or not 0 <= threshold <= 1
+                or not torch.isfinite(confidence).all()
+                or ((confidence < 0) | (confidence > 1)).any()):
+            raise ValueError('Require aligned boolean editable mask and finite probabilities in [0,1]')
+        remask = editable & (confidence < threshold)
+        total, remaining = int(editable.sum()), int(remask.sum())
+        return {'remask': remask, 'retained': editable & ~remask,
+                'baseline_token_updates': total, 'remaining_token_updates': remaining,
+                'saved_token_updates': total - remaining,
+                'saved_fraction': (total - remaining) / total if total else 0.0}
+
+    @torch.no_grad()
+    def parity_check(self, q: Tensor, fresh_k: Tensor, fresh_v: Tensor, *, start: int, atol=1e-4):
+        """Nonmutating comparison with fresh attention; stale-cache drift may fail."""
+        if (self._k is None or fresh_k.shape != self._k.shape
+                or fresh_v.shape != self._v.shape or not math.isfinite(atol) or atol <= 0):
+            raise ValueError('Require initialized matching full KV and positive finite tolerance')
+        end = start + q.shape[-2]
+        probe = FastDLLMDualCache(self.mode).refresh(self._k, self._v)
+        cached = probe.cached_step(q, fresh_k[:, :, start:end], fresh_v[:, :, start:end], start=start)
+        stop = end if self.mode == 'prefix' else fresh_k.shape[-2]
+        reference = self._attention(q, fresh_k[:, :, :stop], fresh_v[:, :, :stop])
+        error = float((cached.float() - reference.float()).abs().max())
+        return {'max_abs_diff': error, 'passed': error < atol, 'atol': atol,
+                'scope': 'projected attention output; not full-model logit parity'}
 
 
 class TiDARDrafter:

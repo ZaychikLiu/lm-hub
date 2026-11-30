@@ -39,8 +39,8 @@ export interface HealthSnapshot {
 export interface CalibrationInfo {
   matched: boolean;
   rel_error: number;
-  adjusted_field: string;
-  calibrated_width: number;
+  adjusted_field?: string;
+  calibrated_width?: number;
   evaluations?: number;
 }
 
@@ -65,6 +65,7 @@ export interface ConfigSummary {
   moe_expert_dim?: number;
   moe_latent_dim?: number;
   moe_loop_router_mode?: string;
+  moe_balance?: string;
   chunk_size: number;
   beta_max: number;
   learnable_sink: boolean;
@@ -130,6 +131,7 @@ export interface IsoFlopRow {
   moe_expert_dim?: number;
   moe_latent_dim?: number;
   moe_loop_router_mode?: string;
+  moe_balance?: string;
   fixed_state_bytes: number;
   kv_or_state_bytes_per_token: number;
   tokens_per_sec: number;
@@ -359,6 +361,7 @@ export interface KvWallBlock {
 }
 
 export interface SystemsData {
+  hardware?: Array<Record<string, unknown>>;
   kv_wall: KvWallBlock;
   kv_wall_7b_h100?: KvWallBlock;
   prefill_crossover: Record<string, PrefillCrossoverRow[]>;
@@ -392,6 +395,7 @@ export interface AblationArm {
 }
 
 export interface AblationSuite {
+  comparison_basis?: string;
   suite: string;
   title: string;
   axis: string;
@@ -474,6 +478,8 @@ export interface BenchmarkData {
     results: OptimizerRow[];
   };
   parity: {
+    precision?: Record<string, unknown>;
+    precision_scope?: string;
     results: ParityRow[];
   };
   scaling: {
@@ -486,6 +492,7 @@ export interface BenchmarkData {
   mup: MuPData;
   systems: SystemsData;
   ablations: {
+    suite_count?: number;
     suites: Record<string, AblationSuite> | AblationSuite[];
   };
   conjectures: {
@@ -588,6 +595,7 @@ export interface T3BudgetSpec {
 }
 
 export interface T3Cell {
+  arch_binding?: { preset?: string };
   id: string;
   family: string;
   depth: number;

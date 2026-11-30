@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 from typing import Sequence
 
@@ -234,7 +235,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = run_gym_demo()
         elif args.command == "export-site":
             from lmhub.experiments.export_data import export_observatory_data
-            paths = export_observatory_data(args.out_dir, fast=args.fast)
+            workers = 1 if args.fast else min(4, os.cpu_count() or 1)
+            paths = export_observatory_data(args.out_dir, fast=args.fast, workers=workers)
             for path in paths:
                 print(str(path))
             return 0

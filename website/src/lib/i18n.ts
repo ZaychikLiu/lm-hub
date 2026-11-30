@@ -190,10 +190,10 @@ const DICT = {
     hardwareLabel: 'Hardware target',
 
     atlasEyebrow: '06 / MODEL ATLAS & CONTRIBUTE',
-    atlasTitlePrefix: '143 Presets, Plugins, ',
+    atlasTitlePrefix: 'Presets, Plugins, ',
     atlasTitleEm: 'Mechanism Studio & Contribute',
     atlasDesc:
-      'Browse all 10 architecture families across 143 registered presets, inspect live family diagrams and mechanism visualizers, or submit a verified run.',
+      'Browse registered presets across architecture families, inspect live family diagrams and mechanism visualizers, or submit a verified run.',
     searchPlaceholder: 'Search preset, mechanism, or arxiv ID...',
     pluginsHeading: 'Drop-in Method Plugins',
     studioHeading: 'Interactive Mechanism Studio',
@@ -378,10 +378,10 @@ const DICT = {
     hardwareLabel: '目标硬件',
 
     atlasEyebrow: '06 / 模型图谱与贡献指南',
-    atlasTitlePrefix: '143 个架构预设、插件、',
+    atlasTitlePrefix: '架构预设、插件、',
     atlasTitleEm: '机理动画室与开放贡献',
     atlasDesc:
-      '检索全部 10 大家族共 143 个预设，查看专属结构示意图与交互式机理模拟器，或提交可复现实验与认领 T3 网格单元。',
+      '检索全部架构家族与注册预设，查看专属结构示意图与交互式机理模拟器，或提交可复现实验与认领 T3 网格单元。',
     searchPlaceholder: '搜索预设名称、核心机制或 arXiv 编号...',
     pluginsHeading: '即插即用方法插件',
     studioHeading: '核心机理交互演示室',

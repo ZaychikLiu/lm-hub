@@ -1,4 +1,6 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useStepReplay } from '../lib/useStepReplay';
+import { useElementWidth } from '../lib/useElementWidth';
+import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { IsoFlopRow, Lang, PresetRecord, Theme } from '../lib/types';
 import { familyLabel, t } from '../lib/i18n';
 import { shadeHex, toneForFamily } from '../lib/palette';
@@ -24,7 +26,7 @@ interface LeaderboardViewProps {
 }
 
 type RankMetric = 'val_bpb' | 'mqar_acc' | 'induction_acc';
-type SortKey = 'rank' | 'val_bpb' | 'mqar_acc' | 'induction_acc' | 'params_active' | 'rel_flops_err';
+type SortKey = 'preset' | 'family' | 'admitted' | 'rank' | 'val_bpb' | 'mqar_acc' | 'induction_acc' | 'params_active' | 'rel_flops_err';
 
 export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
   runs,
@@ -39,54 +41,24 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
 }) => {
   const [metric, setMetric] = useState<RankMetric>('val_bpb');
   const [replayMode, setReplayMode] = useState<'final' | 'replay'>('final');
-  const [playing, setPlaying] = useState(false);
   const [hoveredLine, setHoveredLine] = useState<string | null>(null);
   const [sortKey, setSortKey] = useState<SortKey>('rank');
   const [sortAsc, setSortAsc] = useState(true);
 
-  const chartWrapRef = useRef<HTMLDivElement>(null);
-  const [chartWidth, setChartWidth] = useState(780);
+  const [chartWrapRef, chartWidth] = useElementWidth<HTMLDivElement>(780);
   const rowRefs = useRef<Map<string, HTMLTableRowElement>>(new Map());
   const prevTopRef = useRef<Map<string, number>>(new Map());
 
-  useEffect(() => {
-    const el = chartWrapRef.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
-    const obs = new ResizeObserver(([entry]) => {
-      if (entry) setChartWidth(Math.max(300, Math.round(entry.contentRect.width)));
-    });
-    obs.observe(el);
-    return () => obs.disconnect();
-  }, []);
+
 
   const steps = useMemo(() => {
     const first = runs.find((r) => r.learning_curve?.length);
     return first ? first.learning_curve.map((p) => p.step) : [1];
   }, [runs]);
 
-  const [stepIdx, setStepIdx] = useState<number>(-1);
-  const effectiveIdx =
-    replayMode === 'final'
-      ? steps.length - 1
-      : stepIdx >= 0 && stepIdx < steps.length
-        ? stepIdx
-        : steps.length - 1;
-  const activeStep = steps[effectiveIdx] ?? steps[steps.length - 1];
-
-  useEffect(() => {
-    if (!playing || replayMode !== 'replay') return;
-    const timer = window.setInterval(() => {
-      setStepIdx((prev) => {
-        const cur = prev < 0 || prev >= steps.length ? 0 : prev;
-        if (cur >= steps.length - 1) {
-          setPlaying(false);
-          return steps.length - 1;
-        }
-        return cur + 1;
-      });
-    }, 820);
-    return () => window.clearInterval(timer);
-  }, [playing, replayMode, steps.length]);
+  const { stepIdx, setStepIdx, activeStepIdx, playing, setPlaying } = useStepReplay(steps.length, 820, replayMode === 'replay');
+  const effectiveIdx = replayMode === 'final' ? steps.length - 1 : activeStepIdx;
+  const activeStep = steps[effectiveIdx] ?? 1;
 
   const pool = useMemo(
     () =>
@@ -103,6 +75,11 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
       return sortAsc ? ranked : [...ranked].reverse();
     }
     return [...ranked].sort((a, b) => {
+      if (sortKey === 'preset' || sortKey === 'family' || sortKey === 'admitted') {
+        const value = (r: IsoFlopRow) => sortKey === 'preset' ? (presets.get(r.preset)?.title ?? r.preset) : sortKey === 'family' ? (presets.get(r.preset)?.family ?? 'others') : String(r.admitted);
+        const order = value(a.run).localeCompare(value(b.run));
+        return sortAsc ? order : -order;
+      }
       const valA =
         sortKey === 'params_active'
           ? a.run.params_active
@@ -117,7 +94,7 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
             : metricValueAtStep(b.run, sortKey, activeStep);
       return sortAsc ? valA - valB : valB - valA;
     });
-  }, [ranked, sortKey, sortAsc, activeStep]);
+  }, [ranked, sortKey, sortAsc, activeStep, presets]);
 
   // FLIP animation on step changes in replay mode
   useLayoutEffect(() => {
@@ -401,7 +378,7 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
                     }}
                   >
                     <path d={d} fill="none" stroke={color} strokeWidth={hoveredLine === row.preset ? 3 : 2.1} />
-                    <circle cx={mapX(effectiveIdx)} cy={mapY(ranks[effectiveIdx])} r={4.3} fill={color} />
+                    <circle cx={mapX(effectiveIdx)} cy={mapY(ranks[effectiveIdx] ?? 1)} r={4.3} fill={color} />
                     <text x={w - pad.r + 8} y={labelY} fontSize={narrow ? 10.5 : 12} fontWeight={600} fill={color}>
                       #{ranks[effectiveIdx]} {row.preset}
                     </text>
@@ -447,11 +424,11 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
                 <tr>
                   <th>
                     <button type="button" className="sort-btn" onClick={() => toggleSort('rank')}>
-                      {t(lang, 'rankWord')} {sortKey === 'rank' ? (sortAsc ? '↑' : '↓') : ''}
+                      {t(lang, 'rankWord')} {sortKey === 'rank' ? (sortAsc ? '↑' : '↓') : '↕'}
                     </button>
                   </th>
-                  <th>{t(lang, 'modelWord')}</th>
-                  <th className="hide-mobile">{t(lang, 'familyWord')}</th>
+                  <th><button type="button" className="sort-btn" onClick={() => toggleSort('preset')}>{t(lang, 'modelWord')} {sortKey === 'preset' ? (sortAsc ? '↑' : '↓') : '↕'}</button></th>
+                  <th className="hide-mobile"><button type="button" className="sort-btn" onClick={() => toggleSort('family')}>{t(lang, 'familyWord')} {sortKey === 'family' ? (sortAsc ? '↑' : '↓') : '↕'}</button></th>
                   <th className="num">
                     <button type="button" className="sort-btn" onClick={() => toggleSort(metric)}>
                       {metric === 'val_bpb'
@@ -459,30 +436,30 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
                         : metric === 'mqar_acc'
                           ? t(lang, 'mqarAcc')
                           : t(lang, 'inductionAcc')}
-                      {sortKey === metric ? (sortAsc ? '↑' : '↓') : ''}
+                      {sortKey === metric ? (sortAsc ? '↑' : '↓') : '↕'}
                     </button>
                   </th>
                   <th className="num hide-mobile">
                     <button type="button" className="sort-btn" onClick={() => toggleSort('mqar_acc')}>
-                      {t(lang, 'mqarAcc')}
+                      {t(lang, 'mqarAcc')} {sortKey === 'mqar_acc' ? (sortAsc ? '↑' : '↓') : '↕'}
                     </button>
                   </th>
                   <th className="num hide-mobile">
                     <button type="button" className="sort-btn" onClick={() => toggleSort('induction_acc')}>
-                      {t(lang, 'inductionAcc')}
+                      {t(lang, 'inductionAcc')} {sortKey === 'induction_acc' ? (sortAsc ? '↑' : '↓') : '↕'}
                     </button>
                   </th>
                   <th className="num hide-mobile">
                     <button type="button" className="sort-btn" onClick={() => toggleSort('params_active')}>
-                      {t(lang, 'paramsActive')}
+                      {t(lang, 'paramsActive')} {sortKey === 'params_active' ? (sortAsc ? '↑' : '↓') : '↕'}
                     </button>
                   </th>
                   <th className="num hide-mobile">
                     <button type="button" className="sort-btn" onClick={() => toggleSort('rel_flops_err')}>
-                      {t(lang, 'relErrWord')}
+                      {t(lang, 'relErrWord')} {sortKey === 'rel_flops_err' ? (sortAsc ? '↑' : '↓') : '↕'}
                     </button>
                   </th>
-                  <th>{t(lang, 'admittedWord')}</th>
+                  <th><button type="button" className="sort-btn" onClick={() => toggleSort('admitted')}>{t(lang, 'admittedWord')} {sortKey === 'admitted' ? (sortAsc ? '↑' : '↓') : '↕'}</button></th>
                   <th />
                 </tr>
               </thead>
@@ -550,7 +527,7 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
                           ))}
                         </div>
                       </td>
-                      <td onClick={(e) => e.stopPropagation()}>
+                      <td onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
                         <button
                           type="button"
                           className="btn-secondary"

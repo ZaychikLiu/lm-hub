@@ -6,7 +6,7 @@ from torch import Tensor, nn
 import torch.nn.functional as F
 
 HC_MODES = {"hc", "mhc", "ihc", "simple_hc", "mhc_lite", "go_mhc", "xhc"}
-DEPTH_MODES = {"attnres", "block_attnres", "mhar", "lr_attnres", "moda", "msar", "whitematter"}
+DEPTH_MODES = {"denseformer", "attnres", "block_attnres", "mhar", "lr_attnres", "moda", "msar", "whitematter"}
 
 
 def sinkhorn_knopp(logits: Tensor, n_iters: int = 10, eps: float = 1e-6) -> Tensor:
@@ -168,6 +168,11 @@ class DepthResidualAggregator(AttnResAggregator):
                          separate_sublayers=config.attnres_separate_sublayers)
         self.mode, self.width = config.residual, config.d_model
         self.heads = config.n_heads
+        if self.mode == "denseformer":
+            # DWA reference (arXiv:2402.02622) on reconstructed hidden states.
+            del self.query, self.previous_bias
+            self.depth_weights = nn.Parameter(torch.zeros(max_sources))
+            self.depth_weights._lmhub_role = "gate_1d"
         if self.mode == "mhar":
             self.depth_queries = nn.Parameter(torch.zeros(self.heads, self.width // self.heads))
         elif self.mode == "lr_attnres":
@@ -189,9 +194,24 @@ class DepthResidualAggregator(AttnResAggregator):
             self.compress_depth = nn.Parameter(torch.zeros(max_sources, max(1, config.attnres_blocks)))
             self.depth_queries = nn.Parameter(torch.zeros(max(1, config.attnres_blocks)))
 
-    def forward(self, sources: list[Tensor] | Tensor) -> Tensor:
+    def forward(self, sources: list[Tensor] | Tensor, query_or_state=None, layer_or_step=None) -> Tensor:
         if self.mode in {"attnres", "block_attnres"}:
             return super().forward(sources)
+        if self.mode == "denseformer":
+            states = torch.stack(sources, -2) if not isinstance(sources, Tensor) else sources
+            if not self.separate_sublayers:
+                indices = list(range(0, states.shape[-2], 2))
+                if indices[-1] != states.shape[-2] - 1:
+                    indices.append(states.shape[-2] - 1)
+                states = states[..., indices, :]
+            if not self.include_embed and states.shape[-2] > 1:
+                states = states[..., 1:, :]
+            count = states.shape[-2]
+            if count > self.max_sources:
+                raise ValueError("Depth source capacity exceeded")
+            weights = self.depth_weights[:count].to(states.dtype)
+            # Identity initialization selects the latest reconstructed state.
+            return states[..., -1, :] + (weights.unsqueeze(-1) * states).sum(-2)
         values = self.source_values(sources)
         work = values.float()
         keys = work * torch.rsqrt(work.square().mean(-1, keepdim=True) + self.eps)
@@ -234,9 +254,15 @@ class ResidualUpdate(nn.Module):
         self.mode, self.eps = config.residual, config.norm_eps
         if self.mode not in {"prenorm", "postnorm", "deepnorm", "perinorm", "value_residual",
                              "ngpt", "dual_stream_norm", "post_ln_revival", "sandwich",
-                             "ddl", "unet_skip"}:
+                             "ddl", "unet_skip", "laurel"}:
             raise ValueError(f"Unknown per-sublayer residual: {self.mode}")
         d = config.d_model
+        if self.mode == "laurel":
+            # Low-rank augmented residual, arXiv:2411.07501.
+            self.alpha = nn.Parameter(torch.ones(d))
+            self.alpha._lmhub_role = "gate_1d"
+            self.down = nn.Linear(d, max(1, d // 4), bias=False)
+            self.up = nn.Linear(max(1, d // 4), d, bias=False)
         if self.mode == "ngpt":
             self.eigen_lr = nn.Parameter(torch.full((d,), 0.1))
         if self.mode in {"dual_stream_norm", "post_ln_revival", "sandwich"}:
@@ -252,6 +278,8 @@ class ResidualUpdate(nn.Module):
             self.beta_proj = nn.Linear(d, 1)
 
     def forward(self, x: Tensor, out: Tensor, bridge: Tensor | None = None) -> Tensor:
+        if self.mode == "laurel":
+            return self.alpha.to(x.dtype) * x + self.up(self.down(x)) + out
         if self.mode == "ngpt":
             base = F.normalize(x.float(), dim=-1, eps=self.eps)
             target = F.normalize(out.float(), dim=-1, eps=self.eps)
@@ -267,7 +295,8 @@ class ResidualUpdate(nn.Module):
             return x + out if bridge is None else x + out + self.bridge_gate.sigmoid() * bridge
         if self.mode == "ddl":
             key = F.normalize(self.key_proj(x).float(), dim=-1, eps=self.eps)
-            beta = self.beta_proj(x).float().sigmoid()
+            # Beta in (0, 2) spans identity, projection, and reflection.
+            beta = 2.0 * self.beta_proj(x).float().sigmoid()
             prediction = (key * x.float()).sum(-1, keepdim=True)
             value = (key * out.float()).sum(-1, keepdim=True)
             return (x.float() - beta * key * (prediction - value)).to(x.dtype)

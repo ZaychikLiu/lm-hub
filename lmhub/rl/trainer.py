@@ -7,6 +7,7 @@ illustrations on this finite task, not architecture benchmark claims.
 from __future__ import annotations
 
 from contextlib import contextmanager
+import math
 import torch
 from torch import Tensor
 from torch.overrides import TorchFunctionMode
@@ -16,7 +17,8 @@ from ..models.registry import build_model
 from ..models.macro.moe import MoEFFN
 from .algorithms import (grpo_loss, dapo_loss, reinforce_pp_loss, rloo_loss,
                          maxrl_pass_at_k_loss, tis_mis_correction, gspo_loss, cispo_loss,
-                         sapo_loss, reinforce_zero_loss, vimco_loss)
+                         sapo_loss, reinforce_zero_loss, vimco_loss, dr_grpo_loss, gmpo_loss,
+                         length_penalty_reward)
 
 
 class _RouteMode(TorchFunctionMode):
@@ -25,7 +27,9 @@ class _RouteMode(TorchFunctionMode):
 
     def __torch_function__(self, func, types, args=(), kwargs=None):
         kwargs = kwargs or {}
-        if func.__name__ == 'topk':
+        if (func.__name__ == 'topk' and args
+                and args[0].ndim == 2
+                and args[0].shape[-1] == self.buffer.expert_counts[self.key]):
             scores = args[0]
             dim = args[2] if len(args) > 2 else kwargs.get('dim', -1)
             if dim not in (-1, scores.ndim-1):
@@ -53,8 +57,10 @@ class RouterReplayBuffer:
     def __init__(self):
         self.routes: dict[str, list[Tensor]] = {}
         self.positions: dict[str, int] = {}
+        self.expert_counts: dict[str, int] = {}
 
     def clear(self):
+        self.expert_counts.clear()
         self.routes.clear()
         self.positions.clear()
 
@@ -81,8 +87,9 @@ class RouterReplayBuffer:
             for name, module in model.named_modules():
                 if not isinstance(module, MoEFFN) or module.config.moe_balance == 'hash':
                     continue
-                if module.config.moe_balance not in ('aux_loss', 'aux_free', 'quantile'):
+                if module.config.moe_balance not in ('aux_loss', 'aux_free', 'quantile', 'mqb'):
                     raise ValueError('router replay requires token-choice top-k routing')
+                self.expert_counts[name] = module.num_experts
                 original = module.forward
                 had_local = 'forward' in module.__dict__
                 originals.append((module, original, had_local))
@@ -109,7 +116,8 @@ class RouterReplayBuffer:
 
 def run_rlvr_demo(algorithm='grpo', steps=16, group_size=4,
                   mismatch_noise=0.0, use_tis=True, seed=42, *,
-                  completion_tokens=1, inner_updates=1, kl_coef=None) -> dict:
+                  completion_tokens=1, inner_updates=1, kl_coef=None,
+                  dynamic_sampling=False, length_penalty=0.0) -> dict:
     """On-policy parity RL with an explicitly perturbed rollout distribution.
 
     pass@k is the fraction of prompt groups with at least one correct sample;
@@ -120,10 +128,14 @@ def run_rlvr_demo(algorithm='grpo', steps=16, group_size=4,
               'reinforce_pp': reinforce_pp_loss, 'rloo': rloo_loss,
               'maxrl': maxrl_pass_at_k_loss, 'gspo': gspo_loss,
               'cispo': cispo_loss, 'sapo': sapo_loss,
-              'reinforce_zero': reinforce_zero_loss, 'vimco': vimco_loss}
+              'reinforce_zero': reinforce_zero_loss, 'vimco': vimco_loss,
+              'dr_grpo': dr_grpo_loss, 'gmpo': gmpo_loss}
     if (algorithm not in losses or steps < 1 or group_size < 2 or mismatch_noise < 0
-            or completion_tokens < 1 or inner_updates < 1 or (kl_coef is not None and kl_coef < 0)):
+            or completion_tokens < 1 or inner_updates < 1
+            or not math.isfinite(length_penalty) or length_penalty < 0
+            or (kl_coef is not None and kl_coef < 0)):
         raise ValueError('invalid algorithm, steps, group_size, or mismatch_noise')
+    use_tis = bool(use_tis and algorithm != 'reinforce_zero')
     threads = torch.get_num_threads()
     try:
         torch.set_num_threads(1)
@@ -167,6 +179,10 @@ def run_rlvr_demo(algorithm='grpo', steps=16, group_size=4,
                     ref = ref_all.gather(-1, sampled.unsqueeze(-1)).reshape_as(old)
                     rewards = sampled[:, -1].eq(truth).float().reshape(8, group_size)
                 mask = torch.ones_like(old)
+                objective_rewards = length_penalty_reward(rewards, mask.sum(-1), penalty=length_penalty)
+                if dynamic_sampling and algorithm == 'dapo':
+                    # A zero mask excludes tied groups without changing rollout metrics.
+                    mask = mask * (rewards.var(-1, unbiased=False) > 0)[:, None, None]
                 correction = tis_mis_correction(old, infer, mask, mask) if use_tis else None
                 deviations, token_clips, sequence_clips = [], [], []
                 for update in range(inner_updates):
@@ -174,26 +190,30 @@ def run_rlvr_demo(algorithm='grpo', steps=16, group_size=4,
                     cur = cur_all.gather(-1, sampled.unsqueeze(-1)).reshape_as(old)
                     kwargs = {} if kl_coef is None else {'kl_coef': kl_coef}
                     if algorithm == 'maxrl':
-                        loss = maxrl_pass_at_k_loss(cur, rewards, mask if correction is None else correction)
+                        loss = maxrl_pass_at_k_loss(cur, objective_rewards, mask if correction is None else correction)
                     elif algorithm == 'reinforce_zero':
-                        loss = reinforce_zero_loss(cur, infer, ref, rewards, mask, **kwargs)
+                        loss = reinforce_zero_loss(cur, infer, ref, objective_rewards, mask, **kwargs)
                     elif algorithm == 'vimco':
                         proposal = (cur_all + noise).log_softmax(-1)
                         sample_logp = proposal.gather(-1, sampled.unsqueeze(-1)).reshape_as(old).sum(-1)
-                        loss = vimco_loss(rewards-sample_logp, sample_logp)
+                        loss = vimco_loss(objective_rewards-sample_logp, sample_logp)
                     else:
-                        loss = losses[algorithm](cur, old, ref, rewards, mask, correction=correction, **kwargs)
+                        loss = losses[algorithm](cur, old, ref, objective_rewards, mask, correction=correction, **kwargs)
                     with torch.no_grad():
                         ratios = (cur-old).exp()
                         sequence_ratio = (cur-old).mean(-1).exp()
                         deviations.append((ratios-1).abs().max())
                         token_upper = 1.28 if algorithm in ('cispo', 'dapo') else 1.2
-                        token_clips.append(((ratios < .8) | (ratios > token_upper)).float().mean())
+                        token_lower = .8
+                        if algorithm == 'gmpo':
+                            token_lower, token_upper = math.exp(-.4), math.exp(.4)
+                        token_clips.append(((ratios < token_lower) | (ratios > token_upper)).float().mean())
                         sequence_clips.append(((sequence_ratio < .8) | (sequence_ratio > 1.2)).float().mean())
                     optimizer.zero_grad()
                     loss.backward()
                     torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                    optimizer.step()
+                    if mask.bool().any():
+                        optimizer.step()
                 with torch.no_grad():
                     entropy = -(cur_all.exp()*cur_all).sum(-1).mean()
                     kl = (cur_all.exp()*(cur_all-ref_all)).sum(-1).mean()
@@ -206,6 +226,7 @@ def run_rlvr_demo(algorithm='grpo', steps=16, group_size=4,
             return {'algorithm': algorithm, 'task': 'three_bit_parity', 'seed': seed,
                     'group_size': group_size, 'completion_tokens': completion_tokens,
                     'inner_updates': inner_updates, 'kl_coef': kl_coef, 'use_tis': use_tis, 'mismatch_noise': mismatch_noise,
+                    'dynamic_sampling': dynamic_sampling, 'length_penalty': length_penalty,
                     'curves': curves, 'reward_curve': curves['reward'],
                     'config_fingerprint': config.fingerprint,
                     'note': 'CPU mechanism demo; no claim of benchmark superiority.'}

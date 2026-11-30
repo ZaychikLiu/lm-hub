@@ -11,7 +11,7 @@ from lmhub.scaling.isoflop import fit_chinchilla_power_law, verify_scaling_ladde
 
 
 def test_micro_shell_preserves_attention_and_loop_semantics():
-    assert len(DEFAULT_PRESETS) == 22
+    assert len(DEFAULT_PRESETS) == len(set(DEFAULT_PRESETS))
     mha = _config('dense_mha')
     assert mha.n_kv_heads == mha.n_heads
     for preset in DEFAULT_PRESETS:

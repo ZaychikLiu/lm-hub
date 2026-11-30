@@ -1,4 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
+import { paretoFrontier } from '../lib/pareto';
+import { useElementWidth } from '../lib/useElementWidth';
+import React, { useState } from 'react';
 import type { IsoFlopRow, Lang, PresetRecord, Theme } from '../lib/types';
 import { familyLabel, t } from '../lib/i18n';
 import { toneForFamily } from '../lib/palette';
@@ -9,6 +11,8 @@ interface ConstellationProps {
   presets: Map<string, PresetRecord>;
   lang: Lang;
   theme: Theme;
+  activeFamily?: string;
+  onPinPreset?: (name: string) => void;
   onSelectPreset: (presetName: string) => void;
 }
 
@@ -20,21 +24,14 @@ export const Constellation: React.FC<ConstellationProps> = ({
   lang,
   theme,
   onSelectPreset,
+  activeFamily = 'all',
+  onPinPreset,
 }) => {
-  const wrapRef = useRef<HTMLDivElement>(null);
-  const [width, setWidth] = useState(580);
+  const [wrapRef, width] = useElementWidth<HTMLDivElement>(580);
   const [hovered, setHovered] = useState<string | null>(null);
   const [yMode, setYMode] = useState<YAxisMode>('mqar_acc');
 
-  useEffect(() => {
-    const el = wrapRef.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
-    const obs = new ResizeObserver(([entry]) => {
-      if (entry) setWidth(Math.max(300, Math.round(entry.contentRect.width)));
-    });
-    obs.observe(el);
-    return () => obs.disconnect();
-  }, []);
+
 
   const w = Math.max(340, width);
   const h = w < 460 ? 290 : 340;
@@ -110,6 +107,8 @@ export const Constellation: React.FC<ConstellationProps> = ({
     { minX: pad.l - 4, maxX: w - pad.r + 4, minY: pad.t - 4, maxY: h - pad.b + 4 },
   );
 
+  const frontier = paretoFrontier(points, p => p.row.val_bpb, p => yMode === 'tokens_per_sec' ? p.row.tokens_per_sec : p.row.mqar_acc);
+  const tooltipWidth = Math.min(228, w - pad.l - pad.r);
   const hoveredPoint = hovered ? points.find((p) => p.row.preset === hovered) : null;
   const seenFamilies = Array.from(new Set(points.map((p) => p.family)));
 
@@ -119,9 +118,9 @@ export const Constellation: React.FC<ConstellationProps> = ({
   const tooltipLine = (row: IsoFlopRow) => {
     const dBpb = baseline ? fmtSigned(row.val_bpb - baseline.val_bpb, 3) : '0.000';
     if (yMode === 'tokens_per_sec') {
-      return `BPB ${fmtNum(row.val_bpb, 3)} (${dBpb}) · ${Math.round(row.tokens_per_sec / 1000)}k tok/s`;
+      return `BPB ${fmtNum(row.val_bpb, 3)} (${dBpb})`;
     }
-    return `BPB ${fmtNum(row.val_bpb, 3)} (${dBpb}) · MQAR ${fmtPct(row.mqar_acc, 1)}`;
+    return `BPB ${fmtNum(row.val_bpb, 3)} (${dBpb})`;
   };
 
   return (
@@ -132,7 +131,7 @@ export const Constellation: React.FC<ConstellationProps> = ({
           <span>{t(lang, 'constellationSub')}</span>
         </div>
 
-        <div className="seg-group" role="tablist" aria-label="Constellation Y axis">
+        <div className="seg-group" role="tablist" aria-label={lang === 'zh' ? '星图 Y 轴' : 'Constellation Y axis'}>
           <button
             type="button"
             role="tab"
@@ -215,11 +214,12 @@ export const Constellation: React.FC<ConstellationProps> = ({
           {fmtTickY(minY)}
         </text>
 
+        <polyline points={frontier.map(p => `${p.px},${p.py}`).join(' ')} fill="none" stroke="var(--sage)" strokeWidth={2} strokeDasharray="6 4"><title>{lang === 'zh' ? '帕累托前沿：BPB 越低且 Y 越高越好' : 'Pareto frontier: lower BPB and higher Y are better'}</title></polyline>
         {points.map((pt) => {
           const tone = toneForFamily(pt.family, theme);
           const isHover = hovered === pt.row.preset;
           const isBase = pt.row.preset === 'dense_gqa';
-          const dim = hovered !== null && !isHover;
+          const dim = (hovered !== null && !isHover) || (activeFamily !== 'all' && pt.family !== activeFamily);
           return (
             <g
               key={pt.row.preset}
@@ -228,13 +228,16 @@ export const Constellation: React.FC<ConstellationProps> = ({
               aria-label={`${pt.row.preset}: BPB ${fmtNum(pt.row.val_bpb, 3)}`}
               style={{ cursor: 'pointer', transition: 'opacity 140ms ease' }}
               opacity={dim ? 0.28 : 1}
+              onFocus={() => setHovered(pt.row.preset)}
+              onBlur={() => setHovered(null)}
               onMouseEnter={() => setHovered(pt.row.preset)}
               onMouseLeave={() => setHovered(null)}
-              onClick={() => onSelectPreset(pt.row.preset)}
+              onClick={(e) => e.shiftKey && onPinPreset ? onPinPreset(pt.row.preset) : onSelectPreset(pt.row.preset)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' || e.key === ' ') {
                   e.preventDefault();
-                  onSelectPreset(pt.row.preset);
+                  if (e.shiftKey && onPinPreset) onPinPreset(pt.row.preset);
+                  else onSelectPreset(pt.row.preset);
                 }
               }}
             >
@@ -268,7 +271,7 @@ export const Constellation: React.FC<ConstellationProps> = ({
           const isHover = hovered === pt.row.preset;
           const tone = toneForFamily(pt.family, theme);
           return (
-            <g key={`lbl-${pt.row.preset}`} style={{ pointerEvents: 'none' }} opacity={hovered && !isHover ? 0.25 : 0.96}>
+            <g key={`lbl-${pt.row.preset}`} style={{ pointerEvents: 'none' }} opacity={(hovered && !isHover) || (activeFamily !== 'all' && pt.family !== activeFamily) ? 0.25 : 0.96}>
               {pos.leader && (
                 <line
                   x1={pos.leader.x1}
@@ -295,21 +298,26 @@ export const Constellation: React.FC<ConstellationProps> = ({
 
         {hoveredPoint && (
           <g
-            transform={`translate(${Math.min(w - 236, Math.max(pad.l, hoveredPoint.px + 10))}, ${Math.max(pad.t, hoveredPoint.py - 50)})`}
+            transform={`translate(${Math.min(w - tooltipWidth - 8, Math.max(8, hoveredPoint.px + 10))}, ${Math.max(pad.t, hoveredPoint.py - 68)})`}
             style={{ pointerEvents: 'none' }}
           >
-            <rect width={228} height={46} rx={10} fill="var(--surface)" stroke="var(--line-strong)" />
+            <rect width={tooltipWidth} height={64} rx={10} fill="var(--surface)" stroke="var(--line-strong)" />
             <text x={10} y={18} fontSize={12} fontWeight={650} fill="var(--ink-strong)">
               {hoveredPoint.row.preset}
             </text>
             <text x={10} y={35} fontSize={11} fill="var(--muted)">
               {tooltipLine(hoveredPoint.row)}
             </text>
+            <text x={10} y={52} fontSize={11} fill="var(--muted)">
+              {yMode === 'tokens_per_sec' ? `${Math.round(hoveredPoint.row.tokens_per_sec / 1000)}k tok/s` : `MQAR ${fmtPct(hoveredPoint.row.mqar_acc, 1)}`}
+            </text>
           </g>
         )}
       </svg>
 
       <div className="constellation-legend">
+        <span>{lang === 'zh' ? '虚线：帕累托前沿' : 'Dashed: Pareto frontier'}</span>
+        {onPinPreset && <label>{lang === 'zh' ? '加入对比（也可 Shift+点击）' : 'Pin to compare (or Shift+click)'} <select value="" onChange={e => { if (e.target.value) onPinPreset(e.target.value); }}><option value="">{lang === 'zh' ? '选择预设' : 'Choose preset'}</option>{valid.map(row => <option key={row.preset} value={row.preset}>{row.preset}</option>)}</select></label>}
         {seenFamilies.map((fam) => (
           <span key={fam} className="legend-dot">
             <i style={{ background: toneForFamily(fam, theme).ink }} />

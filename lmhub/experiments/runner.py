@@ -19,7 +19,7 @@ import torch
 import torch.nn.functional as F
 
 from lmhub.models.registry import build_model, get_preset
-from lmhub.optim.optimizers import build_optimizer
+from lmhub.optim.optimizers import SUPPORTED_OPTIMIZERS, build_optimizer
 from lmhub.optim.parity import run_parity_suite, check_chunk_vs_recurrent_parity
 from lmhub.optim.telemetry import InternalHealthMonitor
 from lmhub.protocol.calibrate import calibrate_to_anchor
@@ -28,10 +28,17 @@ from lmhub.protocol.fingerprint import ast_source_hash
 from lmhub.protocol.spec import Protocol, cumulative_decay_exposure
 from lmhub.scaling.isoflop import fit_chinchilla_power_law, verify_scaling_ladder
 
-DEFAULT_PRESETS = ("dense_gqa", "dense_mha", "gdn", "kda", "deltanet", "dsa", "mla", "yoco",
-                   "hybrid_kda_mla_3_1", "mhc", "block_attnres", "moe_aux_free", "loop_prc", "engram_gqa",
-                   "t3_looped_moe", "loop_foil", "loop_prc_moe", "loop_loom_moe",
-                   "loop_latent_moe", "loop_hybrid_kda_mla_moe", "loop_attnres_moe", "loop_engram_moe")
+DEFAULT_PRESETS = (
+    "dense_gqa", "dense_mha", "gdn", "kda", "deltanet", "stable_gdn2", "gla",
+    "mamba2", "mamba3", "rwkv7", "block_attnres", "attnres", "attnres_canon_abcd",
+    "mhc", "mhc_lite", "denseformer_gqa", "laurel_gqa", "dsa", "nsa", "moba", "seer",
+    "dsa_moe", "hybrid_kda_mla_3_1", "hybrid_gdn_full_3_1", "hymba",
+    "qwen3_next_hybrid", "t3_hybrid_kda_dsa_moe", "mla", "tpa", "yoco", "yoco_pp",
+    "moe_aux_free", "remoe", "deepseek_v3_group_moe", "latent_moe", "moe_attnres",
+    "engram_gqa", "hnet_chunk_gqa", "derf_gqa", "gated_attention", "loop_prc",
+    "t3_looped_moe", "loop_foil", "loop_prc_moe", "loop_loom_moe", "loop_latent_moe",
+    "loop_hybrid_kda_mla_moe", "loop_attnres_moe", "loop_engram_moe",
+)
 
 
 @contextmanager
@@ -256,7 +263,7 @@ def _triple_alignment(audit, anchor, matched):
 
 def _calibrate_micro_config(original, anchor_cost, *, optimizer_step_tokens,
                             tolerance=.01, optimizer="muon_hybrid", cost_mode=None):
-    """Cost-only expert calibration with a bounded micro-width fallback.
+    """Cost-only calibration with a bounded micro-width fallback.
 
     Integer expert widths can be coarser than one percent at d=32. Search the
     nearest valid model widths only when that grid cannot meet admission; keep
@@ -267,11 +274,14 @@ def _calibrate_micro_config(original, anchor_cost, *, optimizer_step_tokens,
     options = dict(step=1, min_mult=.125, max_mult=12., tolerance=tolerance,
                    optimizer_step_tokens=optimizer_step_tokens, optimizer=optimizer, cost_mode=mode)
     best_config, best = calibrate_to_anchor(original, anchor_cost, **options)
-    if is_moe_like and not best["matched"]:
+    if not best["matched"]:
+        # A lower-bound overshoot cannot improve by widening the model.
+        overshoots_at_lo = (best["calibrated_width"] == best["search_bounds"][0]
+                            and best["audit"]["calibration_flops_per_token"] > anchor_cost)
         increment = 2 * original.n_heads
         for width in (original.d_model-increment, original.d_model+increment,
                       original.d_model-2*increment, original.d_model+2*increment):
-            if width < 16:
+            if width < 16 or (overshoots_at_lo and width > original.d_model):
                 continue
             shell = original.with_updates(d_model=width, head_dim=width//original.n_heads,
                 d_ff=round(original.d_ff*width/original.d_model),
@@ -302,7 +312,10 @@ def _cost_metadata(config, audit):
                                                     "moe_latent_dim", "moe_loop_router_mode")}}
 
 
-def run_isoflop_shootout(presets=DEFAULT_PRESETS, steps=60, batch_size=8, seq_len=96, seed=42):
+def run_isoflop_shootout(presets=DEFAULT_PRESETS, steps=60, batch_size=8, seq_len=96, seed=42, *, fast=False):
+    """Run the synthetic diagnostic; fast uses two updates of 2 x 32 tokens."""
+    if fast:
+        steps, batch_size, seq_len = 2, 2, 32
     with _cpu_run(seed):
         data = make_multitask_dataset(vocab_size=32, seq_len=seq_len, seed=seed)
         data["metadata"]["probe_loss_weight"] = 4.0
@@ -316,9 +329,25 @@ def run_isoflop_shootout(presets=DEFAULT_PRESETS, steps=60, batch_size=8, seq_le
             is_moe_like = original.ffn in ("moe", "latent_moe") or original.loop_mode == "foil"
             mode = "algorithmic" if is_moe_like else "executed"
             anchor_cost = anchor["algorithmic_flops_per_token" if is_moe_like else "flops_per_token"]
-            config, calibration = _calibrate_micro_config(original, anchor_cost,
-                                                       cost_mode=mode,
-                                                       optimizer_step_tokens=batch_size * seq_len)
+            if preset == "dense_gqa":
+                # Reuse the measured anchor exactly; it needs no width search.
+                config = original
+                audit = {**anchor, "cost_basis": mode,
+                         "calibration_flops_per_token": anchor_cost}
+                calibration = {
+                    "cost_basis": mode, "matched": True, "rel_error": 0.0,
+                    "tolerance": .01, "anchor_flops_per_token": anchor_cost,
+                    "adjusted_field": "d_ff", "original_width": original.d_ff,
+                    "calibrated_width": original.d_ff, "evaluations": 0,
+                    "search_bounds": [original.d_ff, original.d_ff], "audit": audit,
+                    "reasons": [], "micro_width_search": {
+                        "original_d_model": original.d_model,
+                        "calibrated_d_model": original.d_model,
+                        "selection_basis": "unchanged_anchor", "changed_config_fields": {}}}
+            else:
+                config, calibration = _calibrate_micro_config(original, anchor_cost,
+                                                           cost_mode=mode,
+                                                           optimizer_step_tokens=batch_size * seq_len)
             candidates.append((preset, config, calibration))
         results = []
         for preset, config, calibration in candidates:
@@ -341,12 +370,12 @@ def run_isoflop_shootout(presets=DEFAULT_PRESETS, steps=60, batch_size=8, seq_le
             if not row["admitted"]:
                 row["comparison_status"] = "descriptive_only: cost tolerances not met"
             results.append(row)
-        return {"tier": "T0", "cost_scope": 'Audited model forward/backward and optimizer update; excludes extra probe-loss reweighting and reduction arithmetic, validation, and telemetry.', "results": results, "anchor": "dense_gqa", "anchor_flops_per_token": anchor["flops_per_token"],
+        return {"tier": "T0", "tier_label": "T0 Micro-CPU Reference", "cost_scope": 'Audited model forward/backward and optimizer update; excludes extra probe-loss reweighting and reduction arithmetic, validation, and telemetry.', "results": results, "anchor": "dense_gqa", "anchor_flops_per_token": anchor["flops_per_token"],
                 "batch_size": batch_size, "dataset": data["metadata"],
                 "preflight_tolerance": .01, "cumulative_tolerance": .02}
 
 
-def run_optimizer_shootout(preset="dense_gqa", optimizers=("adamw", "muon_hybrid", "normuon_hybrid", "contra_soft_muon", "cautious_adamw", "hyperball_hybrid", "sso_hybrid", "soap_hybrid", "adam_atan2"), steps=40, seed=42):
+def run_optimizer_shootout(preset="dense_gqa", optimizers=SUPPORTED_OPTIMIZERS, steps=40, seed=42):
     with _cpu_run(seed):
         config = _config(preset)
         data = make_multitask_dataset(seed=seed)
@@ -467,7 +496,7 @@ def run_systems_sweeps():
         plans.append({"name": name, "inputs": args, **plan_3d_parallelism(**args)})
     return _json_value({"kv_wall": sweep_kv_wall(hw_id="b200_sxm", model_scale="70b"),
         "kv_wall_7b_h100": sweep_kv_wall(hw_id="h100_sxm", model_scale="7b"),
-        "prefill_crossover": {hw: linear_vs_full_crossover(hw) for hw in ("h100_sxm", "b200_sxm", "h20_96gb", "apple_m4_max")},
+        "prefill_crossover": {hw: linear_vs_full_crossover(hw) for hw in HARDWARE_CATALOG},
         "roofline": [{"hw_id": hw, "arch": arch, **analyze_roofline(hw, arch, 7, 7, 32, 32, 8, 128, 8192)}
                      for hw in HARDWARE_CATALOG for arch in ARCHITECTURES],
         "pd_disaggregation": [{"input_len": length, "prefix_hit_rate": hit,
@@ -488,7 +517,7 @@ def run_full_benchmark(fast: bool = False) -> dict[str, Any]:
         result = {"schema": "lmhub-benchmark-v1", "fast": fast,
             "protocol": asdict(protocol), "protocol_fingerprint": protocol.fingerprint,
             "protocol_scope": "Top-level budget describes isoFLOP suite; each training row carries its own protocol",
-            "isoflop": run_isoflop_shootout(steps=steps, batch_size=batch, seq_len=length),
+            "isoflop": run_isoflop_shootout(steps=steps, batch_size=batch, seq_len=length, fast=fast),
             "optimizers": run_optimizer_shootout(steps=2 if fast else 40),
             "parity": run_parity_matrix(seq_len=32 if fast else 64),
             "scaling": run_scaling_ladder_demo(widths=(32, 48, 64, 96) if fast else (48, 64, 96, 128), steps=2 if fast else 40),

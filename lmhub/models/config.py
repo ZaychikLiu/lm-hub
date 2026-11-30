@@ -27,6 +27,7 @@ FamilyName = Literal[
 
 MixerType = Literal[
     # Dense & KV-friendly attention
+    "deltaformer", "hymba", "tpa",
     "mha",
     "gqa",
     "mqa",
@@ -78,8 +79,9 @@ MixerType = Literal[
 ]
 
 PEType = Literal["rope", "partial_rope", "yarn", "nope", "fope", "alibi", "grape", "drope", "rope_2d"]
-NormType = Literal["rmsnorm", "zero_centered_rmsnorm", "gated_norm", "dyt", "layernorm", "param_free_rmsnorm", "seednorm", "avnorm"]
+NormType = Literal["rmsnorm", "zero_centered_rmsnorm", "gated_norm", "dyt", "layernorm", "param_free_rmsnorm", "seednorm", "avnorm", "derf"]
 ResidualType = Literal[
+    "denseformer", "laurel",
     "prenorm",
     "postnorm",
     "deepnorm",
@@ -103,6 +105,7 @@ ResidualType = Literal[
 ]
 FFNType = Literal["swiglu", "conv_swiglu", "relu2", "moe", "latent_moe"]
 RouterBalanceType = Literal[
+    "relu_routing",
     "aux_loss",
     "aux_free",
     "quantile",
@@ -181,6 +184,8 @@ class LMConfig:
     dsa_share_indexer: bool = False  # IndexCache cross-layer indexer reuse
 
     # KV-Friendly Attention options
+    tpa_rank: int = 4
+    hymba_meta_tokens: int = 2
     kv_lora_rank: int = 32
     q_lora_rank: int = 64
     rope_head_dim: int = 16
@@ -221,6 +226,9 @@ class LMConfig:
     ffn: str = "swiglu"
     moe_num_experts: int = 8
     moe_top_k: int = 2
+    moe_shared_gate: bool = False
+    moe_n_groups: int = 1
+    moe_topk_groups: int = 1
     moe_num_shared: int = 1
     moe_expert_dim: int = 128
     moe_latent_dim: int = 64  # for latent_moe
@@ -234,6 +242,8 @@ class LMConfig:
     moe_shared_pool: bool = False  # MoUE cross-layer shared expert pool
 
     # Axis 2C: Depth Recurrence / Looped Transformer
+    use_hnet_chunk: bool = False
+    hnet_chunk_stride: int = 2
     loop_mode: str = "none"
     moe_loop_router_mode: Literal["shared", "per_step", "step_conditioned"] = "shared"
     moe_post_norm: bool = False
@@ -374,8 +384,8 @@ class LMConfig:
             raise ValueError(f"n_heads ({self.n_heads}) must be divisible by n_kv_heads ({self.n_kv_heads})")
         if self.mixer == "kda" and self.chunk_size > 32:
             raise ValueError("KDA chunk_size should be <= 32 (16 recommended for FP32 range safety)")
-        if self.beta_max >= 2.0:
-            raise ValueError("beta_max must stay < 2.0 to avoid BF16 Householder reflection blow-up")
+        if not 0 < self.beta_max <= 1.95:
+            raise ValueError("beta_max must stay in (0, 1.95] to avoid BF16 Householder reflection blow-up")
         if self.loop_mode in ("prc", "fixed_recursive") and (self.loop_prelude_layers + self.loop_coda_layers) >= self.n_layers:
             raise ValueError("P-R-C loop requires n_layers > loop_prelude_layers + loop_coda_layers")
         if self.loop_mode == "foil" and self.moe_dense_prefix_layers >= self.n_layers:
@@ -398,4 +408,17 @@ class LMConfig:
             raise ValueError("residual_combine must be mean or sum")
         if not 0 < self.act_threshold <= 1:
             raise ValueError("act_threshold must be in (0, 1]")
+        if self.moe_n_groups < 1 or not 1 <= self.moe_topk_groups <= self.moe_n_groups:
+            raise ValueError("MoE group counts must satisfy 1 <= topk_groups <= n_groups")
+        if self.moe_n_groups > 1 and self.ffn in ("moe", "latent_moe"):
+            if self.moe_num_experts % self.moe_n_groups:
+                raise ValueError("moe_num_experts must be divisible by moe_n_groups")
+            if self.moe_top_k > self.moe_topk_groups * (self.moe_num_experts // self.moe_n_groups):
+                raise ValueError("Selected groups must contain at least moe_top_k experts")
+            if self.moe_balance in ("hash", "expert_choice", "zero_expert_top_p", "relu_routing"):
+                raise ValueError("Group-limited routing requires a top-k router")
+        if self.tpa_rank < 1 or self.hymba_meta_tokens < 0 or self.hnet_chunk_stride < 1:
+            raise ValueError("Invalid tensor rank, meta-token count, or chunk stride")
+        if self.use_hnet_chunk and self.n_layers >= 3 and self.loop_mode != "none":
+            raise ValueError("Hierarchical chunking currently requires loop_mode=none")
         self.resolved_layer_mixers()

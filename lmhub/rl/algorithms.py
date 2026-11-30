@@ -35,16 +35,19 @@ def group_advantages(rewards: Tensor, norm_mode: str = 'group_std') -> Tensor:
 def _policy_loss(cur, old, ref, advantage, mask, low, high, kl_coef, token_average, correction=None):
     if cur.shape != mask.shape or old.shape != cur.shape or ref.shape != cur.shape:
         raise ValueError('log probabilities and mask must have identical shapes')
-    cur = cur.float()
-    ratio = (cur - old.detach().float()).clamp(-60, 60).exp()
+    valid = mask.bool()
+    cur = torch.where(valid, cur.float(), 0)
+    old = torch.where(valid, old.detach().float(), 0)
+    ref = torch.where(valid, ref.detach().float(), 0)
+    ratio = (cur - old).clamp(-60, 60).exp()
     advantage = advantage.detach()
     if advantage.ndim == cur.ndim - 1:
         advantage = advantage.unsqueeze(-1)
     surrogate = torch.minimum(ratio * advantage, ratio.clamp(1-low, 1+high) * advantage)
     if correction is not None:
         surrogate = surrogate * correction.detach()
-    delta = ref.detach().float() - cur
-    kl = delta.clamp(-60, 60).exp() - delta - 1
+    delta = ref - cur
+    kl = delta.clamp(-60, 60).expm1() - delta
     return _mean(-surrogate + kl_coef * kl, mask, token_average)
 
 
@@ -154,10 +157,49 @@ def gspo_loss(logp_cur, logp_old, logp_ref, rewards, mask, clip_eps=0.2,
         raise ValueError('clip_eps must be in [0, 1)')
     cur, old, ref = _ratio_inputs(logp_cur, logp_old, logp_ref, rewards, mask)
     lengths = mask.sum(-1, keepdim=True).clamp_min(1)
-    ratio = (((cur-old)*mask).sum(-1, keepdim=True)/lengths).exp()
+    ratio = (((cur-old)*mask).sum(-1, keepdim=True)/lengths).clamp(-60, 60).exp()
     advantage = group_advantages(rewards, norm_mode).unsqueeze(-1)
     surrogate = torch.minimum(ratio*advantage, ratio.clamp(1-clip_eps, 1+clip_eps)*advantage)
     return _finish_surrogate(surrogate, cur, ref, mask, kl_coef, correction, False)
+
+
+
+def dr_grpo_loss(logp_cur, logp_old, logp_ref, rewards, mask, clip_eps=0.2,
+                 kl_coef=0.0, *, max_completion_length=None, correction=None):
+    """Group-mean baseline without whitening, with a fixed token denominator.
+
+    Every response uses the same maximum completion length, including responses
+    with padding. By default this is the supplied token-axis capacity.
+    """
+    cur, old, ref = _ratio_inputs(logp_cur, logp_old, logp_ref, rewards, mask)
+    capacity = cur.shape[-1] if max_completion_length is None else max_completion_length
+    if capacity < cur.shape[-1] or capacity <= 0:
+        raise ValueError('max_completion_length must cover the token-axis capacity')
+    loss = _policy_loss(cur, old, ref, group_advantages(rewards, 'none'),
+                        mask, clip_eps, clip_eps, kl_coef, True, correction)
+    return loss * mask.sum() / (rewards.numel() * capacity)
+
+
+def gmpo_loss(logp_cur, logp_old, logp_ref, rewards, mask, clip_eps=0.4,
+              kl_coef=0.0, norm_mode='group_std', *, correction=None):
+    """GMPO: pessimistic token clipping followed by geometric aggregation.
+
+    clip_eps bounds log importance ratios, so the ratio interval is
+    [exp(-clip_eps), exp(clip_eps)]. See arXiv:2507.20673, Eq. 4.
+    """
+    if clip_eps < 0:
+        raise ValueError('clip_eps must be nonnegative')
+    cur, old, ref = _ratio_inputs(logp_cur, logp_old, logp_ref, rewards, mask)
+    lengths = mask.sum(-1, keepdim=True).clamp_min(1)
+    log_ratio = (cur-old).clamp(-60, 60)
+    clipped_log = log_ratio.clamp(-clip_eps, clip_eps)
+    advantage = group_advantages(rewards, norm_mode).unsqueeze(-1)
+    # Multiplication by a negative advantage reverses the pessimistic choice.
+    pessimistic_log = torch.where(advantage >= 0,
+                                 torch.minimum(log_ratio, clipped_log),
+                                 torch.maximum(log_ratio, clipped_log))
+    ratio = ((pessimistic_log*mask).sum(-1, keepdim=True)/lengths).exp()
+    return _finish_surrogate(ratio*advantage, cur, ref, mask, kl_coef, correction, False)
 
 
 def cispo_loss(logp_cur, logp_old, logp_ref, rewards, mask, eps_low=0.2,
@@ -166,7 +208,7 @@ def cispo_loss(logp_cur, logp_old, logp_ref, rewards, mask, eps_low=0.2,
     if not 0 <= eps_low <= 1 or eps_high < 0:
         raise ValueError('Invalid IS clipping bounds')
     cur, old, ref = _ratio_inputs(logp_cur, logp_old, logp_ref, rewards, mask)
-    weight = (cur.detach()-old).exp().clamp(1-eps_low, 1+eps_high)
+    weight = (cur.detach()-old).clamp(-60, 60).exp().clamp(1-eps_low, 1+eps_high)
     surrogate = weight * group_advantages(rewards, norm_mode).unsqueeze(-1) * cur
     return _finish_surrogate(surrogate, cur, ref, mask, kl_coef, correction, True)
 
@@ -189,10 +231,11 @@ def reinforce_zero_loss(logp_cur, logp_old, logp_ref, rewards, mask,
     """Unclipped token IS objective; old logps MUST be the actual sampling policy.
 
     Train/inference numerical alignment is the caller's responsibility. No
-    clipping or hidden ratio truncation is applied to this estimator.
+    PPO clipping is applied; log ratios are bounded to [-60, 60] for finite
+    FP32 exponentiation.
     """
     cur, old, ref = _ratio_inputs(logp_cur, logp_old, logp_ref, rewards, mask)
-    surrogate = (cur-old).exp() * group_advantages(rewards, norm_mode).unsqueeze(-1)
+    surrogate = (cur-old).clamp(-60, 60).exp() * group_advantages(rewards, norm_mode).unsqueeze(-1)
     return _finish_surrogate(surrogate, cur, ref, mask, kl_coef, correction, True)
 
 
