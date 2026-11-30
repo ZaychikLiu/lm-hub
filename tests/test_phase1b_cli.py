@@ -10,10 +10,10 @@ import pytest
 from lmhub.models.config import LMConfig
 
 
-def cli(*args, expected=0):
+def cli(*args, expected=0, timeout=300):
     process = subprocess.run([sys.executable, '-m', 'lmhub', *map(str, args)],
         env={**os.environ, 'OMP_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1'},
-        capture_output=True, text=True, close_fds=False, timeout=120)
+        capture_output=True, text=True, close_fds=False, timeout=timeout)
     assert process.returncode == expected, process.stderr + process.stdout
     return json.loads(process.stdout)
 

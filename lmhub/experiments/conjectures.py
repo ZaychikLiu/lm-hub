@@ -667,8 +667,8 @@ def _loop_cache(fast, seed):
         errors = []
         for _ in range(3):
             reused, _, _ = mixer(x, shared_kv=cache, v0=v0, v_aug=aug, token_ids=ids)
-            errors.append((direct-reused).abs().max())
-        mutation = max(float((a-b).abs().max()) for a,b in zip(cache,saved) if a is not None)
+            errors.append(float((direct-reused).abs().max().detach()))
+        mutation = max(float((a-b).abs().max().detach()) for a,b in zip(cache,saved) if a is not None)
         rows[kind] = {'reuse_max_abs_diff': max(errors), 'cache_mutation_max_abs_diff': mutation}
     ok = all(row['reuse_max_abs_diff'] < 1e-4 and row['cache_mutation_max_abs_diff'] == 0 for row in rows.values())
     return rows, 'verified' if ok else 'falsified'
