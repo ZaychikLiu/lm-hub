@@ -570,6 +570,7 @@ class LinearAttentionMixer(nn.Module):
                     rho = rho.clamp_min(1.0)
                     log_a = torch.minimum(log_a, -rho.log())
                     j = j_unit
+                    beta = beta_val
                 else:
                     lam = log_a.exp().clamp_min(1e-6)
                     inverse_lam = lam.reciprocal()
@@ -580,14 +581,12 @@ class LinearAttentionMixer(nn.Module):
                     u_perp = u - c * k
                     u_perp_sq = u_perp.square().sum(-1, keepdim=True)
                     slack = (tau.square() - c_eff.square()).clamp_min(0.0)
-                    ratio = slack / u_perp_sq.clamp_min(1e-12)
-                    active = (u_perp_sq > 1e-12) & (slack > 0)
-                    # Never evaluate sqrt at zero, including an inactive branch.
-                    scale_t = torch.where(active, ratio, torch.ones_like(ratio)).sqrt().clamp_max(1.0)
-                    scale_t = torch.where(active, scale_t, torch.zeros_like(scale_t))
+                    # Smooth strictly-contractive radial scaling avoids the
+                    # infinite derivative of sqrt(slack) near slack -> 0+.
+                    scale_t = (slack / ((slack + 1e-3).sqrt() * (u_perp_sq + 1e-6).sqrt())).clamp_max(1.0)
                     u_star = c_eff * k + scale_t * u_perp
                     j = u_star / beta_val.clamp_min(1e-6)
-                beta = beta_val
+                    beta = beta_val
         if kind == "ttt_linear":
             beta = torch.full_like(beta, self.config.ttt_lr)
         if self.qkvo_rope is not None:

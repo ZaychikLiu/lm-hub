@@ -17,4 +17,4 @@ description: 解答为何对比理论算力、为何强制双指标报告、SMEL
 
 ## T0 Micro-CPU 基准等同于大尺度预训练结论吗？
 
-**不是。** 14 个 `T0` 运行是在单 CPU 线程合成多任务语料上执行的快速闭环机制检查（用于验证算力准入、数值一致性、训练稳定性与记忆可区分性）；真实集群预训练请通过 `lmhub train --dataset shards` 与 `T3` 协议（`configs/scaling/t3.json`）运行并提交审计记录。
+**不是。** 55 个 `T0` 运行是在单 CPU 线程合成多任务语料上执行的快速闭环机制检查（用于验证算力准入、数值一致性、训练稳定性与记忆可区分性）；真实集群预训练请通过 `lmhub train --dataset shards` 与 `T3` 协议（`configs/scaling/t3.json`）运行并提交审计记录。

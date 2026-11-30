@@ -184,7 +184,7 @@ Common NoPE shell; QKVO-RoPE is an explicit DeltaNet variant.
 | `KDA` | 4.8461 | 0.00% | 0.20% | 0.20% | True |
 | `DeltaNet` | 4.7119 | 6.25% | 0.07% | 0.07% | True |
 | `Stable GDN-2 (D-Clamp)` | 4.8013 | 0.00% | 0.10% | 0.10% | True |
-| `Stable GDN-2 (j-Proj)` | 4.8367 | 6.25% | 0.02% | 0.02% | True |
+| `Stable GDN-2 (j-Proj)` | 4.8533 | 9.38% | 0.00% | 0.00% | True |
 | `DeltaNet+QKVO-RoPE` | 4.9280 | 0.00% | 0.15% | 0.15% | True |
 | `GLA` | 4.6987 | 0.00% | 0.25% | 0.25% | True |
 | `Mamba-2` | 4.1955 | 21.88% | 0.06% | 0.06% | True |

@@ -107,7 +107,7 @@ v0.4 已注册 **212 个预设、24 种优化器、36 项验证实验和 55 个�
 | 52 | [`rwkv7`](https://zaychikliu.github.io/lm-hub/#results?run=rwkv7) | `linear` | 4.082 | +0.961 | 3.1% | 0.0% | 47,568 |
 | 53 | [`gdn`](https://zaychikliu.github.io/lm-hub/#results?run=gdn) | `linear` | 4.138 | +1.017 | 3.1% | 0.0% | 58,096 |
 | 54 | [`stable_gdn2`](https://zaychikliu.github.io/lm-hub/#results?run=stable_gdn2) | `linear` | 4.163 | +1.042 | 3.1% | 0.0% | 46,064 |
-| 55 | [`stable_gdn2_jproj`](https://zaychikliu.github.io/lm-hub/#results?run=stable_gdn2_jproj) | `linear` | 4.412 | +1.291 | 0.0% | 0.0% | 56,432 |
+| 55 | [`stable_gdn2_jproj`](https://zaychikliu.github.io/lm-hub/#results?run=stable_gdn2_jproj) | `linear` | 4.579 | +1.458 | 0.0% | 1.6% | 56,432 |
 
 [查看完整排行榜文档](https://zaychikliu.github.io/lm-hub/docs/zh-cn/results/leaderboard/) · [在观测台交互回放](https://zaychikliu.github.io/lm-hub/#leaderboard)
 <!-- /generated:leaderboard -->

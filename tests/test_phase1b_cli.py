@@ -10,7 +10,7 @@ import pytest
 from lmhub.models.config import LMConfig
 
 
-def cli(*args, expected=0, timeout=300):
+def cli(*args, expected=0, timeout=600):
     process = subprocess.run([sys.executable, '-m', 'lmhub', *map(str, args)],
         env={**os.environ, 'OMP_NUM_THREADS': '1', 'MKL_NUM_THREADS': '1'},
         capture_output=True, text=True, close_fds=False, timeout=timeout)

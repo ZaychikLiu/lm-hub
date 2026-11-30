@@ -482,9 +482,9 @@
     "weight_decay": 0.01
   },
   "protocol_fingerprint": "1d12b3498f79b7ce8b3a4ecc81de8de6accf6293c47edc197228d16262d0fb32",
-  "record_fingerprint": "895442f5bc0265da25fa96c353c038da8289e45f533e5bec445b22a14d1e16e4",
+  "record_fingerprint": "e1c805a4ce5efc219aabc16010f2dd196f2322d9a0a7310ecdb06a1b0943b405",
   "schema": "lmhub-cost-proof-v1",
-  "source_fingerprint": "896aa093269fb43c1aaa59dea3275fd9db5eca6638cd6a55d96b4b19462b202d",
+  "source_fingerprint": "a5c56981ab50b8c8c09e0fc9d52bdf4475d76d6f54f7c7fb1a1b4ad67728e3c1",
   "status": "cost-audited",
   "tier": "T0"
 }

@@ -12,8 +12,8 @@ description: Directory map across models, protocols, runtime, experiments, gym, 
 | `lmhub/train.py`, `lmhub/evaluate.py` | Resumable trainer (`cpu`/`ddp`/`fsdp2`/`tpu_xla`) and checkpoint evaluator |
 | `lmhub/audit_run.py`, `lmhub/export_run.py` | Post-run cumulative verification and immutable `results/` exporter/checker |
 | `lmhub/checks/` | Public-content/leak scanner (`public.py`), golden regression (`golden.py`), PR path classifier (`changes.py`) |
-| `lmhub/optim/` | 19 optimizers, role routing, quantization/precision simulation, chunk/recurrent parity, 14-signal telemetry |
-| `lmhub/experiments/` | T0 IsoFLOP/optimizer/parity suites, 10 ablation matrices, 24 verification labs, Observatory exporter |
+| `lmhub/optim/` | 24 optimizers, role routing, quantization/precision simulation, chunk/recurrent parity, 14-signal telemetry |
+| `lmhub/experiments/` | T0 IsoFLOP/optimizer/parity suites, 14 ablation matrices, 36 verification labs, Observatory exporter |
 | `lmhub/scaling/` & `lmhub/systems/` | Chinchilla power-law fits, μP check, hardware catalog, KV wall, prefill roofline, P/D, SpecDec, 3D+ parallelism |
 | `lmhub/gym/` | Local MCP/HTTP sandboxed research controller, SQLite `BudgetLedger`, AST packaging & HMAC signing |
 | `configs/` | Calibrated preset configs plus `configs/scaling/t3.json` 16-cell manifest |

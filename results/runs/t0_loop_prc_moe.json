@@ -1,6 +1,6 @@
 {
   "audit_artifact": "evidence/audits/t0_loop_prc_moe.json",
-  "audit_fingerprint": "60bf349dcd5b1e7524292a5fb5344fa1b80013117c7cc43057fa692983c3c2b1",
+  "audit_fingerprint": "5c40f69560c8bb5051b9c5f4d74baa1f6c7ecb6b152d8825950f5c601d02d805",
   "benchmark_row_fingerprint": "8f20ee7e0f9f344bd7b49aa3a83f967c15c2e394d0ce70d4a36b0f2e99fea93a",
   "benchmark_section": "isoflop",
   "caveat": "Existing exported T0 synthetic experiment; current source cost re-audit. Original runtime directory and checkpoint were not retained in this public record.",
@@ -534,9 +534,9 @@
     "weight_decay": 0.01
   },
   "protocol_fingerprint": "1d12b3498f79b7ce8b3a4ecc81de8de6accf6293c47edc197228d16262d0fb32",
-  "record_fingerprint": "01c1b5be63317f00c543287ccf449375227eb158c3805aa98b697e2633ba9f87",
+  "record_fingerprint": "42e279a6274d87c39d9e2881b17153f5f1cd275b2deee1d26e9d5ee391c8a48e",
   "schema": "lmhub-run-ledger-v1",
-  "source_fingerprint": "896aa093269fb43c1aaa59dea3275fd9db5eca6638cd6a55d96b4b19462b202d",
+  "source_fingerprint": "a5c56981ab50b8c8c09e0fc9d52bdf4475d76d6f54f7c7fb1a1b4ad67728e3c1",
   "status": "complete",
   "tier": "T0",
   "title": "Loop Prc Moe"

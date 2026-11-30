@@ -65,4 +65,4 @@ description: 同构计算预算、统一数据与双指标（Val BPB + MQAR）�
 | 52 | [`rwkv7`](https://zaychikliu.github.io/lm-hub/#results?run=rwkv7) | `linear` | 4.082 | +0.961 | 3.1% | 0.0% | 47,568 | 74 B/tok · 7168 B | 0.09% |
 | 53 | [`gdn`](https://zaychikliu.github.io/lm-hub/#results?run=gdn) | `linear` | 4.138 | +1.017 | 3.1% | 0.0% | 58,096 | 74 B/tok · 7168 B | 0.24% |
 | 54 | [`stable_gdn2`](https://zaychikliu.github.io/lm-hub/#results?run=stable_gdn2) | `linear` | 4.163 | +1.042 | 3.1% | 0.0% | 46,064 | 74 B/tok · 7168 B | 0.09% |
-| 55 | [`stable_gdn2_jproj`](https://zaychikliu.github.io/lm-hub/#results?run=stable_gdn2_jproj) | `linear` | 4.412 | +1.291 | 0.0% | 0.0% | 56,432 | 74 B/tok · 7168 B | 0.08% |
+| 55 | [`stable_gdn2_jproj`](https://zaychikliu.github.io/lm-hub/#results?run=stable_gdn2_jproj) | `linear` | 4.579 | +1.458 | 0.0% | 1.6% | 56,432 | 74 B/tok · 7168 B | 0.10% |

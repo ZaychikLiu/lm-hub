@@ -106,7 +106,7 @@ Explore IsoFLOP learning curves, synchronized step replay with FLIP rank animati
 | 52 | [`rwkv7`](https://zaychikliu.github.io/lm-hub/#results?run=rwkv7) | `linear` | 4.082 | +0.961 | 3.1% | 0.0% | 47,568 |
 | 53 | [`gdn`](https://zaychikliu.github.io/lm-hub/#results?run=gdn) | `linear` | 4.138 | +1.017 | 3.1% | 0.0% | 58,096 |
 | 54 | [`stable_gdn2`](https://zaychikliu.github.io/lm-hub/#results?run=stable_gdn2) | `linear` | 4.163 | +1.042 | 3.1% | 0.0% | 46,064 |
-| 55 | [`stable_gdn2_jproj`](https://zaychikliu.github.io/lm-hub/#results?run=stable_gdn2_jproj) | `linear` | 4.412 | +1.291 | 0.0% | 0.0% | 56,432 |
+| 55 | [`stable_gdn2_jproj`](https://zaychikliu.github.io/lm-hub/#results?run=stable_gdn2_jproj) | `linear` | 4.579 | +1.458 | 0.0% | 1.6% | 56,432 |
 
 [Full T0 leaderboard](https://zaychikliu.github.io/lm-hub/docs/results/leaderboard/) · [Interactive training replay](https://zaychikliu.github.io/lm-hub/#leaderboard)
 <!-- /generated:leaderboard -->

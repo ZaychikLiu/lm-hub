@@ -17,4 +17,4 @@ MoE models match `params_active` at much larger `params_total`, while looped mod
 
 ## Are T0 Micro-CPU numbers full pretraining conclusions?
 
-**No.** The 14-run `T0` IsoFLOP suite trains compact models on synthetic multi-task bytes on a single CPU thread to verify cost admission, parity, trajectory stability, and retrieval discriminability in under 30 seconds. Larger GPU pretraining uses `lmhub train` (with `shards`) and the open 16-cell `T3` `10²⁰`-FLOPs protocol (`configs/scaling/t3.json`).
+**No.** The 55-run `T0` IsoFLOP suite trains compact models on synthetic multi-task bytes on a single CPU thread to verify cost admission, parity, trajectory stability, and retrieval discriminability. Larger GPU pretraining uses `lmhub train` (with `shards`) and the open 16-cell `T3` `10²⁰`-FLOPs protocol (`configs/scaling/t3.json`).

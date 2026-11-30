@@ -487,10 +487,10 @@
     "weight_decay": 0.01
   },
   "protocol_fingerprint": "1d12b3498f79b7ce8b3a4ecc81de8de6accf6293c47edc197228d16262d0fb32",
-  "record_fingerprint": "cdf09ea21a5d7100cda985ef8cd9c3a8fb2edd9f9bd04d349425882b765e8b3f",
+  "record_fingerprint": "284bb3853c1d919933c4f2c7752616d21f05359fa9ffcc14b5037e06254c377f",
   "schema": "lmhub-benchmark-audit-v1",
   "scope": "Existing exported T0 synthetic experiment; current source cost re-audit. Original runtime directory and checkpoint were not retained in this public record.",
-  "source_fingerprint": "896aa093269fb43c1aaa59dea3275fd9db5eca6638cd6a55d96b4b19462b202d",
+  "source_fingerprint": "a5c56981ab50b8c8c09e0fc9d52bdf4475d76d6f54f7c7fb1a1b4ad67728e3c1",
   "status": "cost-audited",
   "tier": "T0"
 }

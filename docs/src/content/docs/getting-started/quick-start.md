@@ -16,11 +16,11 @@ python3 -m lmhub plugins --audit
 ## 2. Deterministic Micro Benchmarks, Ablations & Labs
 
 ```bash
-# 24 CPU-verifiable hypothesis labs
+# 36 CPU-verifiable hypothesis labs
 python3 -m lmhub conjectures --all --fast
 python3 -m lmhub conjectures --lab stable_gdn2_sqrt_t_bound
 
-# 10 single-axis controlled ablation suites
+# 14 single-axis controlled ablation suites
 python3 -m lmhub ablate --suite residual_highways --fast
 
 # Complete T0 benchmark suite

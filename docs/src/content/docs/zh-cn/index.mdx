@@ -1,10 +1,10 @@
 ---
 title: LM Hub 技术文档
-description: 等算力对齐的 LLM 架构观测台、闭环 FakeTensor 算力/数值审计器、30 项机制验证实验与系统边界工作台。
+description: 等算力对齐的 LLM 架构观测台、闭环 FakeTensor 算力/数值审计器、36 项机制验证实验与系统边界工作台。
 template: splash
 hero:
   title: LM Hub 技术文档
-  tagline: 等算力对齐的模块化大语言模型架构观测台、闭环 FLOPs 与数值一致性审计器、30 项确定性验证实验及推理系统计算器。
+  tagline: 等算力对齐的模块化大语言模型架构观测台、闭环 FLOPs 与数值一致性审计器、36 项确定性验证实验及推理系统计算器。
   actions:
     - text: 打开在线观测台 ↗
       link: /lm-hub/
@@ -24,7 +24,7 @@ import { Card, CardGrid } from '@astrojs/starlight/components';
   <Card title="闭环算力与数值一致性审计" icon="approve-check-circle">
     所有架构绑定单一不可变 SHA-256 `LMConfig`，通过 `FakeTensorMode` 零未知算子追踪，并强制通过 FP32 分块/递归等价性校验（`< 1e-4`）。
   </Card>
-  <Card title="30 项机制验证实验室" icon="magnifier">
+  <Card title="36 项机制验证实验室" icon="magnifier">
     可复现的确定性 CPU 假设实验，直接定位 BF16 Householder 发散、MXFP8 因果尾迹泄露、FP4 尾部分布、Procrustes 跨模型映射与 int32 词表计数溢出等隐蔽缺陷。
   </Card>
   <Card title="T0 微基准 → T3 规模扩展分离" icon="rocket">

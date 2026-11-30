@@ -12,9 +12,9 @@ description: 核心框架、插件、协议、运行时、Gym、检查门禁、�
 | `lmhub/train.py`, `lmhub/evaluate.py` | 支持 `cpu`/`ddp`/`fsdp2`/`tpu_xla` 的可断点续训引擎与检查点评估 |
 | `lmhub/audit_run.py`, `lmhub/export_run.py` | 事后累计步数与算力审计器、不可变 `results/` 导出与校验门禁 |
 | `lmhub/checks/` | 公开内容防泄露扫描（`public.py`）、确定性黄金回归（`golden.py`）、变更分类器 |
-| `lmhub/optim/` | 19 种优化器、角色路由、低精度模拟、分块一致性与 14 项健康诊断信号 |
-| `lmhub/experiments/` | T0 微基准、10 组受控消融、24 项假设验证实验与站点 JSON 导出器 |
-| `lmhub/scaling/` & `lmhub/systems/` | 幂律拟合、μP 检查、10 硬件规格、KV 墙、Roofline、P/D、投机解码与 3D+ 并行 |
+| `lmhub/optim/` | 24 种优化器、角色路由、低精度模拟、分块一致性与 14 项健康诊断信号 |
+| `lmhub/experiments/` | T0 微基准、14 组受控消融、36 项假设验证实验与站点 JSON 导出器 |
+| `lmhub/scaling/` & `lmhub/systems/` | 幂律拟合、μP 检查、14 硬件规格、KV 墙、Roofline、P/D、投机解码与 3D+ 并行 |
 | `lmhub/gym/` | MCP/HTTP 受限实验控制器、SQLite `BudgetLedger`、AST 打包与 HMAC 签名 |
 | `configs/` | 预设 JSON 配置与 `configs/scaling/t3.json` 16 单元 T3 清单 |
 | `results/` & `evidence/` | 已提交的不可变运行记录、方法卡、Arena 披露档案、算力证明与审计报告 |
