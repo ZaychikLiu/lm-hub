@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from pathlib import Path
 
@@ -69,6 +70,85 @@ def _portable(value):
     walk(value)
 
 
+_ERROR_CODE_BY_MESSAGE = {
+    'Record changed': 'record_changed',
+    'Unknown or incomplete schema': 'schema_invalid',
+    'Empty methods': 'schema_invalid',
+    'Config mismatch': 'config_mismatch',
+    'Cost proof mismatch': 'cost_proof_mismatch',
+    'Anchor mismatch': 'cost_proof_mismatch',
+    'Source mismatch': 'source_mismatch',
+    'Protocol mismatch': 'protocol_mismatch',
+    'Benchmark mismatch': 'benchmark_mismatch',
+    'Metric mismatch': 'benchmark_mismatch',
+    'Unsafe reference': 'audit_mismatch',
+    'Audit link mismatch': 'audit_mismatch',
+    'Incomplete audit requires diagnostic disclosure': 'audit_mismatch',
+    'Embedded audit mismatch': 'audit_mismatch',
+    'Audit decision mismatch': 'audit_mismatch',
+    'Diagnostic admission mismatch': 'audit_mismatch',
+    'Snapshot mismatch': 'audit_mismatch',
+    'Snapshot provenance mismatch': 'audit_mismatch',
+    'Snapshot outcome mismatch': 'audit_mismatch',
+    'Run totals mismatch': 'audit_mismatch',
+    'Arena fingerprint mismatch': 'arena_mismatch',
+    'Arena disclosure mismatch': 'arena_mismatch',
+    'Scaling protocol mismatch': 'scaling_mismatch',
+    'Invalid throughput assumption': 'scaling_mismatch',
+    'Scaling budget mismatch': 'scaling_mismatch',
+    'Throughput ordering mismatch': 'scaling_mismatch',
+    'Cell budget mismatch': 'scaling_mismatch',
+    'Scaling cells mismatch': 'scaling_mismatch',
+    'Scaling contract mismatch': 'scaling_mismatch',
+}
+
+_COST_PROOF_INVARIANT_KEYS = (
+    'config_fingerprint', 'seq_len', 'batch_size', 'optimizer_step_tokens',
+    'params_total', 'params_active', 'params_dense_equiv', 'weight_bytes',
+    'kv_or_state_bytes_per_token', 'fixed_state_bytes', 'plugin_stages',
+    'matrix_flops', 'optimizer', 'optimizer_flops', 'optimizer_flops_by_name',
+    'zero_real_weight_allocation',
+)
+
+
+def _is_finite_real(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _cost_proof_matches(proof: dict, actual: dict) -> bool:
+    """Compare portable architectural and FLOPs invariants across PyTorch releases."""
+    if not isinstance(proof, dict) or not isinstance(actual, dict):
+        return False
+    if proof.get('zero_real_weight_allocation') is not True:
+        return False
+    if any(k not in proof or k not in actual or proof[k] != actual[k] for k in _COST_PROOF_INVARIANT_KEYS):
+        return False
+    for phase in ('forward', 'backward'):
+        p_sub, a_sub = proof.get(phase), actual.get(phase)
+        if not isinstance(p_sub, dict) or not isinstance(a_sub, dict):
+            return False
+        if p_sub.get('matrix_flops') != a_sub.get('matrix_flops'):
+            return False
+    if proof.get('unknown_ops') != {} or actual.get('unknown_ops') != {}:
+        return False
+    for candidate in (proof, actual):
+        act_bytes = candidate.get('activation_bytes')
+        if not isinstance(act_bytes, int) or isinstance(act_bytes, bool) or act_bytes <= 0:
+            return False
+    for metric in ('theory_flops', 'forward_flops', 'backward_flops', 'flops_per_token'):
+        pv, av = proof.get(metric), actual.get(metric)
+        if not (_is_finite_real(pv) and _is_finite_real(av) and math.isclose(pv, av, rel_tol=2e-2, abs_tol=0.0)):
+            return False
+    p_by_opt, a_by_opt = proof.get('flops_per_token_by_optimizer'), actual.get('flops_per_token_by_optimizer')
+    if not isinstance(p_by_opt, dict) or not isinstance(a_by_opt, dict) or set(p_by_opt) != set(a_by_opt):
+        return False
+    return all(
+        _is_finite_real(pv) and _is_finite_real(a_by_opt[name])
+        and math.isclose(pv, a_by_opt[name], rel_tol=2e-2, abs_tol=0.0)
+        for name, pv in p_by_opt.items()
+    )
+
+
 def check(root='.'):
     """Validate every public ledger, including seals, live source and cost proofs."""
     import hashlib
@@ -77,7 +157,7 @@ def check(root='.'):
     from lmhub.protocol.fingerprint import method_source_fingerprint
     from lmhub.protocol.spec import Protocol
     root = Path(root)
-    errors, checked = [], []
+    errors, checked, error_codes = [], [], {}
     paths = sorted({path for pattern in ('results/runs/*.json', 'results/methods/*.json',
         'results/arena/*.json', 'evidence/audits/*.json', 'evidence/costs/*.json', 'configs/scaling/t3.json')
         for path in root.glob(pattern)})
@@ -114,7 +194,7 @@ def check(root='.'):
                     proof = entry['cost_proof']
                     actual = stable_cost(audit_model_cost(config, seq_len=proof['seq_len'], batch_size=proof['batch_size'],
                                                          optimizer_step_tokens=proof['optimizer_step_tokens']))
-                    if proof != actual:
+                    if not _cost_proof_matches(proof, actual):
                         raise ValueError('Cost proof mismatch')
                     # Trace costs first so lazy model imports cannot enter the source trace.
                     if entry['source_fingerprint'] != method_source_fingerprint(config):
@@ -200,6 +280,10 @@ def check(root='.'):
                 if any(c['status'] != 'open' or c['width'] != 64*c['depth'] or c['seq_len'] != 2048 or c['head_dim'] != 128 for c in cells):
                     raise ValueError('Scaling contract mismatch')
             checked.append(label)
-        except (OSError, ValueError, KeyError, TypeError, StopIteration, RuntimeError, AttributeError, IndexError, ZeroDivisionError, OverflowError):
+        except (OSError, ValueError, KeyError, TypeError, StopIteration, RuntimeError, AttributeError, IndexError, ZeroDivisionError, OverflowError) as exc:
             errors.append(label + ': invalid evidence')
-    return {'schema': 'lmhub-evidence-check-v1', 'passed': not errors, 'checked': checked, 'errors': errors}
+            error_codes[label] = _ERROR_CODE_BY_MESSAGE.get(str(exc), 'invalid_evidence')
+    result = {'schema': 'lmhub-evidence-check-v1', 'passed': not errors, 'checked': checked, 'errors': errors}
+    if error_codes:
+        result['error_codes'] = error_codes
+    return result

@@ -47,6 +47,7 @@ class CostLedger(TorchDispatchMode):
     ZERO.update('device slice_backward select_backward squeeze_ unsqueeze_ squeeze_backward unsqueeze_backward bitwise_not flip constant_pad_nd _assert_async _assert_scalar any all argmax argmin'.split())
     ELEMENT = {'add':1, 'add_':1, 'sub':1, 'sub_':1, 'mul':1, 'mul_':1, 'div':1, 'div_':1, 'true_divide':1, 'neg':1, 'abs':1, 'exp':1, 'exp_':1, 'log':1, 'log2':1, 'expm1':2, 'log1p':2, 'erf':4, 'atan2':4, 'hypot':3, 'silu':4, 'sigmoid':3, 'tanh':6, 'rsqrt':2, 'sqrt':1, 'pow':1, 'square':1, 'reciprocal':1, 'rsub':1, 'floor_divide':1, 'remainder':1, 'softplus':4, 'softplus_backward':5, 'cos':1, 'sin':1, 'relu':1, 'relu_':1, 'clamp':2, 'clamp_min':1, 'clamp_max':1, 'maximum':1, 'minimum':1, 'silu_backward':8, 'sigmoid_backward':3, 'tanh_backward':3, 'threshold_backward':1, 'gelu':8, 'gelu_backward':12, 'lerp':3, 'lerp_':3}
     ZERO.update('diag_embed diagonal diagonal_copy diagonal_backward view_as_real view_as_complex conj _conj mT movedim broadcast_to unflatten flatten unflatten_dense_tensors new_empty_strided resize_ _reshape_alias unfold index_copy index_copy_ nan_to_num _linalg_check_errors _efficientzerotensor'.split())
+    ZERO.update('copy view_copy transpose_copy permute_copy slice_copy select_copy squeeze_copy unsqueeze_copy expand_copy reshape_copy t_copy alias_copy detach_copy split_copy split_with_sizes_copy unbind_copy narrow_copy as_strided_copy sum_to_size _copy_from _copy_from_and_resize fill zero sym_numel sym_storage_offset sym_stride set_ _unsafe_view_copy item lift_fresh_copy'.split())
     ELEMENT.update({
         'elu': 4, 'elu_backward': 5, 'logaddexp': 5, 'logaddexp2': 5,
         'addcmul': 3, 'addcmul_': 3, 'addcdiv': 3, 'addcdiv_': 3,
@@ -54,6 +55,9 @@ class CostLedger(TorchDispatchMode):
         'sign': 1, 'sgn': 1, 'hardtanh': 2, 'hardtanh_backward': 2,
         'leaky_relu': 2, 'leaky_relu_backward': 2, 'xlogy': 2,
         'log_sigmoid': 4, 'log_sigmoid_backward': 5,
+        'mul_': 1, 'div_': 1, 'sub_': 1, 'neg_': 1, 'abs_': 1,
+        'sqrt_': 1, 'rsqrt_': 2, 'exp2': 1, 'log10': 1, 'pow_': 1,
+        'rms_norm': 8, '_fused_rms_norm': 8, 'gelu_tanh': 8,
     })
 
     def __init__(self):

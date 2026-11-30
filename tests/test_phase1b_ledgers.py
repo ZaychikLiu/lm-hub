@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from lmhub.audit_run import audit_run
-from lmhub.export_run import check, record, sealed
+from lmhub.export_run import _cost_proof_matches, check, record, sealed
 from lmhub.models.config import LMConfig
 from lmhub.train import add_train_arguments, train
 
@@ -151,4 +151,26 @@ for name in discover_plugins():
 assert before == method_source_fingerprint(config)
 '''
     subprocess.run([str(Path(sys.executable).resolve()), '-c', code], check=True,
-                   env={**os.environ, 'OMP_NUM_THREADS':'1'}, close_fds=False, capture_output=True, text=True)
+                   env={**os.environ, 'OMP_NUM_THREADS': '1'}, close_fds=False, capture_output=True, text=True)
+
+
+def test_cost_proof_matches_is_portable_across_aten_decompositions():
+    root = Path(__file__).resolve().parents[1]
+    ledger = json.loads((root / 'evidence/costs/t0_isoflop_anchor.json').read_text())
+    proof = ledger['cost_proof']
+    variant = json.loads(json.dumps(proof))
+    variant['op_counts']['_unsafe_view'] = variant['op_counts'].get('_unsafe_view', 0) + 12
+    variant['activation_bytes'] += 4096
+    variant['forward']['op_counts']['_softmax'] = variant['forward']['op_counts'].get('_softmax', 0) + 1
+    assert _cost_proof_matches(proof, variant) is True
+
+    for key, val in (
+        ('matrix_flops', proof['matrix_flops'] + 1),
+        ('params_total', proof['params_total'] + 1),
+        ('optimizer_flops', proof['optimizer_flops'] + 1),
+        ('unknown_ops', {'custom_op': 1}),
+        ('flops_per_token', proof['flops_per_token'] * 1.05),
+    ):
+        tampered = json.loads(json.dumps(proof))
+        tampered[key] = val
+        assert _cost_proof_matches(proof, tampered) is False
