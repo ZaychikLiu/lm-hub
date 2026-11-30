@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+dist/
+build/
+.DS_Store
+.agent-work/
+runs/
+*.pt
+*.safetensors
+website/node_modules/
+website/dist/

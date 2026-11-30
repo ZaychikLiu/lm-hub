@@ -1,0 +1,183 @@
+"""CPU-only analytical inference rooflines, not measured kernel benchmarks.
+
+Decimal GB/TB and dense (non-sparse) advertised Tensor Core throughput are used.
+The efficiency and SFU ratios below are explicit illustrative assumptions; actual
+crossovers depend on kernels, model dimensions, precision, and batch size.
+"""
+from __future__ import annotations
+
+import math
+from typing import Any
+
+from .hardware import HARDWARE_CATALOG
+from .kv_cache import ArchMemoryProfile, compute_cache_bytes
+
+# Illustrative end-to-end kernel efficiencies; not hardware specifications.
+_FULL_EFFICIENCY = 0.65
+_LINEAR_EFFICIENCY = 0.52
+_SFU_TO_BF16_RATIO = 0.001
+
+
+def _layer_counts(arch: str, layers: int) -> tuple[int, int, int]:
+    """Return full, linear, and sliding-window layer counts."""
+    if arch in {"gdn", "kda"}:
+        return 0, layers, 0
+    if arch in {"hybrid_3_1_gdn_full", "hybrid_3_1_kda_mla"}:
+        return layers // 4, layers - layers // 4, 0
+    if arch == "hybrid_5_1_swa_full":
+        return layers // 6, 0, layers - layers // 6
+    if arch == "swa":
+        return 0, 0, layers
+    if arch == "yoco":
+        return layers - layers // 2, layers // 2, 0
+    return layers, 0, 0
+
+
+def analyze_roofline(
+    hw_id: str, arch: str, params_active_b: float, params_total_b: float,
+    n_layers: int, n_heads: int, n_kv_heads: int, head_dim: int,
+    seq_len: int, batch_size: int = 1, weight_bytes: float = 2.0,
+    kv_bytes: float = 2.0, precision: str = "bf16", kv_lora_rank: int = 512,
+    rope_head_dim: int = 64,
+) -> dict[str, Any]:
+    """Estimate prefill/decode FLOPs, traffic and latency on one accelerator.
+
+    ``params_active_b`` controls touched weights; total parameters control HBM
+    residency. No MoE expert-union assumption can be inferred from this API.
+    Prefill uses causal attention and no quadratic attention-matrix HBM writes
+    (FlashAttention assumption). Decode reads KV once and reads/writes FP32
+    recurrent state. Quantization/dequantization and launch overhead are omitted.
+    """
+    for name, value in (("params_active_b", params_active_b),
+                        ("params_total_b", params_total_b),
+                        ("weight_bytes", weight_bytes), ("kv_bytes", kv_bytes)):
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError(f"{name} must be finite and positive")
+    for name, value in (("n_layers", n_layers), ("n_heads", n_heads),
+                        ("n_kv_heads", n_kv_heads), ("head_dim", head_dim),
+                        ("seq_len", seq_len), ("batch_size", batch_size),
+                        ("kv_lora_rank", kv_lora_rank)):
+        if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+            raise ValueError(f"{name} must be a positive integer")
+    if not isinstance(rope_head_dim, int) or rope_head_dim < 0:
+        raise ValueError("rope_head_dim must be a nonnegative integer")
+    if params_active_b > params_total_b or n_heads % n_kv_heads:
+        raise ValueError("active parameters must not exceed total; KV heads must divide query heads")
+    hw = HARDWARE_CATALOG[hw_id]
+    peaks = {"bf16": hw.bf16_tflops, "fp16": hw.bf16_tflops,
+             "fp8": hw.fp8_tflops, "fp4": hw.fp4_tflops}
+    if precision not in peaks or not peaks[precision]:
+        raise ValueError(f"Unsupported precision {precision!r} for {hw_id}")
+    profile = ArchMemoryProfile(
+        arch_name=arch, n_layers=n_layers, d_model=n_heads * head_dim,
+        n_heads=n_heads, n_kv_heads=n_kv_heads, head_dim=head_dim,
+        kv_lora_rank=kv_lora_rank, rope_head_dim=rope_head_dim,
+        window_size=4096, kv_bytes_per_elem=kv_bytes,
+    )
+    cache = compute_cache_bytes(profile, seq_len, batch_size)
+    full, linear, window = _layer_counts(arch, n_layers)
+    s, b, h, d = seq_len, batch_size, n_heads, head_dim
+    w = min(s, profile.window_size)
+    # Sum min(position, window) over positions 1..S.
+    window_pairs = w * (w + 1) / 2 + (s - w) * w
+    causal_pairs = s * (s + 1) / 2
+    prefill_attn = 4 * b * h * d * (full * causal_pairs + window * window_pairs)
+    prefill_linear = 8 * b * linear * h * d * d * s
+    dense_prefill = 2 * params_active_b * 1e9 * b * s
+    prefill_flops = dense_prefill + prefill_attn + prefill_linear
+    # Absorbed MLA decode scores and values operate in the latent dimension.
+    decode_dim = kv_lora_rank + rope_head_dim if arch in {"mla", "hybrid_3_1_kda_mla"} else d
+    decode_flops = (2 * params_active_b * 1e9 * b
+                    + 4 * b * h * decode_dim * (full * s + window * w)
+                    + 8 * b * linear * h * d * d)
+    weights = params_active_b * 1e9 * weight_bytes
+    state_traffic = 2 * cache["recurrent_state_bytes"]
+    kv_traffic = cache["kv_bytes"]
+    # New-token writes are counted separately from the cached prefix read.
+    cache_write = compute_cache_bytes(profile, 1, b)["kv_bytes"]
+    decode_traffic = weights + kv_traffic + cache_write + state_traffic
+    # Linear chunkwise states stay on-chip; final state and residual IO counted.
+    activation_io = 4 * b * s * n_layers * h * d * weight_bytes
+    prefill_traffic = weights + cache["total_bytes"] + activation_io
+    efficiency = ((_FULL_EFFICIENCY * (full + window)
+                   + _LINEAR_EFFICIENCY * linear) / n_layers)
+    peak = peaks[precision] * efficiency * 1e12
+    bw = hw.hbm_bw_tb_s * 1e12
+    sfu_rate = hw.bf16_tflops * 1e12 * _SFU_TO_BF16_RATIO
+    prefill_sfu_ops = (5 * b * h * (full * causal_pairs + window * window_pairs)
+                       + 4 * b * linear * h * d * s)
+    decode_sfu_ops = 5 * b * h * (full * s + window * w) + 4 * b * linear * h * d
+
+    def stage(flops: float, traffic: float, sfu: float, cache_io: float) -> tuple[float, str]:
+        compute_s, memory_s, sfu_s = flops / peak, traffic / bw, sfu / sfu_rate
+        if sfu_s > max(compute_s, memory_s):
+            bottleneck = "SFU"
+        elif compute_s >= memory_s:
+            bottleneck = "Tensor Core"
+        else:
+            bottleneck = "KV/State HBM" if cache_io > weights else "Weights HBM"
+        return max(compute_s, memory_s, sfu_s), bottleneck
+
+    prefill_s, prefill_bottleneck = stage(prefill_flops, prefill_traffic, prefill_sfu_ops,
+                                         prefill_traffic - weights)
+    decode_s, decode_bottleneck = stage(decode_flops, decode_traffic, decode_sfu_ops,
+                                       kv_traffic + state_traffic + cache_write)
+    ratio = n_heads / n_kv_heads
+    resident_bytes = params_total_b * 1e9 * weight_bytes + cache["total_bytes"]
+    warnings = []
+    if resident_bytes > hw.memory_gb * 1e9:
+        warnings.append("Weights and cache exceed single-device HBM; latency is a hypothetical roofline requiring sharding/offload.")
+    if arch == "gqa" and ratio < 8:
+        warnings.append("GQA group ratio < 8: Tensor Core decode reuse may be insufficient (kernel-dependent).")
+    return {
+        "hw_id": hw_id, "arch": arch, "precision": precision,
+        "prefill_ai": prefill_flops / prefill_traffic,
+        "prefill_tflops": prefill_flops / prefill_s / 1e12,
+        "ttft_ms": prefill_s * 1000, "prefill_bottleneck": prefill_bottleneck,
+        "decode_ai": decode_flops / decode_traffic,
+        "decode_tflops": decode_flops / decode_s / 1e12,
+        "tpot_ms": decode_s * 1000, "tps_per_user": 1 / decode_s,
+        "agg_tps": b / decode_s, "decode_bottleneck": decode_bottleneck,
+        "gqa_group_ratio": ratio, "gqa_tensor_core_eligible": ratio >= 8,
+        "prefill_flops": prefill_flops, "decode_flops": decode_flops,
+        "prefill_hbm_bytes": prefill_traffic, "decode_hbm_bytes": decode_traffic,
+        "weight_read_bytes": weights, "kv_read_bytes": kv_traffic,
+        "state_read_write_bytes": state_traffic,
+        "fits_in_hbm": resident_bytes <= hw.memory_gb * 1e9,
+        "warnings": warnings,
+        "assumptions": {
+            "full_kernel_efficiency": _FULL_EFFICIENCY,
+            "linear_kernel_efficiency": _LINEAR_EFFICIENCY,
+            "sfu_ops_per_bf16_flop": _SFU_TO_BF16_RATIO,
+            "window_size": profile.window_size,
+            "latencies_are_estimates": True,
+            "prefill": "causal FlashAttention; linear chunkwise state retained on chip",
+        },
+    }
+
+
+def linear_vs_full_crossover(
+    hw_id: str = "h100_sxm",
+    seq_lens: tuple[int, ...] = (1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072),
+) -> list[dict]:
+    """Illustrative 7B prefill crossover near 8K–16K, not an empirical claim.
+
+    Both models have identical active parameter counts. The crossover follows
+    the FLOPs, SFU ceiling, and documented kernel efficiencies, rather
+    than an imposed sequence-length switch. Returned decode costs may cross at
+    a different length since recurrent state traffic is constant in context.
+    """
+    rows = []
+    for length in seq_lens:
+        full = analyze_roofline(hw_id, "gqa", 7, 7, 32, 32, 8, 128, length)
+        linear = analyze_roofline(hw_id, "gdn", 7, 7, 32, 32, 8, 128, length)
+        rows.append({
+            "seq_len": length,
+            "full_ttft_ms": full["ttft_ms"], "linear_ttft_ms": linear["ttft_ms"],
+            "full_tpot_ms": full["tpot_ms"], "linear_tpot_ms": linear["tpot_ms"],
+            "prefill_speedup": full["ttft_ms"] / linear["ttft_ms"],
+            "decode_speedup": full["tpot_ms"] / linear["tpot_ms"],
+            "linear_prefill_faster": linear["ttft_ms"] < full["ttft_ms"],
+            "calibration": "illustrative 65% full / 52% linear kernel efficiency; not measured",
+        })
+    return rows

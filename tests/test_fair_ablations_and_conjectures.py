@@ -1,0 +1,337 @@
+"""Cost admission and falsifiable experiment-result contracts.
+
+Experiment modules are imported inside tests so other test files remain runnable
+while independently developed experiment implementations are being installed.
+"""
+import json
+import math
+
+import pytest
+
+
+def _assert_portable_finite(value):
+    serialized = json.dumps(value, allow_nan=False)
+    assert '/Users/' not in serialized
+    if isinstance(value, dict):
+        for child in value.values():
+            _assert_portable_finite(child)
+    elif isinstance(value, (tuple, list)):
+        for child in value:
+            _assert_portable_finite(child)
+    elif isinstance(value, float):
+        assert math.isfinite(value)
+
+
+def test_canonical_isoflop_shootout_admission_and_required_measurements():
+    from lmhub.experiments.runner import DEFAULT_PRESETS, run_isoflop_shootout
+
+    result = run_isoflop_shootout(steps=4, batch_size=4, seq_len=32)
+    assert result['anchor'] == 'dense_gqa'
+    rows = {row['preset']: row for row in result['results']}
+    assert set(rows) == set(DEFAULT_PRESETS)
+    assert 'dense_gqa' in rows
+    for name, row in rows.items():
+        assert row['admitted'], name
+        assert row['rel_flops_err'] <= .01, name
+        assert row['cumulative_flops_err'] <= .02, name
+        assert row['tokens_seen'] == 4 * 4 * 32
+        assert 0 < row['params_active'] <= row['params_total']
+        assert row['params_effective'] == pytest.approx(
+            math.sqrt(row['params_active'] * row['params_total']))
+        for metric in ('flops_per_token', 'tokens_per_sec', 'val_bpb'):
+            assert math.isfinite(row[metric]) and row[metric] > 0, (name, metric)
+        assert row['kv_or_state_bytes_per_token'] >= 0
+        for metric in ('mqar_acc', 'induction_acc'):
+            assert 0 <= row[metric] <= 1
+        assert row['health']
+    _assert_portable_finite(result)
+
+
+def test_all_ten_ablation_suites_have_distinct_arms_and_declared_anchors():
+    from lmhub.experiments.ablations import ABLATION_SUITES
+
+    expected = {
+        'short_conv_placement', 'hybrid_ratio', 'attention_modifiers',
+        'residual_highways', 'attnres_2x2x2_factorial', 'moe_balancing',
+        'loop_depth_triple_aligned', 'optimizer_comparison',
+        'linear_families_isoflop', 'sparse_and_kv_families',
+    }
+    assert set(ABLATION_SUITES) == expected
+    for spec in ABLATION_SUITES.values():
+        assert len(spec['arms']) >= 2
+        assert spec['anchor_arm'] in spec['arms']
+        assert spec['axis'] and spec['description'] and spec['source_provenance']
+
+
+@pytest.mark.parametrize('name', [
+    'short_conv_placement', 'hybrid_ratio', 'attention_modifiers',
+    'residual_highways', 'attnres_2x2x2_factorial', 'moe_balancing',
+    'loop_depth_triple_aligned', 'optimizer_comparison',
+    'linear_families_isoflop', 'sparse_and_kv_families',
+])
+def test_fast_ablation_admission_and_independently_recomputed_deltas(name):
+    from lmhub.experiments.ablations import ABLATION_SUITES, run_ablation_suite
+
+    report = run_ablation_suite(name, fast=True)
+    rows = {row['arm']: row for row in report['results']}
+    assert set(rows) == set(ABLATION_SUITES[name]['arms'])
+    anchor = rows[report['anchor_arm']]
+    assert report['preflight_tolerance'] == 0.015
+    assert report['cumulative_tolerance'] == 0.02
+    required_arm = {'short_conv_placement': 'Dynamic-Conv', 'hybrid_ratio': '7:1',
+                    'sparse_and_kv_families': 'MLA'}.get(name)
+    if required_arm is not None:
+        assert required_arm in rows
+    for arm, row in rows.items():
+        assert row['admitted'], (name, arm, row['rel_flops_err'], row['cumulative_flops_err'])
+        assert row['comparison_status'] == 'admitted', (name, arm)
+        assert row['calibration']['matched'], (name, arm)
+        assert row['rel_flops_err'] <= report['preflight_tolerance']
+        assert row['cumulative_flops_err'] <= report['cumulative_tolerance']
+        assert row['delta_val_bpb'] == pytest.approx(row['val_bpb'] - anchor['val_bpb'])
+        assert row['delta_mqar_acc'] == pytest.approx(row['mqar_acc'] - anchor['mqar_acc'])
+        assert row['seed'] == anchor['seed']
+        assert row['tokens_seen'] == anchor['tokens_seen']
+    if name != 'optimizer_comparison':
+        assert anchor['calibration']['evaluations'] == 0
+        assert anchor['rel_flops_err'] == 0
+    if name == 'optimizer_comparison':
+        assert len({row['config_fingerprint'] for row in rows.values()}) == 1
+    if name == 'attnres_2x2x2_factorial':
+        assert len(rows) == 8
+        assert len(report['single_factor_contrasts']) == 12
+        for contrast in report['single_factor_contrasts']:
+            left, right = rows[contrast['reference_arm']], rows[contrast['arm']]
+            changed = {key for key in left['factor_settings']
+                       if left['factor_settings'][key] != right['factor_settings'][key]}
+            assert changed == {contrast['factor']}
+            assert contrast['delta_val_bpb'] == pytest.approx(right['val_bpb'] - left['val_bpb'])
+    _assert_portable_finite(report)
+
+
+def test_all_twenty_conjecture_labs_return_finite_portable_evidence():
+    from lmhub.experiments.conjectures import CONJECTURE_LABS, run_all_conjectures
+
+    expected = {
+        'beta_householder_bf16_ceiling', 'v_quant_mxfp8_causality_leak',
+        'expert_choice_future_leakage_vs_dlm', 'attention_key_shift_invariance',
+        'rope_slash_pattern_and_drope', 'shortconv_kv_alignment_and_dynamic',
+        'ttt_mlp_layer1_fight', 'lact_dot_vs_squared_loss',
+        'dlm_multiepoch_and_order_mixture', 'rlvr_mismatch_tis_gspo_rzero',
+        'sparse_rl_lora_bf16_vanishing_sr', 'hyperball_angular_lr_control',
+        'muon_momentum_warmup_and_contra_soft', 'rht_protected_moe_combine',
+        'neumann_flashbias_stochastic_spec_oracles', 'engram_wd_phonebook_and_nc1_tracking',
+        'fp4_tail_exposure_cdf_odo_and_cancellation', 'swa_expert_collapse_sink_rescue',
+        'hybrid_competing_learning', 'asymmetric_householder_2n_blowup',
+    }
+    assert len(expected) == 20
+    assert set(CONJECTURE_LABS) == expected
+    report = run_all_conjectures(fast=True)
+    assert report['lab_count'] == 20
+    assert len(report['labs']) == 20
+    assert {lab['id'] for lab in report['labs']} == expected
+    for lab in report['labs']:
+        assert isinstance(lab['metrics'], dict) and lab['metrics'], lab['id']
+        assert lab['verdict'] in {'verified', 'falsified', 'mixed', 'mechanism_demonstrated'}
+        for key in ('hypothesis', 'controls', 'caveat', 'source_provenance'):
+            assert lab[key], (lab['id'], key)
+    _assert_portable_finite(report)
+
+
+def test_conjecture_reproducibility_and_caller_rng_restoration():
+    import torch
+    from lmhub.experiments.conjectures import run_conjecture
+
+    before = torch.random.get_rng_state().clone()
+    threads = torch.get_num_threads()
+    first = run_conjecture('v_quant_mxfp8_causality_leak', fast=True, seed=7)
+    assert torch.equal(torch.random.get_rng_state(), before)
+    assert torch.get_num_threads() == threads
+    second = run_conjecture('v_quant_mxfp8_causality_leak', fast=True, seed=7)
+    assert first['metrics'] == second['metrics']
+    assert first['verdict'] == second['verdict']
+    with pytest.raises(ValueError, match='Unknown conjecture'):
+        run_conjecture('not_a_lab', fast=True)
+
+
+@pytest.mark.parametrize('cost_kind', ['affine', 'quadratic', 'gram_transition'])
+@pytest.mark.parametrize('target_kind', ['below', 'above', 'exact', 'between', 'tie'])
+def test_calibration_secant_preserves_exact_grid_minimum(monkeypatch, cost_kind, target_kind):
+    from lmhub.models.config import LMConfig
+    import lmhub.protocol.calibrate as module
+
+    config = LMConfig(d_model=32, n_heads=2, n_kv_heads=1, head_dim=16, d_ff=64)
+    costs = {
+        'affine': lambda width: 128 + 16 * width,
+        'quadratic': lambda width: 128 + width * width,
+        'gram_transition': lambda width: 128 + 16 * width + min(width, 32) ** 2 * width,
+    }
+    cost = costs[cost_kind]
+    targets = {'below': cost(4) - 1, 'above': cost(384) + 1,
+               'exact': cost(93), 'between': cost(93) + (cost(94) - cost(93)) / 3,
+               'tie': (cost(93) + cost(94)) / 2}
+    target = targets[target_kind]
+    calls = []
+    optimizer_key = module.OPTIMIZER_COST_KEYS['muon_hybrid']
+
+    def audit(candidate, *, optimizer_step_tokens):
+        assert optimizer_step_tokens == 64
+        calls.append(candidate.d_ff)
+        value = cost(candidate.d_ff)
+        return {'unknown_ops': {}, 'flops_per_token': value,
+                'flops_per_token_by_optimizer': {optimizer_key: value}}
+
+    monkeypatch.setattr(module, 'audit_model_cost', audit)
+    calibrated, info = module.calibrate_to_anchor(
+        config, target, tolerance=.015, step=1, min_mult=.125, max_mult=12,
+        optimizer_step_tokens=64)
+    expected = min(range(4, 385), key=lambda width: abs(cost(width) / target - 1))
+    assert calibrated.d_ff == expected
+    assert info['rel_error'] == abs(cost(expected) / target - 1)
+    assert info['matched'] == (info['rel_error'] <= .015)
+    assert info['evaluations'] == len(calls) == len(set(calls))
+    if cost_kind == 'affine' and target_kind in {'exact', 'between', 'tie'}:
+        assert len(calls) <= 4
+
+
+def test_triple_calibration_forwards_precision_bounds_and_optimizer(monkeypatch):
+    from lmhub.models.config import LMConfig
+    import lmhub.protocol.calibrate as module
+
+    config = LMConfig()
+    anchor = {'flops_per_token': 100, 'params_active': 10,
+              'kv_or_state_bytes_per_token': 2, 'seq_len': 8,
+              'fixed_state_bytes': 4, 'optimizer_step_tokens': 64}
+    observed = {}
+
+    def calibrate(candidate, target, **kwargs):
+        assert candidate is config and target == 100
+        observed.update(kwargs)
+        return candidate, {'matched': True, 'rel_error': 0, 'audit': dict(anchor)}
+
+    monkeypatch.setattr(module, 'calibrate_to_anchor', calibrate)
+    calibrated, info = module.calibrate_triple_aligned(
+        config, anchor, tolerance=.015, step=1, min_mult=.125, max_mult=12,
+        optimizer='adamw', optimizer_step_tokens=128)
+    assert calibrated is config
+    assert observed == {'tolerance': .015, 'step': 1, 'min_mult': .125, 'max_mult': 12,
+                        'optimizer': 'adamw', 'optimizer_step_tokens': 128}
+    assert info['triple_alignment'] == {'flops_rel_err': 0, 'active_param_ratio': 1,
+                                        'cache_bytes_ratio': 1, 'triple_aligned': True}
+
+
+def test_export_redacts_host_identity_and_paths_without_losing_web_urls(monkeypatch):
+    from pathlib import Path
+    import lmhub.experiments.export_data as module
+
+    monkeypatch.setattr(module.socket, 'gethostname', lambda: 'private-person-host.local')
+    monkeypatch.setattr(module.getpass, 'getuser', lambda: 'private-person')
+    value = {'hostname': 'private-person-host.local', 'nested': {
+        'host': 'other-private-host', 'message': 'private-person on PRIVATE-PERSON-HOST.local /Users/private-person/run',
+        'short_host': 'private-person-host', 'file': Path('/tmp/private-run'),
+        'windows': 'C:\\private\\run', 'url': 'https://example.org/papers/123'}}
+    clean = module._sanitize(value)
+    encoded = json.dumps(clean, allow_nan=False)
+    for secret in ('/Users/', '/tmp/', 'private-person', 'private-host', 'C:\\'):
+        assert secret not in encoded.lower()
+    assert 'hostname' not in clean and 'host' not in clean['nested']
+    assert clean['nested']['url'] == value['nested']['url']
+    assert clean['nested']['short_host'] == '[redacted-identity]'
+    assert clean['nested']['message'] == '[redacted-identity] on [redacted-identity] [redacted-path]'
+    for nonfinite in (float('nan'), float('inf'), -float('inf')):
+        with pytest.raises(ValueError, match='Non-finite'):
+            module._sanitize({'nested': [nonfinite]})
+
+
+def test_observatory_export_wiring_atlas_counts_and_strict_json(monkeypatch, tmp_path):
+    import lmhub.experiments.export_data as module
+    import lmhub.experiments.runner as runner
+    import lmhub.experiments.ablations as ablations
+    import lmhub.experiments.conjectures as conjectures
+
+    monkeypatch.delenv('LMHUB_METHOD_PATHS', raising=False)
+    # Exercise export composition and every canonical metadata entry without
+    # repeating the model-cost audits covered by the protocol/model tests.
+    audited = []
+
+    def audit(config):
+        audited.append(config.fingerprint)
+        return {**dict.fromkeys(module._COST_FIELDS, 100), 'unknown_ops': {}, 'elapsed_seconds': .1}
+
+    monkeypatch.setattr(module, 'audit_model_cost', audit)
+    sections = ('isoflop', 'scaling', 'mup', 'parity', 'optimizers', 'systems')
+    benchmark = {name: {'measured': name} for name in sections}
+    monkeypatch.setattr(runner, 'run_full_benchmark', lambda *, fast: dict(benchmark))
+    monkeypatch.setattr(ablations, 'run_all_ablation_suites', lambda *, fast: {
+        'suites': {name: {'suite': name} for name in ablations.ABLATION_SUITES}})
+    monkeypatch.setattr(conjectures, 'run_all_conjectures', lambda *, fast: {
+        'labs': [{'id': name} for name in conjectures.CONJECTURE_LABS], 'lab_count': 20})
+    vertical = {name: {'completed': True} for name in ('dlm_multiepoch', 'rlvr_compare', 'gym_demo')}
+    monkeypatch.setattr(module, 'run_vertical_tracks', lambda *, fast: vertical)
+    paths = module.export_observatory_data(tmp_path, fast=True)
+    assert [path.name for path in paths] == ['benchmark_data.json', 'research_atlas.json']
+    exported, atlas = [json.loads(path.read_text()) for path in paths]
+    assert set(exported) == {*sections, 'ablations', 'conjectures', 'vertical_tracks'}
+    for name in sections:
+        assert exported[name] == benchmark[name]
+    assert set(exported['ablations']['suites']) == set(ablations.ABLATION_SUITES)
+    assert len(exported['ablations']['suites']) == 10
+    assert {lab['id'] for lab in exported['conjectures']['labs']} == set(conjectures.CONJECTURE_LABS)
+    assert exported['conjectures']['lab_count'] == len(exported['conjectures']['labs']) == 20
+    assert exported['vertical_tracks'] == vertical
+    assert atlas['preset_count'] == len(atlas['presets']) == len(audited) == 125
+    assert atlas['plugin_count'] == len(atlas['plugins']) == 8
+    assert len(atlas['engineering_rules']) == 28
+    assert atlas['schema'] == 'lmhub-research-atlas-v1'
+    assert len(atlas['design_timeline']) == 7
+    assert atlas['landscape']['preset_count'] == 125
+    assert atlas['landscape']['plugin_count'] == 8
+    assert atlas['landscape']['domain_count'] == len(atlas['landscape']['domains']) == 12
+    assert atlas['landscape']['rule_count'] == 28
+    for path in paths:
+        assert not any(term in path.read_text() for term in
+                       ('fla_' + 'atlas', 'raw ' + 'chat', 'modules_' + 'meta', '\u4fee\u5185\u79d1', '/Users/'))
+    assert all('config' not in row and 'config_summary' in row for row in atlas['presets'])
+    assert all(row['cost_audit_complete'] for row in atlas['presets'])
+    assert all('path' not in plugin for plugin in atlas['plugins'].values())
+    for value in (exported, atlas):
+        _assert_portable_finite(value)
+    before = [path.read_bytes() for path in paths]
+    monkeypatch.setattr(module, 'run_vertical_tracks', lambda *, fast: {'invalid': float('nan')})
+    with pytest.raises(ValueError, match='Non-finite'):
+        module.export_observatory_data(tmp_path, fast=True)
+    assert [path.read_bytes() for path in paths] == before
+
+
+def test_compact_export_preserves_measurements_and_top_level_protocol():
+    from lmhub.experiments.export_data import _compact_benchmark
+
+    measurements = {
+        'triple_alignment': {'triple_aligned': False},
+        'delta_val_bpb': .1, 'delta_mqar_acc': -.2,
+        'factor_settings': {'output_gate': True},
+        'learning_curve': [3.2, 3.1], 'health': {'nll_p99': 4.5},
+    }
+    row = {**measurements, 'health_curve': [{'nll_p99': 4.5}],
+           'uncalibrated_config': {'d_ff': 256}, 'protocol': {'name': 'row'},
+           'config': {'d_model': 32, 'd_ff': 192, 'verbose_extra': 'unused'},
+           'effective_rank_by_parameter': {'layer.weight': 2.5},
+           'cost_audit': {'params_total': 100, 'params_active': 80,
+                          'params_effective': 89.4, 'flops_per_token': 200,
+                          'fixed_state_bytes': 16, 'kv_or_state_bytes_per_token': 32,
+                          'op_breakdown': {'matmul': 200}},
+           'calibration': {'matched': False, 'rel_error': .02, 'adjusted_field': 'd_ff',
+                           'calibrated_width': 192, 'evaluations': 7, 'audit': {'large': []}}}
+    source = {'protocol': {'name': 'frozen'}, 'ablations': {'results': [row]}}
+    compact = _compact_benchmark(source)
+    assert compact['protocol'] == source['protocol']
+    result = compact['ablations']['results'][0]
+    assert all(result[key] == value for key, value in measurements.items())
+    assert not {'protocol', 'health_curve', 'uncalibrated_config'} & result.keys()
+    assert result['config_summary'] == {'d_model': 32, 'd_ff': 192}
+    assert 'config' not in result and 'effective_rank_by_parameter' not in result
+    assert result['cost_audit'] == {key: value for key, value in row['cost_audit'].items()
+                                    if key != 'op_breakdown'}
+    assert result['calibration'] == {key: value for key, value in row['calibration'].items()
+                                     if key != 'audit'}
+    assert 'health_curve' in row and 'audit' in row['calibration']

@@ -1,0 +1,689 @@
+"""Portable FP32 recurrent and chunk-parallel linear-memory references.
+
+State layout is (batch, heads, key_dim, value_dim). Delta chunks solve the
+unit-lower-triangular WY system directly, without inverse cumulative decays;
+this avoids overflow for KDA's strongly decaying channels.
+"""
+from __future__ import annotations
+
+import torch
+from torch import Tensor, nn
+import torch.nn.functional as F
+
+from ..config import LMConfig
+from ..norms import RMSNorm
+from .modifiers import CausalShortConv1d, DynamicShortConv1d, TiedKVShortConv, _safe_float
+from ..pe import RotaryEmbedding, apply_qkvo_rotary, inverse_rotary
+
+
+def neumann_triangular_inverse(A: Tensor) -> Tensor:
+    """Inverse of I+A for strictly lower-triangular A, by finite doubling.
+
+    The caller supplies a strictly lower-triangular square matrix. Preserve
+    float64 for numerical verification; half inputs accumulate in float32.
+    """
+    if A.ndim < 2 or A.shape[-1] != A.shape[-2]:
+        raise ValueError("A must be square")
+    with torch.autocast(device_type=A.device.type, enabled=False):
+        a = A if A.dtype in (torch.float32, torch.float64) else A.float()
+        eye = torch.eye(a.shape[-1], dtype=a.dtype, device=a.device)
+        result, power = eye.expand_as(a), -a
+        for _ in range((max(1, a.shape[-1]) - 1).bit_length()):
+            result = result @ (eye + power)
+            power = power @ power
+        return result
+
+
+class LinearAttentionMixer(nn.Module):
+    TYPES = {
+        "retnet", "gla", "deltanet", "gdn", "kda", "gdn2", "mamba2",
+        "mamba3", "rwkv7", "hgrn2", "deltaproduct", "path", "mesanet",
+        "log_linear", "elu_linear", "elu_norm", "elu_qknorm", "gsa",
+        "ttt_linear", "ttt_mlp", "titans", "lact",
+        "mom", "comba", "rodimus", "ham", "cyfa", "gsa2", "kla",
+        "eda", "lightning", "deltaformer", "mlstm",
+    }
+    _SPECIAL = TYPES - {"retnet", "gla", "deltanet", "gdn", "kda", "gdn2",
+                        "mamba2", "hgrn2", "ttt_linear", "titans", "lightning"}
+
+    def __init__(self, config: LMConfig, layer_idx: int, mixer_type: str):
+        super().__init__()
+        if mixer_type not in self.TYPES:
+            raise ValueError(f"Unknown linear mixer: {mixer_type}")
+        if config.chunk_size < 1:
+            raise ValueError("chunk_size must be positive")
+        if not 0 < config.beta_max <= 1.95:
+            raise ValueError("beta_max must lie in (0, 1.95]")
+        if config.gsa_num_slots < 1 or config.deltaproduct_householder < 1:
+            raise ValueError("slot count and Householder degree must be positive")
+        if mixer_type == "kda" and config.chunk_size > 32:
+            raise ValueError("KDA chunk_size must be <= 32")
+        self.config, self.layer_idx, self.mixer_type = config, layer_idx, mixer_type
+        self.n_heads, self.head_dim = config.n_heads, config.head_dim
+        width = config.n_heads * config.head_dim
+        self.q_proj = nn.Linear(config.d_model, width, bias=False)
+        self.k_proj = nn.Linear(config.d_model, width, bias=False)
+        self.v_proj = nn.Linear(config.d_model, width, bias=False)
+        self.out_proj = nn.Linear(width, config.d_model, bias=False)
+        self.out_norm = RMSNorm(config.head_dim, config.norm_eps)
+        self.beta_proj = nn.Linear(config.d_model, config.n_heads)
+        channels = config.head_dim if mixer_type in {"gla", "kda", "rwkv7", "hgrn2"} else 1
+        self.decay_proj = nn.Linear(config.d_model, config.n_heads * channels)
+        self.A_log = nn.Parameter(torch.zeros(config.n_heads, channels, dtype=torch.float32))
+        self.j_proj = nn.Linear(config.d_model, width, bias=False) if mixer_type == "gdn2" else None
+        if mixer_type == "rwkv7":
+            self.rate_proj = nn.Linear(config.d_model, width)
+            self.replace_proj = nn.Linear(config.d_model, width, bias=False)
+        if mixer_type == "mamba3":
+            self.angle_proj = nn.Linear(config.d_model, config.n_heads * (config.head_dim // 2))
+        if mixer_type == "hgrn2":
+            self.lower_bound = nn.Parameter(torch.zeros(config.n_heads, config.head_dim))
+        if mixer_type == "deltaproduct":
+            rank = config.deltaproduct_householder
+            self.reflect_proj = nn.Linear(config.d_model, width * rank, bias=False)
+            self.reflect_beta_proj = nn.Linear(config.d_model, config.n_heads * rank)
+        if mixer_type == "path":
+            self.reflect_proj = nn.Linear(config.d_model, width, bias=False)
+        if mixer_type in {"gsa", "gsa2"}:
+            self.slot_proj = nn.Linear(config.d_model, config.n_heads * config.gsa_num_slots)
+        if mixer_type == "elu_qknorm":
+            self.log_temperature = nn.Parameter(torch.zeros(config.n_heads, 1, 1))
+        if mixer_type == "mesanet":
+            self.ridge_log = nn.Parameter(torch.zeros(config.n_heads))
+        if mixer_type == "log_linear":
+            # Levels share projections, but have independent learned read weights.
+            self.scale_logits = nn.Parameter(torch.zeros(config.n_heads, max(1, config.seq_len.bit_length())))
+        if mixer_type in {"ttt_mlp", "lact"}:
+            self.fast_w1 = nn.Parameter(torch.randn(config.n_heads, config.head_dim, 2 * config.head_dim) * config.init_std)
+            self.fast_w2 = nn.Parameter(torch.randn(config.n_heads, config.head_dim, config.head_dim) * config.init_std)
+        if mixer_type == "mom":
+            self.num_memories = getattr(config, "mom_num_memories", 4)
+            self.memory_top_k = getattr(config, "mom_top_k", 2)
+            if not 1 <= self.memory_top_k <= self.num_memories:
+                raise ValueError("MoM top-k must lie within the memory count")
+            self.memory_router = nn.Linear(config.d_model, config.n_heads * self.num_memories)
+        if mixer_type == "eda":
+            self.write_proj = nn.Linear(config.d_model, width, bias=False)
+        if mixer_type == "comba":
+            self.feedback_proj = nn.Linear(config.d_model, config.n_heads)
+            self.output_feedback = nn.Parameter(torch.full((config.n_heads, 1, 1), 0.02))
+        if mixer_type == "gsa2":
+            self.slot_keys = nn.Parameter(torch.randn(config.n_heads, config.gsa_num_slots, config.head_dim) * config.init_std)
+        if mixer_type in {"rodimus", "mlstm"}:
+            self.secondary_gate = nn.Linear(config.d_model, config.n_heads)
+        if mixer_type == "cyfa":
+            # Odd active dimension avoids the unpaired real Nyquist frequency.
+            self.clock_slots = max(1, config.gsa_num_slots - (config.gsa_num_slots % 2 == 0))
+            self.clock_readout = nn.Parameter(torch.eye(self.clock_slots).expand(config.n_heads, -1, -1).clone())
+            self.clock_proj = nn.Linear(config.d_model, config.n_heads)
+        if mixer_type == "kla":
+            self.noise_proj = nn.Linear(config.d_model, config.n_heads * 2)
+        conv_cls = DynamicShortConv1d if getattr(config, "use_dynamic_short_conv", False) else CausalShortConv1d
+        tied = config.use_short_conv and getattr(config, "conv_tie_kv", False)
+        self.tied_kv_conv = TiedKVShortConv(width, config.conv_kernel_size) if tied else None
+        self.qkvo_rope = RotaryEmbedding(config.head_dim, base=config.rope_base) if getattr(config, "use_qkvo_rope", False) else None
+        self.convs = nn.ModuleDict({
+            name: conv_cls(width, config.conv_kernel_size)
+            for name, enabled in (("q", config.conv_on_q), ("k", config.conv_on_k), ("v", config.conv_on_v))
+            if config.use_short_conv and enabled and not (tied and name in {"k", "v"})
+        })
+        self.last_telemetry: dict[str, float] = {}
+
+    def _apply(self, fn, recurse=True):
+        # Module.bfloat16()/half() must not quantize the decay parameter island.
+        decay_data = self.A_log.data
+        decay_grad = self.A_log.grad
+        super()._apply(fn, recurse=recurse)
+        self.A_log.data = decay_data.to(device=self.A_log.device, dtype=torch.float32)
+        if decay_grad is not None:
+            self.A_log.grad.data = decay_grad.to(device=self.A_log.device, dtype=torch.float32)
+        return self
+
+    @staticmethod
+    def _project(layer, x):
+        return layer(x.to(layer.weight.dtype))
+
+    def _rms(self, x):
+        return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + self.config.norm_eps)
+
+    @staticmethod
+    def _rotate_state(state, angle):
+        """Real representation of complex rotations on pairs of key channels."""
+        pairs = angle.shape[-1]
+        paired = state[..., :2 * pairs, :].reshape(*state.shape[:-2], pairs, 2, state.shape[-1])
+        a, b = paired.unbind(-2)
+        c, s = angle.cos().unsqueeze(-1), angle.sin().unsqueeze(-1)
+        rotated = torch.stack((c * a - s * b, s * a + c * b), -2).flatten(-3, -2)
+        return torch.cat((rotated, state[..., 2 * pairs:, :]), -2)
+
+    def _affine_scan(self, q, transitions, writes, mode):
+        """Independent sequential and chunk response-product references.
+
+        transitions: B,H,T,D,D; writes: B,H,T,D,V. This deliberately
+        materializes transitions for verification, not a fused training kernel.
+        """
+        b, h, t, d = q.shape
+        state = q.new_zeros(b, h, d, writes.shape[-1])
+        outputs = []
+        if mode == "recurrent":
+            for i in range(t):
+                state = transitions[:, :, i] @ state + writes[:, :, i]
+                outputs.append((q[:, :, i, None, :] @ state).squeeze(-2))
+        else:
+            v_dim = writes.shape[-1]
+            if t == 0:
+                return writes.new_empty(b, h, 0, v_dim), state
+            c = self.config.chunk_size
+            rem = (-t) % c
+            n_chunks = (t + rem) // c
+            eye = torch.eye(d, device=q.device, dtype=torch.float32)
+            t_pad, w_pad = transitions, writes
+            if rem > 0:
+                t_pad = torch.cat((transitions, eye.expand(b, h, rem, d, d)), dim=2)
+                w_pad = torch.cat((writes, writes.new_zeros(b, h, rem, d, v_dim)), dim=2)
+            t_chunks = t_pad.reshape(b, h, n_chunks, c, d, d)
+            w_chunks = w_pad.reshape(b, h, n_chunks, c, d, v_dim)
+
+            # Scan local responses across all chunks simultaneously.
+            cum_m = eye.expand(b, h, n_chunks, d, d)
+            local_s = writes.new_zeros(b, h, n_chunks, d, v_dim)
+            ms, locals_ = [], []
+            for k in range(c):
+                tk = t_chunks[:, :, :, k]
+                wk = w_chunks[:, :, :, k]
+                cum_m = tk @ cum_m
+                local_s = tk @ local_s + wk
+                ms.append(cum_m)
+                locals_.append(local_s)
+            M_all = torch.stack(ms, dim=3)  # B,H,n_chunks,C,D,D
+            S_all = torch.stack(locals_, dim=3)  # B,H,n_chunks,C,D,V
+
+            incoming = state
+            chunk_in = []
+            for n in range(n_chunks):
+                chunk_in.append(incoming)
+                incoming = M_all[:, :, n, -1] @ incoming + S_all[:, :, n, -1]
+            in_states = torch.stack(chunk_in, dim=2)  # B,H,n_chunks,D,V
+            all_states = (M_all @ in_states.unsqueeze(3)) + S_all
+            all_states = all_states.reshape(b, h, n_chunks * c, d, v_dim)[:, :, :t]
+            state = all_states[:, :, -1]
+            out = (q.unsqueeze(-2) @ all_states).squeeze(-2)
+            return out, state
+        return (torch.stack(outputs, 2) if outputs else writes.new_empty(b, h, 0, writes.shape[-1])), state
+
+    @staticmethod
+    def _orthogonalize(update):
+        """Five Newton-Schulz polar iterations, in FP32 including normalization."""
+        z = update / update.norm(dim=(-2, -1), keepdim=True).clamp_min(1e-6)
+        # Use the smaller Gram matrix for the rectangular first layer.
+        transposed = z.shape[-2] > z.shape[-1]
+        if transposed:
+            z = z.transpose(-1, -2)
+        for _ in range(5):
+            z = 1.5 * z - 0.5 * (z @ z.transpose(-1, -2)) @ z
+        return z.transpose(-1, -2) if transposed else z
+
+    @staticmethod
+    def _mlp_read(key, w1, w2):
+        pre = (key.unsqueeze(-2) @ w1).squeeze(-2)
+        gate, up = pre.chunk(2, -1)
+        hidden = F.silu(gate) * up
+        return (hidden.unsqueeze(-2) @ w2).squeeze(-2), (gate, up, hidden)
+
+    def _mlp_gradient(self, key, value, w1, w2, negative_dot=False):
+        prediction, (gate, up, hidden) = self._mlp_read(key, w1, w2)
+        error = -value if negative_dot else prediction - value
+        grad2 = hidden.unsqueeze(-1) * error.unsqueeze(-2)
+        dh = (error.unsqueeze(-2) @ w2.transpose(-1, -2)).squeeze(-2)
+        sig = gate.sigmoid()
+        dgate = dh * up * sig * (1.0 + gate * (1.0 - sig))
+        dup = dh * F.silu(gate)
+        grad1 = key.unsqueeze(-1) * torch.cat((dgate, dup), -1).unsqueeze(-2)
+        return grad1, grad2
+
+    def _special(self, x, mode, q, k, v, log_a, beta, j):
+        """Portable algorithmic references, all states and inner updates FP32.
+
+        Mamba-3 uses the SISO exponential-trapezoidal/complex recurrence
+        (arXiv:2603.15569). LaCT uses completed-chunk negative-dot updates
+        (arXiv:2505.23884); local attention belongs in the hybrid schedule.
+        These are reference parameterizations, not upstream checkpoint loaders.
+        """
+        b, h, t, d = q.shape
+        kind = self.mixer_type
+        def projected(layer, channels):
+            return self._project(layer, x).float().reshape(b, t, h, channels).transpose(1, 2)
+        outer = k.unsqueeze(-1) * v.unsqueeze(-2)
+        state = q.new_zeros(b, h, d, d)
+        outputs = []
+        if kind == "comba":
+            # arXiv:2506.02475 Eq. 5: independent SPLR feedback and q-d*k read.
+            r = beta / self.config.beta_max
+            feedback = projected(self.feedback_proj, 1).sigmoid() * r
+            identity = torch.eye(d, device=q.device, dtype=q.dtype)
+            transitions = log_a.exp().unsqueeze(-1) * identity - feedback.unsqueeze(-1) * k.unsqueeze(-1) * k.unsqueeze(-2)
+            writes = r.unsqueeze(-1) * outer
+            return self._affine_scan(q - self.output_feedback.float()[None] * k, transitions, writes, mode)
+        if kind in {"mom", "rodimus", "ham", "cyfa", "gsa2", "kla", "eda", "deltaformer", "mlstm"}:
+            return self._extended_memory(x, mode, q, k, v, log_a, beta)
+        if kind in {"rwkv7", "mamba3", "deltaproduct", "path"}:
+            identity = torch.eye(d, device=q.device, dtype=torch.float32)
+            if kind == "rwkv7":
+                rate = projected(self.rate_proj, d).sigmoid()
+                replacement = F.normalize(projected(self.replace_proj, d), dim=-1)
+                # Transpose of S(value,key) @ (diag(w)-diag(a) kk^T).
+                transitions = torch.diag_embed(log_a.exp()) - replacement.unsqueeze(-1) * (rate * replacement).unsqueeze(-2)
+                writes = outer
+            elif kind == "mamba3":
+                angles = projected(self.angle_proj, d // 2)
+                rotation = self._rotate_state(identity.expand(b, h, t, d, d), angles)
+                decay = log_a.exp().unsqueeze(-1)
+                transitions = decay * rotation
+                dt = -log_a / self.A_log.float().exp()[None, :, None]
+                mix = beta / self.config.beta_max
+                previous = torch.cat((torch.zeros_like(outer[:, :, :1]), outer[:, :, :-1]), 2)
+                writes = dt.unsqueeze(-1) * (mix.unsqueeze(-1) * outer + (1.0 - mix).unsqueeze(-1) * (transitions @ previous))
+            else:
+                rank = self.config.deltaproduct_householder if kind == "deltaproduct" else 1
+                keys = F.normalize(projected(self.reflect_proj, d * rank).reshape(b, h, t, rank, d), dim=-1)
+                rates = projected(self.reflect_beta_proj, rank).sigmoid() * self.config.beta_max if kind == "deltaproduct" else beta
+                transitions = identity.expand(b, h, t, d, d)
+                writes = torch.zeros_like(outer)
+                for r in range(rank):
+                    u = keys[..., r, :]
+                    reflection = identity - rates[..., r, None, None] * u.unsqueeze(-1) * u.unsqueeze(-2)
+                    # Sequential delta writes compose the rank-k update; PaTH
+                    # instead transports old keys and appends the unmodified KV.
+                    transitions = reflection @ transitions
+                    if kind == "deltaproduct":
+                        writes = reflection @ writes + rates[..., r, None, None] * u.unsqueeze(-1) * v.unsqueeze(-2)
+                if kind == "path":
+                    writes = outer
+            return self._affine_scan(q, transitions, writes, mode)
+        if kind in {"elu_linear", "elu_norm", "elu_qknorm"}:
+            key_sum = torch.zeros_like(k[:, :, 0]) if t else q.new_zeros(b, h, d)
+            for i in range(t):
+                state = state + outer[:, :, i]
+                key_sum = key_sum + k[:, :, i]
+                y = (q[:, :, i, None, :] @ state).squeeze(-2)
+                if kind == "elu_linear":
+                    y = y / ((q[:, :, i] * key_sum).sum(-1, keepdim=True) + self.config.norm_eps)
+                outputs.append(y)
+        elif kind == "gsa":
+            slots = self.config.gsa_num_slots
+            mk, mv = q.new_zeros(b, h, slots, d), q.new_zeros(b, h, slots, d)
+            assignment = projected(self.slot_proj, slots).softmax(-1)
+            for i in range(t):
+                decay = log_a[:, :, i].exp().unsqueeze(-1)
+                write = (1.0 - decay) * assignment[:, :, i, :, None]
+                mk = decay * mk + write * k[:, :, i, None, :]
+                mv = decay * mv + write * v[:, :, i, None, :]
+                logits = (mk * q[:, :, i, None, :]).sum(-1) / d ** 0.5
+                outputs.append((logits.softmax(-1).unsqueeze(-1) * mv).sum(-2))
+            state = torch.stack((mk, mv), 2)
+        elif kind == "mesanet":
+            # Exact causal regularized least squares: (lambda I + K^T K) W=K^T V.
+            ridge = F.softplus(self.ridge_log.float()) + self.config.norm_eps
+            gram = torch.eye(d, device=q.device, dtype=torch.float32)[None, None] * ridge[None, :, None, None]
+            gram = gram.expand(b, h, d, d)
+            for i in range(t):
+                ki = k[:, :, i]
+                gram = gram + ki.unsqueeze(-1) * ki.unsqueeze(-2)
+                state = state + outer[:, :, i]
+                weights = torch.linalg.solve(gram, state)
+                outputs.append((q[:, :, i, None, :] @ weights).squeeze(-2))
+        elif kind == "log_linear":
+            # Binary carries maintain disjoint dyadic blocks of the causal prefix.
+            # Unlike an ordinary prefix sum, each scale has a learned read weight.
+            levels = []
+            for i in range(t):
+                carry, level = outer[:, :, i], 0
+                while level < len(levels) and levels[level] is not None:
+                    carry = levels[level] + carry
+                    levels[level] = None
+                    level += 1
+                if level == len(levels):
+                    levels.append(carry)
+                else:
+                    levels[level] = carry
+                state = torch.zeros_like(state)
+                for level, block in enumerate(levels):
+                    if block is not None:
+                        index = min(level, self.scale_logits.shape[-1] - 1)
+                        weight = 2.0 * self.scale_logits[:, index].float().sigmoid()
+                        state = state + weight[None, :, None, None] * block
+                outputs.append((q[:, :, i, None, :] @ state).squeeze(-2))
+        elif kind in {"ttt_mlp", "lact"}:
+            w1 = self.fast_w1.float().unsqueeze(0).expand(b, -1, -1, -1)
+            w2 = self.fast_w2.float().unsqueeze(0).expand(b, -1, -1, -1)
+            grad1, grad2 = torch.zeros_like(w1), torch.zeros_like(w2)
+            for i in range(t):
+                g1, g2 = self._mlp_gradient(k[:, :, i], v[:, :, i], w1, w2, negative_dot=kind == "lact")
+                if kind == "ttt_mlp":
+                    # Both gradients use the SAME pre-update weights.
+                    w1 = w1 - self.config.ttt_lr * self.config.ttt_mlp_layer1_lr_scale * g1
+                    w2 = w2 - self.config.ttt_lr * g2
+                    outputs.append(self._mlp_read(q[:, :, i], w1, w2)[0])
+                else:
+                    outputs.append(self._mlp_read(q[:, :, i], w1, w2)[0])
+                    grad1, grad2 = grad1 + g1, grad2 + g2
+                    if (i + 1) % self.config.chunk_size == 0:
+                        w1 = w1 - self.config.ttt_lr * self._orthogonalize(grad1 / self.config.chunk_size)
+                        w2 = w2 - self.config.ttt_lr * self._orthogonalize(grad2 / self.config.chunk_size)
+                        grad1, grad2 = torch.zeros_like(w1), torch.zeros_like(w2)
+            state = torch.cat((w1, w2), -1)
+        else:
+            raise ValueError(f"No reference recurrence for {kind}")
+        return (torch.stack(outputs, 2) if outputs else v.new_empty(b, h, 0, d)), state
+
+    def _extended_memory(self, x, mode, q, k, v, log_a, beta):
+        """Small portable mechanism references, not upstream checkpoint replicas.
+
+        Non-affine memories run exact online updates within chunk boundaries;
+        chunk mode is a scheduling reference, not a parallel-kernel speed claim.
+        HAM uses a dense masked buffer to avoid data-dependent shapes. KLA uses
+        a diagonal covariance approximation. CyFA uses real Fourier fractional
+        cyclic transport (arXiv:2609.36259, Eqs. 12, 15, 18).
+        """
+        b, h, t, d = q.shape
+        kind = self.mixer_type
+        def proj(layer, width):
+            return self._project(layer, x).float().reshape(b, t, h, width).transpose(1, 2)
+        state = q.new_zeros(b, h, d, d)
+        rate = beta / self.config.beta_max
+        if kind == "mom":
+            state = q.new_zeros(b, h, self.num_memories, d, d)
+            logits = proj(self.memory_router, self.num_memories)
+            selected = logits.topk(self.memory_top_k, dim=-1).indices
+            mask = torch.zeros_like(logits, dtype=torch.bool).scatter(-1, selected, True)
+            route = logits.masked_fill(~mask, -torch.inf).softmax(-1)
+        if kind == "eda":
+            write = F.normalize(proj(self.write_proj, d), dim=-1)
+        if kind in {"rodimus", "mlstm"}:
+            second = proj(self.secondary_gate, 1)
+        if kind == "rodimus":
+            semantic = q.new_zeros(b, h, d)
+        if kind in {"gsa2", "cyfa"}:
+            slots = self.clock_slots if kind == "cyfa" else self.config.gsa_num_slots
+            mk, mv = q.new_zeros(b, h, slots, d), q.new_zeros(b, h, slots, d)
+            if kind == "gsa2":
+                mk = F.normalize(self.slot_keys.float(), dim=-1)[None].expand(b, -1, -1, -1)
+                assignment = proj(self.slot_proj, slots).softmax(-1)
+            else:
+                clock = proj(self.clock_proj, 1).sigmoid()
+                positions = torch.arange(slots, device=q.device, dtype=torch.float32)
+                distance = positions[:, None] - positions[None, :]
+                frequency = torch.arange(1, (slots + 1) // 2, device=q.device, dtype=torch.float32) * (2 * torch.pi / slots)
+                age_zero = F.one_hot(torch.zeros((), dtype=torch.long, device=q.device), slots).to(q.dtype)
+        if kind == "kla":
+            covariance = q.new_ones(b, h, d)
+            noise = F.softplus(proj(self.noise_proj, 2)) + self.config.norm_eps
+        if kind == "ham":
+            admitted = []
+            threshold = getattr(self.config, "ham_surprise_threshold", 1.0)
+        if kind == "mlstm":
+            normalizer = q.new_zeros(b, h, d)
+            stabilizer = q.new_zeros(b, h, 1)
+        outputs = []
+        block = self.config.chunk_size if mode == "chunkwise" else 1
+        for start in range(0, t, block):
+            for i in range(start, min(t, start + block)):
+                qi, ki, vi = q[:, :, i], k[:, :, i], v[:, :, i]
+                a, r = log_a[:, :, i].exp(), rate[:, :, i]
+                if kind == "mom":
+                    prediction = torch.einsum("bhd,bhedv->bhev", ki, state)
+                    delta = ki[:, :, None, :, None] * (vi[:, :, None, :] - prediction).unsqueeze(-2)
+                    # Nonselected memories are untouched, including their decay.
+                    candidate = a[:, :, None, :, None] * state + r[:, :, None, :, None] * delta
+                    state = torch.where(mask[:, :, i, :, None, None], candidate, state)
+                    reads = torch.einsum("bhd,bhedv->bhev", qi, state)
+                    y = (route[:, :, i, :, None] * reads).sum(-2)
+                elif kind in {"comba", "eda"}:
+                    state = a.unsqueeze(-1) * state
+                    prediction = torch.einsum("bhd,bhdv->bhv", ki, state)
+                    error = vi - prediction
+                    wi = write[:, :, i]
+                    state = state + r.unsqueeze(-1) * wi.unsqueeze(-1) * error.unsqueeze(-2)
+                    y = torch.einsum("bhd,bhdv->bhv", qi, state)
+                elif kind == "rodimus":
+                    semantic_gate = second[:, :, i].sigmoid()
+                    semantic = semantic_gate * semantic + (1 - semantic_gate) * vi
+                    # Compression and semantic-memory integration have separate timescales.
+                    state = a.unsqueeze(-1) * state + (1 - a).unsqueeze(-1) * ki.unsqueeze(-1) * semantic.unsqueeze(-2)
+                    y = torch.einsum("bhd,bhdv->bhv", qi, state)
+                elif kind == "ham":
+                    prediction = torch.einsum("bhd,bhdv->bhv", ki, state)
+                    error = vi - prediction
+                    admitted.append(error.norm(dim=-1) > threshold)
+                    state = a.unsqueeze(-1) * state + r.unsqueeze(-1) * ki.unsqueeze(-1) * error.unsqueeze(-2)
+                    approximate = torch.einsum("bhd,bhdv->bhv", qi, state)
+                    valid = torch.stack(admitted, -1)
+                    scores = torch.einsum("bhd,bhtd->bht", qi, k[:, :, :i + 1]) / d ** 0.5
+                    probs = scores.masked_fill(~valid, -torch.finfo(scores.dtype).max).softmax(-1) * valid
+                    probs = probs / probs.sum(-1, keepdim=True).clamp_min(1e-20)
+                    exact = torch.einsum("bht,bhtv->bhv", probs, v[:, :, :i + 1])
+                    y = torch.where(valid.any(-1, keepdim=True), exact, approximate)
+                elif kind == "gsa2":
+                    eta = r.unsqueeze(-1) * assignment[:, :, i, :, None]
+                    response = (mk * ki.unsqueeze(-2)).sum(-1, keepdim=True)
+                    # Gated Oja key learning and delta value learning share slots.
+                    mk = mk + eta * response * (ki.unsqueeze(-2) - response * mk)
+                    mk = F.normalize(mk, dim=-1)
+                    mv = mv + eta * (vi.unsqueeze(-2) - mv)
+                    weights = (mk * qi.unsqueeze(-2)).sum(-1).softmax(-1)
+                    y = (weights.unsqueeze(-1) * mv).sum(-2)
+                    state = torch.stack((mk, mv), 2)
+                elif kind == "cyfa":
+                    phase = (distance - clock[:, :, i, :, None])[..., None] * frequency
+                    transport = (1 + 2 * phase.cos().sum(-1)) / slots
+                    mk = a.unsqueeze(-1) * (transport @ mk) + r.unsqueeze(-1) * age_zero[None, None, :, None] * ki.unsqueeze(-2)
+                    mv = a.unsqueeze(-1) * (transport @ mv) + r.unsqueeze(-1) * age_zero[None, None, :, None] * vi.unsqueeze(-2)
+                    read_keys = self.clock_readout.float()[None] @ mk
+                    read_values = self.clock_readout.float()[None] @ mv
+                    weights = ((read_keys * qi.unsqueeze(-2)).sum(-1) / d ** 0.5).softmax(-1)
+                    y = (weights.unsqueeze(-1) * read_values).sum(-2)
+                    state = torch.stack((mk, mv), 2)
+                elif kind == "kla":
+                    covariance = a.square() * covariance + noise[:, :, i, :1]
+                    pk = covariance * ki
+                    gain = pk / ((ki * pk).sum(-1, keepdim=True) + noise[:, :, i, 1:])
+                    state = a.unsqueeze(-1) * state
+                    error = vi - torch.einsum("bhd,bhdv->bhv", ki, state)
+                    state = state + gain.unsqueeze(-1) * error.unsqueeze(-2)
+                    covariance = (covariance - gain * pk).clamp_min(self.config.norm_eps)
+                    y = torch.einsum("bhd,bhdv->bhv", qi, state)
+                elif kind == "deltaformer":
+                    qs, ks = qi.softmax(-1), ki.softmax(-1)
+                    state = a.unsqueeze(-1) * state
+                    error = vi - torch.einsum("bhd,bhdv->bhv", ks, state)
+                    state = state + r.unsqueeze(-1) * ks.unsqueeze(-1) * error.unsqueeze(-2)
+                    y = torch.einsum("bhd,bhdv->bhv", qs, state)
+                elif kind == "mlstm":
+                    log_input = second[:, :, i]
+                    log_forget = log_a[:, :, i]
+                    new_stabilizer = torch.maximum(log_forget + stabilizer, log_input)
+                    forget = (log_forget + stabilizer - new_stabilizer).exp()
+                    ingate = (log_input - new_stabilizer).exp()
+                    state = forget.unsqueeze(-1) * state + ingate.unsqueeze(-1) * ki.unsqueeze(-1) * vi.unsqueeze(-2)
+                    normalizer = forget * normalizer + ingate * ki
+                    log_denominator = (normalizer * qi).sum(-1, keepdim=True).abs().clamp_min(self.config.norm_eps).log()
+                    log_denominator = torch.maximum(log_denominator, -new_stabilizer)
+                    y = torch.einsum("bhd,bhdv->bhv", qi, state) * (-log_denominator).exp()
+                    stabilizer = new_stabilizer
+                outputs.append(y)
+        return (torch.stack(outputs, 2) if outputs else v.new_empty(b, h, 0, d)), state
+
+    def _prepare(self, x: Tensor, v0=None, v_aug=None):
+        b, t, _ = x.shape
+        def project(name):
+            z = self._project(getattr(self, name + "_proj"), x)
+            if name in self.convs:
+                z = self.convs[name](z)
+            return z.reshape(b, t, self.n_heads, self.head_dim).transpose(1, 2).float()
+        q, k, v = (project(name) for name in ("q", "k", "v"))
+        if self.tied_kv_conv is not None:
+            def flat(z):
+                return z.transpose(1, 2).reshape(b, t, -1).to(self.k_proj.weight.dtype)
+            k, v = self.tied_kv_conv(flat(k), flat(v))
+            k, v = (z.reshape(b, t, self.n_heads, self.head_dim).transpose(1, 2).float() for z in (k, v))
+        kind = self.mixer_type
+        if kind in {"elu_linear", "elu_norm", "elu_qknorm"}:
+            if kind == "elu_qknorm":
+                temperature = self.log_temperature.float().exp()
+                q, k = (self._rms(z) * temperature for z in (q, k))
+            q, k = F.elu(q) + 1.0, F.elu(k) + 1.0
+        elif kind == "gsa":
+            if self.config.qk_norm:
+                q, k = self._rms(q), self._rms(k)
+        else:
+            q, k = F.normalize(q, dim=-1), F.normalize(k, dim=-1)
+        def value_shape(z):
+            if z.ndim == 3:
+                z = z.reshape(b, t, self.n_heads, self.head_dim).transpose(1, 2)
+            return z.float()
+        if v0 is not None:
+            v = (v + value_shape(v0)) * 0.5
+        if v_aug is not None:
+            v = v + value_shape(v_aug)
+        beta = torch.sigmoid(self._project(self.beta_proj, x).float()).transpose(1, 2).unsqueeze(-1) * self.config.beta_max
+        kind = self.mixer_type
+        if kind in {"retnet", "lightning"}:
+            h = torch.arange(self.n_heads, device=x.device, dtype=torch.float32)
+            log_a = torch.log1p(-torch.pow(2.0, -5.0 - h)).view(1, -1, 1, 1).expand(b, -1, t, 1)
+        elif kind in {"deltanet", "ttt_linear"}:
+            log_a = q.new_zeros(b, self.n_heads, t, 1)
+        else:
+            raw = self._project(self.decay_proj, x).float().reshape(b, t, self.n_heads, -1).transpose(1, 2)
+            log_a = -self.A_log.float().exp()[None, :, None, :] * F.softplus(raw)
+            if kind == "kda":
+                log_a = log_a.clamp_min(self.config.kda_log_decay_floor)
+        j = k
+        if kind == "hgrn2":
+            # The first layer has no floor; higher layers retain longer memory.
+            floor = (self.layer_idx / max(1, self.config.n_layers)) * self.lower_bound.float().sigmoid()
+            decay = floor[None, :, None] + (1.0 - floor[None, :, None]) * log_a.exp()
+            log_a = decay.clamp_min(torch.finfo(torch.float32).tiny).log()
+            j = (1.0 - decay) * k
+        if kind == "gdn2":
+            delta = self._project(self.j_proj, x).float().reshape(b, t, self.n_heads, self.head_dim).transpose(1, 2)
+            # Project the independently learned write vector into the unit ball
+            # centered at the normalized erase key (ellipsoid before whitening).
+            delta = delta / delta.norm(dim=-1, keepdim=True).clamp_min(1.0)
+            j = k + delta
+            beta = beta / self.config.beta_max
+        if kind == "ttt_linear":
+            beta = torch.full_like(beta, self.config.ttt_lr)
+        if self.qkvo_rope is not None:
+            cos, sin = self.qkvo_rope(t, device=x.device, dtype=torch.float32)
+            q, k, v = apply_qkvo_rotary(q, k, v, cos, sin)
+            if kind not in {"gdn2", "hgrn2"}:
+                j = k
+            else:
+                from ..pe import apply_rotary_emb
+                j = apply_rotary_emb(j, cos, sin)
+        return q, k, v, log_a, beta, j
+
+    def _recurrent(self, q, k, v, log_a, beta, j, initial_state=None):
+        b, h, t, d = q.shape
+        state = q.new_zeros(b, h, d, v.shape[-1]) if initial_state is None else initial_state.float()
+        momentum = torch.zeros_like(state)
+        outputs = []
+        delta_rule = self.mixer_type in {"deltanet", "gdn", "kda", "gdn2", "ttt_linear"}
+        for i in range(t):
+            if self.mixer_type == "titans":
+                error = v[:, :, i] - torch.einsum("bhd,bhdv->bhv", k[:, :, i], state)
+                grad = k[:, :, i, :, None] * error[:, :, None, :]
+                momentum = self.config.titans_momentum * momentum + self.config.ttt_lr * grad
+                state = (1.0 - self.config.titans_decay) * state + momentum
+            else:
+                state = log_a[:, :, i].exp().unsqueeze(-1) * state
+                value = v[:, :, i]
+                if delta_rule:
+                    value = beta[:, :, i] * (value - torch.einsum("bhd,bhdv->bhv", k[:, :, i], state))
+                state = state + j[:, :, i, :, None] * value[:, :, None, :]
+            outputs.append(torch.einsum("bhd,bhdv->bhv", q[:, :, i], state))
+        out = torch.stack(outputs, dim=2) if outputs else v.new_empty(b, h, 0, v.shape[-1])
+        return out, state
+
+    def _chunkwise(self, q, k, v, log_a, beta, j, initial_state=None):
+        if self.mixer_type == "titans":
+            # Momentum carries a second matrix state; keep its exact online GD
+            # recurrence rather than silently dropping momentum at chunk edges.
+            return self._recurrent(q, k, v, log_a, beta, j, initial_state)
+        b, h, t, d = q.shape
+        state = q.new_zeros(b, h, d, v.shape[-1]) if initial_state is None else initial_state.float()
+        outputs = []
+        chunk = min(self.config.chunk_size, 32) if self.mixer_type == "kda" else self.config.chunk_size
+        delta_rule = self.mixer_type in {"deltanet", "gdn", "kda", "gdn2", "ttt_linear"}
+        for start in range(0, t, chunk):
+            stop = min(start + chunk, t)
+            qc, kc, vc, jc = (z[:, :, start:stop] for z in (q, k, v, j))
+            bc = beta[:, :, start:stop]
+            prefix = log_a[:, :, start:stop].cumsum(dim=2, dtype=torch.float32)
+            n = stop - start
+            causal = torch.ones(n, n, device=q.device, dtype=torch.bool).tril()
+            # P_i-P_j only occurs for i >= j, hence every exponent is <= 0.
+            diff = prefix.unsqueeze(3) - prefix.unsqueeze(2)
+            weights = diff.masked_fill(~causal[None, None, :, :, None], 0).exp()
+            weights = weights * causal[None, None, :, :, None]
+            propagated = prefix.exp().unsqueeze(-1) * state.unsqueeze(2)
+            if delta_rule:
+                interaction = torch.einsum("bhid,bhijd,bhjd->bhij", kc, weights, jc)
+                lower = (interaction * bc).tril(diagonal=-1)
+                identity = torch.eye(n, device=q.device, dtype=torch.float32)
+                rhs = bc * (vc - torch.einsum("bhid,bhidv->bhiv", kc, propagated))
+                # WY/UT representation: residual writes satisfy (I+L) r = rhs.
+                if q.device.type == "mps":
+                    # Some PyTorch MPS versions lack solve_triangular. Native
+                    # forward substitution preserves autograd and stays on MPS.
+                    rows = []
+                    for row in range(n):
+                        correction = (lower[:, :, row, :row].unsqueeze(-1)
+                                      * torch.stack(rows, dim=2)).sum(dim=2) if rows else 0.0
+                        rows.append(rhs[:, :, row] - correction)
+                    writes = torch.stack(rows, dim=2)
+                else:
+                    writes = torch.linalg.solve_triangular(lower + identity, rhs, upper=False, unitriangular=True)
+            else:
+                writes = vc
+            attention = torch.einsum("bhid,bhijd,bhjd->bhij", qc, weights, jc)
+            outputs.append(torch.einsum("bhid,bhidv->bhiv", qc, propagated) + attention @ writes)
+            terminal_keys = weights[:, :, -1] * jc
+            state = propagated[:, :, -1] + torch.einsum("bhjd,bhjv->bhdv", terminal_keys, writes)
+        return (torch.cat(outputs, dim=2) if outputs else v.new_empty(b, h, 0, v.shape[-1])), state
+
+    def _forward_mode(self, x, mode, *, shared_kv=None, v0=None, v_aug=None):
+        # Autocast must not silently downcast the matrix-state accumulations.
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            prepared = self._prepare(x, v0=v0, v_aug=v_aug)
+            if self.mixer_type in self._SPECIAL:
+                result, state = self._special(x, mode, *prepared)
+            else:
+                result, state = (self._chunkwise if mode == "chunkwise" else self._recurrent)(*prepared)
+        q, k, v, log_a, beta, _ = prepared
+        with torch.no_grad():
+            self.last_telemetry = {
+                "state_norm": _safe_float(state.norm()),
+                "mean_decay_gate": _safe_float(log_a.exp().mean()),
+                "beta_mean": _safe_float(beta.mean()),
+            }
+        if self.qkvo_rope is not None:
+            cos, sin = self.qkvo_rope(x.shape[1], device=x.device, dtype=torch.float32)
+            result = inverse_rotary(result, cos, sin)
+        if self.mixer_type != "elu_linear":
+            result = self.out_norm(result)
+        result = result.transpose(1, 2).reshape(x.shape[0], x.shape[1], self.n_heads * self.head_dim)
+        result = result.to(self.out_proj.weight.dtype)
+        return self.out_proj(result), x.new_zeros(()), {"final_state": state, "v": v.to(x.dtype), "telemetry": self.last_telemetry}
+
+    def forward_recurrent(self, x: Tensor, *, shared_kv=None, v0=None, v_aug=None, exec_mode=None):
+        return self._forward_mode(x, "recurrent", shared_kv=shared_kv, v0=v0, v_aug=v_aug)
+
+    def forward_chunkwise(self, x: Tensor, *, shared_kv=None, v0=None, v_aug=None, exec_mode=None):
+        return self._forward_mode(x, "chunkwise", shared_kv=shared_kv, v0=v0, v_aug=v_aug)
+
+    def forward(self, x: Tensor, *, shared_kv=None, v0=None, v_aug=None, exec_mode: str | None = None) -> tuple[Tensor, Tensor, dict]:
+        mode = exec_mode or self.config.linear_exec_mode
+        if mode not in {"recurrent", "chunkwise"}:
+            raise ValueError(f"Unknown linear execution mode: {mode}")
+        return self._forward_mode(x, mode, shared_kv=shared_kv, v0=v0, v_aug=v_aug)

@@ -1,0 +1,107 @@
+"""Concept coverage and executable contracts for the NextTransformer superset."""
+import builtins
+import importlib
+import json
+from pathlib import Path
+
+import pytest
+import torch
+
+from lmhub.models.config import LMConfig
+from lmhub.models.plugins import build_plugin_model, discover_plugins
+from lmhub.models.registry import PRESETS, get_preset
+from lmhub.protocol.compute import audit_model_cost
+
+ROOT = Path(__file__).resolve().parents[1]
+# Historical method names map to LM Hub's explicit loop and SSSL names.
+CONCEPTS = {
+    'dense': 'dense_sssl', 'ut_act': 'loop_ut_act',
+    'fixed_recursive': 'loop_fixed_recursive', 'huginn': 'loop_huginn',
+    'ouro': 'loop_ouro', 'deeploop': 'loop_deeploop',
+    'circle': 'loop_circle', 'loopformer': 'loop_loopformer',
+    **{name: name for name in (
+        'dense_full', 'dense_gqa', 'mla', 'yoco',
+        'dsa', 'qsa', 'nsa', 'seer', 'moba',
+        'deltanet', 'gla', 'kda', 'retnet', 'elu_linear', 'elu_norm',
+        'elu_qknorm', 'gdn', 'kda_no_ve',
+        'residual_standard', 'hc', 'mhc', 'attnres',
+        'gdn_hybrid', 'gdn_hybrid_swa', 'deltanet_hybrid', 'kda_hybrid',
+        'qsa_hybrid', 'moba_hybrid', 'mla_nope', 'mha_no_ve',
+        'attnres_canon_abcd', 'attnres_full_canon_abcd', 'gated_attention',
+        'gated_attention_headwise', 'inkling_rel', 'msar', 'simplehc', 'xsa',
+        't3_moe_relu2', 't3_hybrid_kda_dsa_moe', 't3_looped_moe',
+    )},
+}
+PLUGINS = (
+    'attnres_canon_abcd', 'attnres_full_canon_abcd', 'gated_attention',
+    'gated_attention_headwise', 'inkling_rel', 'msar', 'simplehc', 'xsa',
+)
+SHAPE = dict(vocab_size=32, seq_len=8, d_model=32, n_heads=2,
+             n_kv_heads=2, head_dim=16, d_ff=48, n_layers=4)
+
+
+def test_49_concepts_have_valid_registered_config_equivalents():
+    assert len(CONCEPTS) == 49
+    paths = list((ROOT / 'configs').rglob('*.json'))
+    by_name = {}
+    for path in paths:
+        config = LMConfig.from_dict(json.loads(path.read_text()))
+        by_name.setdefault(config.name, []).append(config)
+    for concept, name in CONCEPTS.items():
+        assert name in PRESETS, concept
+        assert name in by_name, concept
+        for config in by_name[name]:
+            config.validate()
+            assert config == PRESETS[name], (concept, name)
+    for name in ('t3_moe_relu2', 't3_hybrid_kda_dsa_moe', 't3_looped_moe'):
+        assert (ROOT / 'configs' / 'scaling' / f'{name}.json').is_file()
+
+
+def test_plugin_discovery_does_not_import_implementation(monkeypatch):
+    original_import = builtins.__import__
+
+    def guarded_import(name, *args, **kwargs):
+        assert not name.startswith(('lmhub.methods', 'lmhub_plugin_')), name
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, '__import__', guarded_import)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('Manifest discovery attempted to import executable plugin code')
+    monkeypatch.setattr(importlib, 'import_module', forbidden)
+    monkeypatch.setattr(importlib.util, 'spec_from_file_location', forbidden)
+    discovered = discover_plugins()
+    assert set(PLUGINS) <= discovered.keys()
+
+
+@pytest.mark.parametrize('name', PLUGINS)
+def test_plugin_build_gradients_causal_suffix_and_fake_audit(name):
+    model = build_plugin_model(name, **SHAPE).eval()
+    ids = torch.arange(16).reshape(2, 8)
+    changed = ids.clone()
+    changed[:, 4:] = changed[:, 4:].flip(-1)
+    with torch.no_grad():
+        before = model(ids)['logits']
+        after = model(changed)['logits']
+    assert before.shape == (2, 8, 32)
+    assert torch.isfinite(before).all()
+    torch.testing.assert_close(before[:, :4], after[:, :4], atol=1e-6, rtol=0)
+    model(ids, targets=ids.roll(-1, -1))['loss'].backward()
+    trainable = [(key, p) for key, p in model.named_parameters() if p.requires_grad]
+    assert trainable
+    for key, parameter in trainable:
+        assert parameter.grad is not None, key
+        assert torch.isfinite(parameter.grad).all(), key
+    assert model.token_embedding.weight.grad.abs().sum() > 0
+    audit = audit_model_cost(get_preset(name, **SHAPE))
+    assert audit['zero_real_weight_allocation'] is True
+    assert audit['unknown_ops'] == {}
+    assert audit['forward_flops_per_token'] > 0
+    assert audit['backward_flops_per_token'] > 0
+
+
+def test_all_json_configs_are_free_of_local_user_paths():
+    paths = list((ROOT / 'configs').rglob('*.json'))
+    assert paths
+    for path in paths:
+        assert '/Users/' not in path.read_text(), path.relative_to(ROOT)

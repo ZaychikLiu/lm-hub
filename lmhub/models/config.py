@@ -1,0 +1,386 @@
+"""Canonical 5-axis composable configuration contract for LM Hub.
+
+Every architecture, optimizer, precision, scaling, and systems calculation in
+LM Hub binds to a frozen, canonicalized ``LMConfig`` with a deterministic SHA-256
+fingerprint (inspired by NextTransformer's SCOPED_FIELDS & protocol fingerprinting,
+generalized across all five LLM research axes).
+"""
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, replace
+import hashlib
+import json
+from typing import Any, Literal
+
+FamilyName = Literal[
+    "baseline",
+    "linear",
+    "sparse",
+    "kv_friendly",
+    "hybrid",
+    "residual",
+    "moe",
+    "looped",
+    "memory",
+    "others",
+]
+
+MixerType = Literal[
+    # Dense & KV-friendly attention
+    "mha",
+    "gqa",
+    "mqa",
+    "swa",
+    "mla",
+    "gva",
+    "yoco",
+    "yoco_pp",
+    "fox",
+    "inkling_rel",
+    "wall_attn",
+    "multimax",
+    "lfm2_conv",
+    "hysparse2",
+    # Linear, SSM & Delta-rule family
+    "retnet",
+    "gla",
+    "deltanet",
+    "gdn",
+    "kda",
+    "gdn2",
+    "mamba2",
+    "mamba3",
+    "rwkv7",
+    "hgrn2",
+    "deltaproduct",
+    "path",
+    "mesanet",
+    "log_linear",
+    "elu_linear",
+    "elu_norm",
+    "elu_qknorm",
+    "gsa",
+    # Sparse & adaptive attention
+    "nsa",
+    "moba",
+    "dsa",
+    "qsa",
+    "seer",
+    # Fast-weight / TTT mixers
+    "ttt_linear",
+    "ttt_mlp",
+    "titans",
+    "lact",
+    "fix", "mom", "comba", "rodimus", "ham", "cobs", "entmax_attn",
+    "gau_relu2", "row_l2_attn", "mova", "kv_mirror", "cyfa", "gsa2", "kla",
+    "eda", "lightning", "nha", "csa2", "ksa", "orthros", "maglev", "mlstm",
+]
+
+PEType = Literal["rope", "partial_rope", "yarn", "nope", "fope", "alibi", "grape", "drope", "rope_2d"]
+NormType = Literal["rmsnorm", "zero_centered_rmsnorm", "gated_norm", "dyt", "layernorm", "param_free_rmsnorm", "seednorm", "avnorm"]
+ResidualType = Literal[
+    "prenorm",
+    "postnorm",
+    "deepnorm",
+    "perinorm",
+    "value_residual",
+    "hc",
+    "mhc",
+    "mhc_lite",
+    "go_mhc",
+    "ihc",
+    "simple_hc",
+    "xhc",
+    "attnres",
+    "block_attnres",
+    "moda",
+    "msar",
+    "dual_stream_norm",
+    "ngpt",
+    "post_ln_revival",
+    "unet_skip", "mhar", "lr_attnres", "whitematter", "sandwich", "ddl",
+]
+FFNType = Literal["swiglu", "relu2", "moe", "latent_moe"]
+RouterBalanceType = Literal[
+    "aux_loss",
+    "aux_free",
+    "quantile",
+    "mqb",
+    "hash",
+    "expert_choice",
+    "zero_expert_top_p",
+]
+LoopMode = Literal[
+    "none",
+    "abcabc",
+    "aabbcc",
+    "prc",
+    "ouro",
+    "mor",
+    "deeploop",
+    "shift1_fbt",
+    "ut_act",
+    "loopformer",
+    "circle",
+    "benice",
+    "plt", "discoloop", "foil", "huginn", "fixed_recursive", "fbt_shortcut", "deq",
+]
+MemoryAugType = Literal["none", "engram", "xgram", "memory_attn", "pkm", "ple_stem", "cartridge", "oe"]
+LinearExecMode = Literal["chunkwise", "recurrent"]
+
+
+@dataclass(frozen=True)
+class LMConfig:
+    """Composable configuration covering Axis 1–5 model structure & execution."""
+
+    # Identity
+    name: str = "dense_gqa"
+    family: str = "baseline"
+    description: str = ""
+
+    # Core dimensions
+    vocab_size: int = 256
+    seq_len: int = 128
+    d_model: int = 128
+    n_layers: int = 4
+    n_heads: int = 4
+    n_kv_heads: int = 4
+    head_dim: int = 32
+    d_ff: int = 352  # SwiGLU hidden width (~2.75 * d_model, multiple of 16)
+    tie_embeddings: bool = True
+
+    # Axis 1A: Token Mixer & Hybrid Layout
+    mixer: str = "gqa"
+    layer_mixers: tuple[str, ...] = ()
+    hybrid_global_every: int = 0
+    hybrid_global_mixer: str = "gqa"
+    hybrid_global_pe: str = "nope"
+
+    # Linear / SSM / Delta-Rule specific options
+    linear_exec_mode: str = "chunkwise"  # "chunkwise" or "recurrent"
+    chunk_size: int = 16
+    use_short_conv: bool = True
+    conv_kernel_size: int = 4
+    conv_on_q: bool = False  # Short convolution on keys and values; queries disabled by default
+    conv_on_k: bool = True
+    conv_on_v: bool = True
+    beta_max: float = 1.95  # beta->2 explodes in BF16; 1.95 safe ceiling
+    kda_log_decay_floor: float = -5.0  # Safe-gate floor for C=16 FP32 range
+    deltaproduct_householder: int = 2  # Multi-step Householder product degree (NC1 state tracking)
+    gsa_num_slots: int = 32  # Gated Slot Attention slots
+    replay_ssm: bool = False  # ReplaySSM input-buffer caching mode
+
+    # Sparse & Window Attention options
+    window_size: int = 32
+    sparse_block_size: int = 16
+    sparse_topk: int = 32
+    dsa_indexer_heads: int = 4
+    dsa_indexer_dim: int = 16
+    qsa_pool_size: int = 4  # QSA pooled key compression ratio
+    dsa_share_indexer: bool = False  # IndexCache cross-layer indexer reuse
+
+    # KV-Friendly Attention options
+    kv_lora_rank: int = 32
+    q_lora_rank: int = 64
+    rope_head_dim: int = 16
+    mla_absorb_decode: bool = True
+    mla_qk_norm: bool = False
+    use_value_embed: bool = False  # ResFormer / nanochat / NextTransformer value embeddings
+
+    # Axis 1B: Positional Encoding & Attention Modifiers
+    pe: str = "rope"
+    rope_base: float = 10000.0
+    partial_rope_ratio: float = 0.5
+    yarn_scale: float = 1.0
+    drope_drop_step: int = -1  # >= 0 drops RoPE mid-training (Sakana DroPE)
+    qk_norm: bool = True
+    key_norm_only: bool = False
+    v_norm: bool = False
+    learnable_sink: bool = False  # GPT-OSS Softmax-1 exact LSE-gate equivalence
+    output_gate: str = "none"  # "none" | "headwise" | "elementwise"
+    use_xsa: bool = False  # Exclusive Self-Attention projection removal
+    use_softdelta: bool = False  # Shifted branch-2 differential attention
+    use_diff_attn_v2: bool = False  # Differential Transformer V2
+    canon_abcd: bool = False  # Canon layers A-D causal shortconv taps (Opus Arena / NextTransformer)
+    logit_softcap: float = 0.0  # 0 disables; e.g. 30.0 or 15.0
+
+    # Axis 2A: Residual & Normalization
+    norm: str = "rmsnorm"
+    norm_eps: float = 1e-6
+    residual: str = "prenorm"
+    hc_streams: int = 4  # N streams for HC / mHC / mHC-lite / go-mHC / iHC / SimpleHC / xHC
+    xhc_active_streams: int = 2  # Active streams updated per layer in xHC
+    mhc_sinkhorn_iters: int = 10
+    attnres_blocks: int = 4  # Block-AttnRes block count
+    swiglu_clamp: float = 0.0  # >0 clamps SwiGLU pre-down_proj (GPT-OSS: 7.0)
+
+    # Axis 2B: Channel Mixer & MoE
+    ffn: str = "swiglu"
+    moe_num_experts: int = 8
+    moe_top_k: int = 2
+    moe_num_shared: int = 1
+    moe_expert_dim: int = 128
+    moe_latent_dim: int = 64  # for latent_moe
+    moe_dense_prefix_layers: int = 0
+    moe_balance: str = "aux_free"
+    moe_aux_loss_coef: float = 0.01
+    moe_z_loss_coef: float = 1e-3
+    moe_bias_lr: float = 1e-2
+    moe_routed_scaling_factor: float = 1.0
+    moe_top_p: float = 0.65  # For zero_expert_top_p dynamic routing
+    moe_shared_pool: bool = False  # MoUE cross-layer shared expert pool
+
+    # Axis 2C: Depth Recurrence / Looped Transformer
+    loop_mode: str = "none"
+    loop_repeats: int = 1
+    loop_prelude_layers: int = 1
+    loop_coda_layers: int = 1
+    loop_input_injection: bool = True
+    loop_share_global_kv: bool = False  # Never share SWA KV
+    act_threshold: float = 0.9  # UT-ACT halting mass threshold
+
+    # Axis 2D: External Memory / TTT Augmentation & Head Efficiency
+    memory_aug: str = "none"
+    engram_table_size: int = 2048
+    engram_ngram: int = 2
+    engram_dim: int = 64
+    pkm_num_keys: int = 32  # Product Key Memory sqrt(slots) per sub-key table
+    ttt_lr: float = 0.05
+    ttt_mlp_layer1_lr_scale: float = 1.0  # Setting 0.0 avoids competing updates between two layers
+    titans_momentum: float = 0.9
+    titans_decay: float = 0.05
+    use_cplm_head: bool = False  # Copy-Paste LM head blend
+    use_mtp_heads: int = 0  # Multi-Token Prediction auxiliary heads
+    weight_sparsity_2_4: bool = False  # 2:4 structured weight sparsity mask
+
+    # Axis 3–5: Numerical Precision, Initialization & Backend Dispatch
+    precision_sim: str = "fp32"
+    stochastic_rounding: bool = False
+    mup_enabled: bool = False
+    mup_base_width: int = 128
+    init_std: float = 0.02
+    dropout: float = 0.0
+    backend: str = "reference"  # reference | mps | cuda_flash_attn | cuda_linear_triton | tpu_xla
+
+    # Optional architecture ablations; defaults retain the original execution.
+    conv_tie_kv: bool = False
+    use_dynamic_short_conv: bool = False
+    use_qkvo_rope: bool = False
+    diff_attn_v2_mode: str = "published"
+    use_smear: bool = False
+    use_backout: bool = False
+    zero_init_residual: bool = False
+    use_sps_stream: bool = False
+    attnres_include_embed: bool = True
+    attnres_init_mode: str = "zero"
+    attnres_separate_sublayers: bool = True
+    loop_untie_attnres_queries: bool = False
+    moe_expert_choice_causal: bool = False
+    moe_expert_ffn: str = "swiglu"
+    moe_num_zero_experts: int = 1
+    mom_num_memories: int = 4
+    mom_top_k: int = 2
+    entmax_alpha: float = 1.5
+    ham_surprise_threshold: float = 0.5
+    cartridge_len: int = 8
+    window_pattern: str = "L"
+    use_resid_x0_lambdas: bool = False
+    sparse_detach_indexer: bool = True
+    mla_qk_nope_dim: int = 0
+    mla_v_head_dim: int = 0
+    kv_equal: bool = False
+    kv_mirror: bool = False
+    inkling_d_rel: int = 16
+    inkling_rel_extent: int = 2048
+    inkling_scale_by_sqrt_d: bool = False
+    simplehc_group: int = 4
+    msar_block_size_layers: int = 3
+    residual_combine: str = "mean"
+    huginn_mean: float = 3.0
+    huginn_sigma: float = 0.5
+    huginn_backprop_loops: int = 2
+    ouro_entropy_weight: float = 0.01
+    act_ponder_weight: float = 0.01
+    circle_max_steps: int = 0
+    loopformer_mod_bound: float = 0.5
+
+    def resolved_layer_mixers(self) -> tuple[str, ...]:
+        """Return the concrete mixer type for each transformer layer."""
+        if self.layer_mixers:
+            if len(self.layer_mixers) != self.n_layers:
+                raise ValueError(
+                    f"layer_mixers len {len(self.layer_mixers)} != n_layers {self.n_layers}"
+                )
+            return tuple(self.layer_mixers)
+        if self.hybrid_global_every > 0:
+            mixers: list[str] = []
+            for idx in range(self.n_layers):
+                if (idx + 1) % self.hybrid_global_every == 0:
+                    mixers.append(self.hybrid_global_mixer)
+                else:
+                    mixers.append(self.mixer)
+            return tuple(mixers)
+        return tuple(self.mixer for _ in range(self.n_layers))
+
+    def resolved_layer_pes(self) -> tuple[str, ...]:
+        """Return positional encoding per layer (supports Hybrid global NoPE)."""
+        mixers = self.resolved_layer_mixers()
+        if self.hybrid_global_every > 0:
+            return tuple(
+                self.hybrid_global_pe if (i + 1) % self.hybrid_global_every == 0 else self.pe
+                for i in range(len(mixers))
+            )
+        return tuple(self.pe for _ in mixers)
+
+    def to_dict(self) -> dict[str, Any]:
+        d = asdict(self)
+        d["layer_mixers"] = list(self.layer_mixers)
+        return d
+
+    def canonical_json(self) -> str:
+        return json.dumps(self.to_dict(), sort_keys=True, separators=(",", ":"))
+
+    @property
+    def fingerprint(self) -> str:
+        return hashlib.sha256(self.canonical_json().encode("utf-8")).hexdigest()[:16]
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "LMConfig":
+        d = dict(data)
+        if "layer_mixers" in d and isinstance(d["layer_mixers"], list):
+            d["layer_mixers"] = tuple(d["layer_mixers"])
+        valid = {f.name for f in cls.__dataclass_fields__.values()}
+        unknown = set(d.keys()) - valid
+        if unknown:
+            raise ValueError(f"Unknown LMConfig fields: {sorted(unknown)}")
+        return cls(**d)
+
+    def with_updates(self, **kwargs: Any) -> "LMConfig":
+        return replace(self, **kwargs)
+
+    def validate(self) -> None:
+        if self.d_model % self.n_heads != 0 and self.mixer not in ("mla", "yoco", "yoco_pp"):
+            raise ValueError(f"d_model ({self.d_model}) must be divisible by n_heads ({self.n_heads})")
+        if self.n_heads % self.n_kv_heads != 0:
+            raise ValueError(f"n_heads ({self.n_heads}) must be divisible by n_kv_heads ({self.n_kv_heads})")
+        if self.mixer == "kda" and self.chunk_size > 32:
+            raise ValueError("KDA chunk_size should be <= 32 (16 recommended for FP32 range safety)")
+        if self.beta_max >= 2.0:
+            raise ValueError("beta_max must stay < 2.0 to avoid BF16 Householder reflection blow-up")
+        if self.loop_mode == "prc" and (self.loop_prelude_layers + self.loop_coda_layers) >= self.n_layers:
+            raise ValueError("P-R-C loop requires n_layers > loop_prelude_layers + loop_coda_layers")
+        if self.simplehc_group < 1 or self.msar_block_size_layers < 1:
+            raise ValueError("Residual grouping sizes must be positive")
+        if self.moe_num_zero_experts < 0 or not 0 < self.moe_top_p <= 1:
+            raise ValueError("Invalid zero-expert nucleus routing configuration")
+        if self.huginn_backprop_loops < 0 or self.huginn_mean <= 0 or self.huginn_sigma < 0:
+            raise ValueError("Invalid Huginn recurrence configuration")
+        if self.moe_expert_ffn not in ("swiglu", "relu2"):
+            raise ValueError("moe_expert_ffn must be swiglu or relu2")
+        if self.attnres_init_mode not in ("zero", "prev_focus"):
+            raise ValueError("Unknown attnres_init_mode")
+        if self.residual_combine not in ("mean", "sum"):
+            raise ValueError("residual_combine must be mean or sum")
+        if not 0 < self.act_threshold <= 1:
+            raise ValueError("act_threshold must be in (0, 1]")
+        self.resolved_layer_mixers()

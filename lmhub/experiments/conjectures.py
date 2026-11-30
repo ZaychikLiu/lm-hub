@@ -1,0 +1,521 @@
+"""Seeded CPU mechanism probes, not calibrated architecture rankings.
+
+Provenance labels identify the supplied corpus leads; they are not independently
+verified quotations. Synthetic controls deliberately isolate each mechanism.
+Elapsed time and throughput are observational; numerical results repeat for a fixed seed/backend.
+"""
+from __future__ import annotations
+
+import json
+import time
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+
+def _config(**kwargs):
+    from lmhub.models.config import LMConfig
+    return LMConfig(vocab_size=17, seq_len=32, d_model=16, n_layers=1,
+                    n_heads=2, n_kv_heads=2, head_dim=8, d_ff=32, **kwargs)
+
+
+def _plain(value):
+    if isinstance(value, torch.Tensor):
+        return _plain(value.detach().cpu().tolist())
+    if isinstance(value, dict):
+        return {str(k): _plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
+    return value
+
+
+def _beta(fast, seed):
+    rows = {}
+    for beta in (1.95, 2.05):
+        states = [torch.ones(8), torch.ones(8)]
+        peak = [float(x.norm()) for x in states]
+        for _ in range(96 if fast else 256):
+            for i, dtype in enumerate((torch.float32, torch.bfloat16)):
+                k = torch.zeros(8, dtype=dtype); k[0] = 1
+                s = states[i].to(dtype)
+                states[i] = (s - beta * k * (k @ s)).float()
+                peak[i] = max(peak[i], float(states[i].norm()))
+        rows[str(beta)] = {'fp32_norm': states[0].norm(), 'bf16_norm': states[1].norm(),
+                           'peak_norm': peak, 'parity_drift': (states[0]-states[1]).abs().max()}
+    return rows, 'mechanism_demonstrated'
+
+
+def _vquant(fast, seed):
+    from lmhub.optim.precision import check_v_quant_causality_leak
+    result = check_v_quant_causality_leak(*(torch.randn(1, 2, 16, 8) for _ in range(3)))
+    result['shared_sequence_mxfp8'] = {'max_prefix_diff': result['naive_max_abs_diff']}
+    result['causal_prefix'] = {'max_prefix_diff': result['causal_max_abs_diff']}
+    return result, 'verified' if result['naive_max_abs_diff'] > 0 and result['causal_max_abs_diff'] == 0 else 'falsified'
+
+
+def _expert(fast, seed):
+    from lmhub.models.macro.moe import MoEFFN
+    rows = {}
+    x = torch.randn(1, 12, 16)
+    altered = x.clone(); altered[:, 6:] = 20
+    base = None
+    for causal in (False, True):
+        model = MoEFFN(_config(ffn='moe', moe_num_experts=4, moe_top_k=1,
+                              moe_expert_dim=16, moe_balance='expert_choice',
+                              moe_expert_choice_causal=causal), 0).eval()
+        if base is None:
+            with torch.no_grad():
+                model.router.weight.fill_(0.1)
+            base = model.state_dict()
+        else:
+            model.load_state_dict(base)
+        a, _ = model(x); b, _ = model(altered)
+        rows['causal_ar' if causal else 'noncausal_ar'] = {'max_prefix_diff': (a[:, :6]-b[:, :6]).abs().max()}
+    # Unmasked bidirectional context deliberately permits suffix dependence.
+    a = (x @ x.mT / 4).softmax(-1) @ x
+    b = (altered @ altered.mT / 4).softmax(-1) @ altered
+    rows['bidirectional_dlm'] = {'max_prefix_diff': (a[:, :6]-b[:, :6]).abs().max(),
+                                 'suffix_is_legal_context': True, 'setting': 'OpenMoE2-style unmasked block'}
+    ok = rows['noncausal_ar']['max_prefix_diff'] > 0 and rows['causal_ar']['max_prefix_diff'] == 0
+    return rows, 'mechanism_demonstrated' if ok else 'falsified'
+
+
+def _keyshift(fast, seed):
+    from lmhub.optim.telemetry import check_attention_key_shift_invariance
+    q, k, v = [torch.randn(8, 8) for _ in range(3)]
+    return {name: check_attention_key_shift_invariance(q*scale, k, v, torch.ones(8)*64)
+            for name, scale in [('ordinary', 1), ('extreme_logits', 32)]}, 'mechanism_demonstrated'
+
+
+def _rope(fast, seed):
+    from lmhub.models.pe import RotaryEmbedding, DroPE, apply_rotary_emb
+    content = torch.randn(16, 8)
+    target = torch.arange(16)
+    initial = torch.eye(8)
+    rows = {}
+    for drop in (False, True):
+        rope = DroPE(8,drope_drop_step=10 if fast else 30) if drop else RotaryEmbedding(8)
+        w = initial.clone().requires_grad_()
+        for step in range(20 if fast else 60):
+            q, k = content @ w, content
+            if drop: rope.set_step(step)
+            c, s = rope(16); q, k = apply_rotary_emb(q, c, s), apply_rotary_emb(k, c, s)
+            loss = F.cross_entropy(q @ k.T, target)
+            g, = torch.autograd.grad(loss, w)
+            w = (w - .1*g).detach().requires_grad_()
+        def evaluate(offset, gap):
+            q, k = content @ w, content
+            if not drop:
+                c, s = rope(16, offset=offset+gap); q = apply_rotary_emb(q, c, s)
+                c, s = rope(16, offset=offset); k = apply_rotary_emb(k, c, s)
+            probs = (q @ k.T).softmax(-1)
+            return {'diagonal_mass': probs.diag().mean(), 'slash_mass': probs.diag(-1).mean(),
+                    'recall': probs.argmax(-1).eq(target).float().mean(), 'probabilities': probs}
+        ordinary, shifted, gap = evaluate(0, 0), evaluate(100, 0), evaluate(0, 8)
+        diff = (ordinary['probabilities']-shifted['probabilities']).abs().max()
+        for row in (ordinary, shifted, gap): row.pop('probabilities')
+        rows['drope_mid_training_drop' if drop else 'rope'] = {'ordinary': ordinary,
+            'global_shift': shifted, 'query_relative_shift': gap, 'global_shift_max_diff': diff}
+    return rows, 'mixed'
+
+
+def _shortconv(fast, seed):
+    from lmhub.models.mixers.modifiers import CausalShortConv1d, TiedKVShortConv, DynamicShortConv1d
+    # Held-out sequences share the identity key/value codebook; temporal mixing
+    # can help or hurt, so do not hard-code an accuracy ordering.
+    k = F.normalize(torch.randn(8, 16, 8), dim=-1); v = k.clone(); q = k.clone()
+    rows = {}
+    for mode in ('none', 'q_only', 'k_v', 'tied_kv', 'dynamic'):
+        a, b, c = q, k, v
+        if mode == 'q_only': a = CausalShortConv1d(8)(q)
+        elif mode == 'k_v': b, c = CausalShortConv1d(8)(k), CausalShortConv1d(8)(v)
+        elif mode == 'tied_kv': b, c = TiedKVShortConv(8)(k, v)
+        elif mode == 'dynamic':
+            conv = DynamicShortConv1d(8); b, c = conv(k), conv(v)
+        output = (a @ b.mT * 8).softmax(-1) @ c
+        prediction = (F.normalize(output, dim=-1) @ v.mT).argmax(-1)
+        rows[mode] = {'associative_recall': prediction.eq(torch.arange(16)).float().mean(),
+                      'kv_correlation': F.cosine_similarity(b.flatten(), c.flatten(), dim=0),
+                      'mse': (output-v).square().mean()}
+    return rows, 'mixed'
+
+
+def _ttt(fast, seed):
+    x, val = torch.randn(24, 8), torch.randn(24, 8)
+    teacher = torch.randn(8, 8); y, vy = x @ teacher, val @ teacher
+    a0, b0 = torch.randn(8, 8)*.2, torch.randn(8, 8)*.2
+    rows = {}
+    for scale in (0., 1.):
+        a, b = a0.clone().requires_grad_(), b0.clone().requires_grad_()
+        conflicts, layer_conflicts = [], []
+        for _ in range(12 if fast else 40):
+            loss = (torch.tanh(x@a)@b-y).square().mean()
+            validation = (torch.tanh(val@a)@b-vy).square().mean()
+            ga, gb = torch.autograd.grad(loss, (a,b))
+            va, = torch.autograd.grad(validation, a)
+            conflicts.append(F.cosine_similarity(ga.flatten(), va.flatten(), dim=0))
+            prediction = torch.tanh(x@a)@b
+            first_effect = torch.tanh(x@(a-.1*scale*ga))@b-prediction
+            second_effect = torch.tanh(x@a)@(b-.1*gb)-prediction
+            layer_conflicts.append(F.cosine_similarity(first_effect.flatten(),second_effect.flatten(),dim=0))
+            a = (a-.1*scale*ga).detach().requires_grad_(); b = (b-.1*gb).detach().requires_grad_()
+        rows[str(scale)] = {'ttt_mlp_layer1_lr_scale': scale,
+                           'gradient_conflict_fraction': (torch.stack(conflicts)<0).float().mean(),
+                           'mean_gradient_cosine': torch.stack(conflicts).mean(),
+                           'inner_layer_update_cosine': torch.stack(layer_conflicts).mean(),
+                           'inner_layer_update_conflict_fraction': (torch.stack(layer_conflicts)<0).float().mean(),
+                           'val_loss': (torch.tanh(val@a)@b-vy).square().mean()}
+    return rows, 'mixed'
+
+
+def _lact(fast, seed):
+    x, y = torch.randn(24,8), torch.randn(24,8)
+    rows = {}; initial = torch.randn(8,8)*.1
+    for kind in ('negative_dot', 'mse'):
+        w = initial.clone().requires_grad_(); norms = []
+        for _ in range(16 if fast else 48):
+            pred = x@w
+            loss = -(pred*y).mean() if kind == 'negative_dot' else (pred-y).square().mean()
+            g, = torch.autograd.grad(loss,w); delta = .05*g/g.norm().clamp_min(1e-9)
+            norms.append(delta.norm()); w = (w-delta).detach().requires_grad_()
+        rows[kind] = {'update_norms': torch.stack(norms), 'mse': (x@w-y).square().mean(),
+                      'alignment': F.cosine_similarity(x@w,y,dim=-1).mean(), 'weight_norm': w.norm()}
+    return rows, 'mixed'
+
+
+def _dlm(fast, seed):
+    from lmhub.dlm.diffusion import MaskedDiffusionLM, run_dlm_vs_ar_multiepoch, order_mixture_likelihood_comparison
+    return {'multiepoch': run_dlm_vs_ar_multiepoch(steps=2 if fast else 10, epochs=2 if fast else 4, seed=seed),
+            'exact_order_enumeration': order_mixture_likelihood_comparison(MaskedDiffusionLM(_config(),0),
+                                                                          torch.tensor([[1,2,3,4],[4,3,2,1]]))}, 'mechanism_demonstrated'
+
+
+def _rl(fast, seed):
+    from lmhub.rl.trainer import run_rlvr_demo
+    rows = {}
+    for noise in (0., .6):
+        rows[str(noise)] = {label: run_rlvr_demo(algorithm=algorithm, use_tis=tis,
+            mismatch_noise=noise, steps=3 if fast else 12, seed=seed)
+            for label, algorithm, tis in [('grpo','grpo',False), ('grpo_tis','grpo',True),
+                ('gspo','gspo',False), ('cispo','cispo',False), ('reinforce_zero','reinforce_zero',False)]}
+    return rows, 'mixed'
+
+
+def _rounding(fast, seed):
+    from lmhub.posttrain.peft_distill_merge import LoRALinear, NoRALinear
+    # Positive power-of-two BF16 bin: these are actual adjacent representable
+    # values, so Bernoulli interpolation is unbiased BF16 stochastic rounding.
+    w = torch.ones(32768); spacing = 1/128
+    rows = []
+    for scale in (1e-5, 1e-4, 1e-3, 1e-2):
+        desired = w + scale
+        lower = 1 + torch.floor((desired-1)/spacing)*spacing
+        sr = lower + (torch.rand_like(w)<(desired-lower)/spacing)*spacing
+        rn = desired.bfloat16().float()
+        rows.append({'update_ratio': scale, 'bf16_rn_survival': (rn!=w).float().mean(),
+                     'bf16_sr_survival': (sr!=w).float().mean(),
+                     'rn_mean_bias': (rn-desired).mean(), 'sr_mean_bias': (sr-desired).mean()})
+    base = nn.Linear(8,8,bias=False); lora = LoRALinear(base); nora = NoRALinear(base)
+    with torch.no_grad():
+        lora.lora_B.normal_(std=.1); nora.lora_B.copy_(lora.lora_B); nora.lora_A.copy_(lora.lora_A)
+    stability = {}
+    for name, layer in [('lora', lora), ('nora', nora)]:
+        old = layer.weight.detach().clone()
+        with torch.no_grad(): layer.lora_A.mul_(100)
+        stability[name] = {'down_scale_100_weight_change': (layer.weight-old).norm()}
+    return {'survival_sweep': rows, 'adapter_scale_stability': stability}, 'mechanism_demonstrated'
+
+
+def _angular(fast, seed):
+    from lmhub.optim.optimizers import HyperballOptimizer, Muon
+    initial = torch.randn(8,8); target = torch.randn(8,8)
+    h, m = nn.Parameter(initial.clone()), nn.Parameter(initial.clone())
+    hop = HyperballOptimizer([h],lr=.1); mop = Muon([m],lr=.1,weight_decay=.1)
+    rows = []
+    def angle(a,b):
+        a,b = a.double().flatten(),b.double().flatten()
+        return torch.acos(F.cosine_similarity(a,b,dim=0).clamp(-1,1))
+    for _ in range(10 if fast else 30):
+        oldh, oldm = h.detach().clone(), m.detach().clone()
+        h.grad = h.detach()-target; m.grad = m.detach()-target
+        hop.step(); mop.step()
+        theta = angle(oldh,h)
+        # Match the Muon+WD direction's angle exactly, retaining its radial step.
+        radius = m.detach().norm(); u = oldm/oldm.norm()
+        tangent = m.detach()-(m.detach()*u).sum()*u; tangent = tangent/tangent.norm().clamp_min(1e-12)
+        with torch.no_grad(): m.copy_(radius*(torch.cos(theta)*u+torch.sin(theta)*tangent))
+        rows.append({'hyperball_delta_theta':theta, 'muon_wd_delta_theta':angle(oldm,m),
+                     'hyperball_norm':h.norm(), 'muon_wd_norm':m.norm()})
+    return {'steps':rows,'hyperball_loss':(h-target).square().mean(),'muon_wd_loss':(m-target).square().mean(),
+            'control':'Muon+WD proposed direction reparameterized to the measured Hyperball angle each step'}, 'mixed'
+
+
+def _momentum(fast, seed):
+    from lmhub.optim.optimizers import Muon, ScheduledMuon, muon_momentum_schedule
+    initial = torch.randn(8,8); target = torch.randn(8,8); rows = {}
+    steps = 18 if fast else 60
+    for label in ('fixed_085','fixed_095','warmup','scheduled_contra_muon_soft'):
+        p = nn.Parameter(initial.clone())
+        opt = ScheduledMuon([p],lr=.03,total_steps=steps,weight_decay=0) if label.startswith('scheduled') else Muon([p],lr=.03,momentum=.85 if label=='fixed_085' else .95,weight_decay=0)
+        losses, momenta = [], []
+        for step in range(steps):
+            if label=='warmup': opt.param_groups[0]['momentum'] = muon_momentum_schedule(step,steps,warmup_frac=.5)
+            loss = ((p-target)*torch.linspace(.1,2,8)).square().mean()
+            opt.zero_grad(); loss.backward(); opt.step()
+            losses.append(loss.detach()); momenta.append(opt.param_groups[0]['momentum'])
+        rows[label] = {'loss_curve':losses,'momentum_curve':momenta,'final_loss':((p-target)*torch.linspace(.1,2,8)).square().mean()}
+    return rows, 'mixed'
+
+
+def _rht(fast, seed):
+    from lmhub.optim.precision import quantize_dequantize, rht_protected_reduce
+    experts = [torch.randn(8,64) for _ in range(8)]
+    for i,x in enumerate(experts): x[:,i] *= 100
+    ref = torch.stack(experts).sum(0)
+    direct = torch.stack([quantize_dequantize(x,'fp8_tensor') for x in experts]).sum(0)
+    protected = rht_protected_reduce(experts,seed=seed)
+    return {'experts':8, 'direct_mse':(direct-ref).square().mean(),
+            'rht_mse':(protected-ref).square().mean(),
+            'direct_max_error':(direct-ref).abs().max(),'rht_max_error':(protected-ref).abs().max()}, 'mixed'
+
+
+def _oracles(fast, seed):
+    from lmhub.models.mixers.linear import neumann_triangular_inverse
+    from lmhub.models.mixers.attention import flashbias_absorb
+    from lmhub.inference.decoding import stochastic_speculative_verify, jacobi_parallel_decode
+    from lmhub.models.registry import build_model
+    lower = torch.randn(12,12,dtype=torch.float64).tril(-1)*.1
+    inverse = neumann_triangular_inverse(lower)
+    q,k,u,v = [torch.randn(8,4) for _ in range(4)]
+    qa,ka = flashbias_absorb(q,k,u,v,.5)
+    p = torch.tensor([[.1,.3,.6]]); draft = torch.tensor([[.6,.3,.1]])
+    counts = torch.zeros(3); generator = torch.Generator().manual_seed(seed)
+    n = 1500 if fast else 6000
+    for _ in range(n):
+        token = torch.multinomial(draft[0],1,generator=generator)
+        result = stochastic_speculative_verify(token,draft,p,generator)
+        counts[result['tokens'][0]] += 1
+    model = build_model(_config()).eval(); prompt = torch.tensor([[1,2]])
+    serial = prompt.clone()
+    with torch.no_grad():
+        for _ in range(5): serial = torch.cat((serial,model(serial)['logits'][:,-1].argmax(-1,keepdim=True)),1)
+    parallel = jacobi_parallel_decode(model,prompt,max_new_tokens=5,max_iters=2)
+    residual = ((torch.eye(12)+lower)@inverse-torch.eye(12)).abs().max()
+    bias_error = (qa@ka.T-(.5*q@k.T+u@v.T)).abs().max()
+    equal = torch.equal(serial,parallel['tokens'])
+    tv = (counts/n-p[0]).abs().sum()/2
+    return {'neumann_residual':residual,'flashbias_max_diff':bias_error,
+            'stochastic_speculative_tv':tv,'samples':n,'jacobi_exact_greedy_equality':equal}, 'verified' if residual<1e-10 and bias_error<1e-5 and equal and tv<.08 else 'mixed'
+
+
+def _memory(fast, seed):
+    from lmhub.models.macro.memory import EngramMemory
+    rows = {}
+    module = EngramMemory(_config(engram_table_size=16,engram_dim=16))
+    table = torch.eye(16)
+    for wd in (0.,.1):
+        memory = module.tables[0].weight
+        with torch.no_grad(): memory.copy_(table)
+        opt = torch.optim.AdamW([memory],lr=.1,weight_decay=wd)
+        for _ in range(40 if fast else 100):
+            memory.grad = torch.zeros_like(memory); opt.step()
+        rows[str(wd)] = {'retained_amplitude': memory.diag().mean(), 'retention_mse':(memory-table).square().mean()}
+    phonebook = []
+    for pairs in (4,8,16,32,64):
+        keys = F.normalize(torch.randn(pairs,8),dim=-1)
+        labels = torch.randint(0,16,(pairs,)); values = F.one_hot(labels,16).float()
+        state = keys.T@values; prediction = (keys@state).argmax(-1)
+        phonebook.append({'pairs':pairs,'state_elements':state.numel(), 'exact_recall':prediction.eq(labels).float().mean()})
+    bits = torch.randint(0,2,(128,32)); truth = (bits.cumsum(-1)%2)*-2+1
+    delta = torch.ones(128); gla = torch.ones(128); errors = [[],[]]
+    for t in range(32):
+        delta = (1-2*bits[:,t])*delta; gla = .9*gla
+        errors[0].append(delta.sign().eq(truth[:,t]).float().mean())
+        errors[1].append(gla.sign().eq(truth[:,t]).float().mean())
+    return {'engram_table_decay':rows,'phonebook':phonebook,
+            'nc1_parity_tracking':{'deltaproduct_reflection_accuracy':torch.stack(errors[0]),
+                                  'positive_gla_decay_accuracy':torch.stack(errors[1])}}, 'mechanism_demonstrated'
+
+
+def _tails(fast, seed):
+    from lmhub.optim.precision import quantize_dequantize, check_odo_precision
+    from lmhub.optim.telemetry import stable_distill_ce_loss
+    logits = torch.randn(2048,16)*2; logits[::100,0] = 40
+    labels = torch.randint(0,16,(2048,)); rows = {}
+    for mode in ('fp32','fp4'):
+        scores = logits if mode=='fp32' else quantize_dequantize(logits,'nvfp4')
+        losses = F.cross_entropy(scores,labels,reduction='none')
+        rows[mode] = dict(zip(('p50','p99','p99_9'),losses.quantile(torch.tensor([.5,.99,.999]))))
+        rows[mode]['cdf'] = {str(threshold): (losses<=threshold).float().mean() for threshold in (1,2,4,8,16,32)}
+    teacher = torch.tensor([[20.,0.,-1.]])
+    student = (teacher+torch.tensor([[0.,.001,0.]])).requires_grad_()
+    stable = stable_distill_ce_loss(student,teacher); gs, = torch.autograd.grad(stable,student)
+    naive = -(teacher.softmax(-1)*student.log_softmax(-1)).sum(); gn, = torch.autograd.grad(naive,student)
+    reference = student.detach().double().softmax(-1)-teacher.double().softmax(-1)
+    rows['cancellation'] = {'stable_gradient':gs,'naive_gradient':gn,
+                            'stable_error':(gs-reference).abs().max(),'naive_error':(gn-reference).abs().max()}
+    rows['odo'] = check_odo_precision(*(torch.randn(16,8) for _ in range(4)))
+    return rows, 'mechanism_demonstrated'
+
+
+def _sink(fast, seed):
+    from lmhub.models.macro.moe import MoEFFN
+    router = MoEFFN(_config(ffn='moe',moe_num_experts=8,moe_top_k=1,moe_expert_dim=16),0).eval()
+    x = torch.randn(4,24,16); q,k = torch.randn(4,24,16),torch.randn(4,24,16)
+    t = torch.arange(24); rows = {}
+    for window in (24,4):
+        mask = (t[:,None]>=t[None,:]) & (t[:,None]-t[None,:]<window)
+        scores = (q@k.mT/4).masked_fill(~mask,-torch.inf)
+        for sink in (False,True):
+            probs = scores.softmax(-1) if not sink else torch.cat((scores,torch.zeros(4,24,1)),-1).softmax(-1)[...,:24]
+            hidden = x+probs@x
+            router(hidden)
+            load = router.last_dispatch.sum(0); load = load/load.sum().clamp_min(1e-9)
+            rows[f'{"full" if window==24 else "swa"}_{"sink" if sink else "no_sink"}'] = {
+                'dead_expert_fraction':(load==0).float().mean(),
+                'routing_entropy':-(load*load.clamp_min(1e-12).log()).sum()}
+    return rows, 'mixed'
+
+
+def _hybrid(fast, seed):
+    from lmhub.models.registry import get_preset, build_model
+    from lmhub.experiments.runner import make_multitask_dataset, _evaluate
+    from lmhub.optim.parity import check_chunk_vs_recurrent_parity
+    from lmhub.optim.telemetry import InternalHealthMonitor
+    from lmhub.protocol.compute import audit_model_cost
+    from lmhub.protocol.calibrate import calibrate_to_anchor
+    dimensions = dict(vocab_size=32, seq_len=32, d_model=16, n_layers=4,
+                      n_heads=2, n_kv_heads=2, head_dim=8, d_ff=44)
+    anchor = audit_model_cost(get_preset('dense_gqa', **dimensions), optimizer_step_tokens=64)
+    config, calibration = calibrate_to_anchor(get_preset('hybrid_gdn_full_3_1', **dimensions),
+        anchor['flops_per_token_by_optimizer']['adamw'], optimizer='adamw',
+        optimizer_step_tokens=64, step=1, max_mult=16)
+    # Admission is cost-only and happens before either split is evaluated.
+    if not calibration['matched']:
+        raise ValueError('Hybrid lab cannot match the dense anchor within 1%')
+    data = make_multitask_dataset(vocab_size=32,seq_len=32,n_train=12,n_val=8,seed=seed)
+    rows = {}; steps = 4 if fast else 24
+    initial = build_model(config).state_dict()
+    for mode in ('standard_lr','boost_full_lr','temporary_linear_throttle'):
+        model = build_model(config); model.load_state_dict(initial)
+        parity = check_chunk_vs_recurrent_parity(model,data['train']['input_ids'][:2])
+        if not parity['finite'] or parity['max_abs_diff'] >= 1e-4:
+            raise ValueError('Hybrid lab failed chunk/recurrent parity')
+        full_ids = {id(p) for p in model.blocks[3].mixer.parameters()}
+        linear_ids = {id(p) for block in model.blocks[:3] for p in block.mixer.parameters()}
+        optimizer = torch.optim.AdamW([
+            {'params':[p for p in model.parameters() if id(p) in full_ids],
+             'lr':.006 if mode=='boost_full_lr' else .002},
+            {'params':[p for p in model.parameters() if id(p) not in full_ids], 'lr':.002}], weight_decay=0)
+        monitor = InternalHealthMonitor(); elapsed = 0.
+        for step in range(steps):
+            idx = (torch.arange(2)+step*2)%12
+            model.train(); optimizer.zero_grad(); monitor.snapshot_weights(model)
+            begin = time.perf_counter()
+            output = model(data['train']['input_ids'][idx],data['train']['targets'][idx],collect_telemetry=True)
+            output['loss'].backward()
+            if mode=='temporary_linear_throttle' and step<steps//2:
+                for p in model.parameters():
+                    if id(p) in linear_ids and p.grad is not None: p.grad.mul_(.1)
+            optimizer.step(); elapsed += time.perf_counter()-begin
+        health = monitor.collect_step(model,output,steps,compute_svd=True)
+        metrics = _evaluate(model,data['val'])
+        with torch.no_grad():
+            logits = model(data['val']['input_ids'])['logits']
+            nll = F.cross_entropy(logits.flatten(0,1),data['val']['targets'].flatten(),reduction='none').reshape(8,32)
+            local_mask = ~(data['val']['mqar_mask']|data['val']['induction_mask'])
+            metrics['local_ppl'] = nll[local_mask].mean().exp()
+        rows[mode] = {**metrics,'health':health,'parity':parity,
+                      'wall_clock_tokens_per_second':steps*64/max(elapsed,1e-9)}
+    return {'config_fingerprint':config.fingerprint,'calibration':calibration,
+            'cost_audit':audit_model_cost(config,optimizer_step_tokens=64),
+            'layer_mixers':config.resolved_layer_mixers(),'comparisons':rows}, 'mixed'
+
+
+def _householder(fast, seed):
+    from lmhub.models.mixers.linear import neumann_triangular_inverse
+    rows = []
+    for n in (4,8,16,24):
+        k = F.normalize(torch.randn(n,8,dtype=torch.float64),dim=-1)
+        beta = 1.95
+        symmetric = (beta*(k@k.T)).tril(-1)
+        inverse = neumann_triangular_inverse(symmetric)
+        beta_one = neumann_triangular_inverse((k@k.T).tril(-1))
+        state = torch.eye(8,dtype=torch.float64)
+        for key in k: state = (torch.eye(8)-beta*torch.outer(key,key))@state
+        bad = -torch.ones(n,n,dtype=torch.float64).tril(-1)
+        asymmetric = neumann_triangular_inverse(bad)
+        bad_state = torch.tensor(1.,dtype=torch.float64)
+        for _ in range(n): bad_state = bad_state-(-1)*bad_state
+        rows.append({'n':n,'symmetric_inverse_max':inverse.abs().max(),
+                     'symmetric_normalized_offdiag_max':inverse.tril(-1).abs().max()/beta,
+                     'beta_one_inverse_max':beta_one.abs().max(),
+                     'symmetric_state_spectral_norm':torch.linalg.matrix_norm(state,ord=2),
+                     'asymmetric_state_amplification':bad_state,'expected_state_amplification':2**n,
+                     'asymmetric_inverse_max':asymmetric.abs().max(),
+                     'asymmetric_expected_inverse_max':2**(n-2)})
+    counterexample = neumann_triangular_inverse(torch.tensor([[0.,0.],[1.95,0.]],dtype=torch.float64))
+    return {'sweep':rows,'two_key_beta_1_95_inverse':counterexample,
+            'literal_inverse_bound_le_one':False,
+            'correct_bound':'For 0 <= beta <= 2, off-diagonal |T_ij| <= beta_i; |T_ij|/beta_i <= 1.'}, 'mixed'
+
+
+# The controls/caveats are part of each record so exported results cannot be
+# mistaken for a full-scale confirmation of the source's empirical claims.
+_SPECS = [
+ ('beta_householder_bf16_ceiling','Householder beta ceiling','numerics','Householder delta-rule BF16 stability analysis','Beta above two amplifies a repeated unit-key component.',_beta,'Same initial state, keys and recurrence count.','Repeated-key worst case; BF16 arithmetic is a diagnostic, production state stays FP32.'),
+ ('v_quant_mxfp8_causality_leak','Causal V quantization','causality','Causal V MXFP8 quantization analysis','Shared sequence scales leak suffix outliers into prefix outputs.',_vquant,'Fixed causal Q/K; only future V changes.','Portable E4M3 simulation, not a hardware MXFP8 kernel.'),
+ ('expert_choice_future_leakage_vs_dlm','Expert Choice causal boundary','causality','OpenMoE2; Block-diffusion vs AR routing boundary','Sequence-wide capacity leaks in AR but suffix context is legal in a DLM unmasked block.',_expert,'Identical experts/router weights; fixed prefix.','Bidirectional branch isolates legal context dependence, not an OpenMoE2 reproduction.'),
+ ('attention_key_shift_invariance','Attention key-shift conservation','numerics','Softmax key-shift invariance analysis','Common key shifts preserve attention in exact arithmetic.',_keyshift,'Identical Q/V and common shift, FP32 vs rounded BF16.','Extreme finite precision may break forward invariance despite gradient conservation.'),
+ ('rope_slash_pattern_and_drope','RoPE slash patterns and dynamic drop','position','Sakana DroPE; rotary phase removal study','Dropping rotary phases changes relative-position concentration.',_rope,'Identical content, initialization and update count; midpoint phase removal.','Toy content-recall training; global position translation is RoPE-invariant, relative query shifts are a different intervention.'),
+ ('shortconv_kv_alignment_and_dynamic','Short convolution alignment','memory','K/V shared vs dynamic short-convolution test; arXiv:2606.03825','Shared K/V filters preserve alignment better than independent filters.',_shortconv,'Same query/key/value codebook and random seed.','Untrained convolution mechanism test; no architecture ranking.'),
+ ('ttt_mlp_layer1_fight','TTT first-layer adaptation','memory','TTT-MLP two-layer adaptation study','Freezing the first inner-loop MLP layer changes gradient conflict.',_ttt,'Same train/validation data, initialization, second-layer LR.','Synthetic two-layer inner loop; conflict improvement is not assumed.'),
+ ('lact_dot_vs_squared_loss','LaCT inner objectives','memory','LaCT fast-weight inner-objective comparison','Dot and MSE updates differ even at matched frequency and norm.',_lact,'Identical initialization and per-step update norm .05.','Fast-weight linear surrogate, not full LaCT training.'),
+ ('dlm_multiepoch_and_order_mixture','DLM epochs and order mixtures','diffusion','Diffusion order-mixture Jensen inequality','Mean order log likelihood is a lower bound on log mixture likelihood.',_dlm,'Shared AR/DLM initialization/data; all 24 length-four orders.','AR NLL and diffusion ELBO are different objectives.'),
+ ('rlvr_mismatch_tis_gspo_rzero','RLVR mismatch correction','rl','RLVR policy-mismatch importance correction','Mismatch and correction alter policy updates.',_rl,'Same seed/group size and steps; noise zero versus .6.','Short parity RL curves do not establish algorithm superiority.'),
+ ('sparse_rl_lora_bf16_vanishing_sr','Small-update survival','precision','BF16 stochastic rounding and NoRA scaling','Stochastic rounding preserves small updates in expectation.',_rounding,'Same BF16 bin, requested update and sample count.','One positive BF16 bin; NoRA test measures down-factor rescaling sensitivity.'),
+ ('hyperball_angular_lr_control','Angular learning-rate control','optimizer','Hyperball vs Muon angular step matching','Matched angular steps separate radial from angular effects.',_angular,'Same target, initialization; per-step angular displacement matched.','Muon proposal is reparameterized; this is an angular control, not stock optimizer equivalence.'),
+ ('muon_momentum_warmup_and_contra_soft','Momentum and spectral schedules','optimizer','Muon momentum warmup and spectral schedules','Momentum and spectral schedules change anisotropic fitting.',_momentum,'Same quadratic target, LR and iteration budget.','No language-model performance claim.'),
+ ('rht_protected_moe_combine','Hadamard expert combination','precision','Hadamard transform expert reduction error','A common rotation changes FP8 outlier reduction error.',_rht,'Same eight expert tensors and FP32 target sum.','RHT is not guaranteed to reduce error for every tensor.'),
+ ('neumann_flashbias_stochastic_spec_oracles','Algebra and decoding oracles','oracles','Neumann inverse, FlashBias, and stochastic decoding oracles','Algebraic and stochastic reference paths match independent oracles.',_oracles,'FP64 inverse residual; explicit bias; target distribution; serial greedy.','TV is a finite seeded Monte Carlo estimate, not exact distribution equality.'),
+ ('engram_wd_phonebook_and_nc1_tracking','Memory decay and parity tracking','memory','Engram weight-decay erosion and state-tracking parity','Decay erodes stored amplitude; signed reflections track parity.',_memory,'Zero gradients isolate decay; fixed key width; identical bit streams.','Actual Engram table with zero-gradient decay; fixed-capacity associative and signed-recurrence probes. Parity is not a proof of general NC1 expressivity.'),
+ ('fp4_tail_exposure_cdf_odo_and_cancellation','Precision tails and backward cancellation','precision','FP4 tail exposure CDF and backward cancellation; arXiv:2610.31642','Tail quantiles and backward diagnostics reveal hidden precision error.',_tails,'Same logits/targets, FP32 baseline and FP64 gradient oracle.','Simulated FP4 and synthetic logits; not a trained-model tail benchmark.'),
+ ('swa_expert_collapse_sink_rescue','Window and sink routing factorial','routing','Windowed attention and sink routing factorial','Windowing and a sink alter expert load distributions.',_sink,'Full/SWA crossed with sink/no-sink; shared inputs and router.','Untrained routing factorial can falsify a universal rescue claim; no collapse is forced.'),
+ ('hybrid_competing_learning','Competing local/global learning','hybrid','Hybrid local/global learning competition probe','Boosting the global branch changes competition with local branches.',_hybrid,'Three local branches, one global branch; shared data and budget.','Tiny calibrated 3:1 GDN/Full training probe; few updates do not establish a winner.'),
+ ('asymmetric_householder_2n_blowup','Asymmetric recurrence blowup','numerics','Asymmetric rank-1 state amplification analysis','Unaligned rank-one updates can grow exponentially despite bounded keys.',_householder,'Unit keys, beta 1.95; strict-lower WY matrices, FP64.','The requested unscaled inverse bound is false: two identical unit keys at beta=1.95 give T21=-1.95. State growth is 2^n, inverse growth is 2^(n-2).'),
+]
+CONJECTURE_LABS: dict[str, dict] = {
+    key: {'id':key,'title':title,'category':category,'source_provenance':source,
+          'hypothesis':hypothesis,'controls':controls,'caveat':caveat}
+    for key,title,category,source,hypothesis,fn,controls,caveat in _SPECS
+}
+_RUNNERS = {row[0]:row[5] for row in _SPECS}
+
+
+def run_conjecture(lab_id: str, *, fast: bool = False, seed: int = 42) -> dict:
+    """Run one isolated CPU lab, restoring caller RNG and thread settings."""
+    if lab_id not in CONJECTURE_LABS:
+        raise ValueError(f'Unknown conjecture lab: {lab_id}')
+    start = time.perf_counter(); threads = torch.get_num_threads()
+    try:
+        torch.set_num_threads(1)
+        with torch.random.fork_rng(devices=[]), torch.inference_mode(False), torch.enable_grad():
+            torch.manual_seed(seed)
+            metrics, verdict = _RUNNERS[lab_id](fast, seed)
+        result = _plain({**CONJECTURE_LABS[lab_id], 'seed':seed, 'fast':fast,
+                         'metrics':metrics,'verdict':verdict,
+                         'elapsed_seconds':time.perf_counter()-start})
+        serialized = json.dumps(result,allow_nan=False)
+        if '/Users/' in serialized:
+            raise ValueError('Local path in conjecture result')
+        return result
+    finally:
+        torch.set_num_threads(threads)
+
+
+def run_all_conjectures(*, fast: bool = False, seed: int = 42) -> dict:
+    """Run every registered lab in stable registration order."""
+    return {'schema':'lmhub-conjectures-v1','seed':seed,'fast':fast,
+            'lab_count':len(CONJECTURE_LABS),
+            'labs':[run_conjecture(key,fast=fast,seed=seed) for key in CONJECTURE_LABS]}

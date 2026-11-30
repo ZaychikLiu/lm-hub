@@ -1,0 +1,58 @@
+"""Per-device peak hardware specifications for roofline and memory analysis."""
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class HardwareSpec:
+    id: str
+    name: str
+    vendor: str
+    memory_gb: float
+    hbm_bw_tb_s: float
+    bf16_tflops: float
+    fp8_tflops: float = 0.0
+    fp4_tflops: float = 0.0
+    interconnect_bw_gb_s: float = 0.0
+    interconnect_type: str = "unspecified"
+    tdp_w: float = 0.0
+    notes: str = ""
+
+    @property
+    def ridge_bf16(self) -> float:
+        return self.bf16_tflops / self.hbm_bw_tb_s
+
+    @property
+    def ridge_fp8(self) -> float:
+        return self.fp8_tflops / self.hbm_bw_tb_s
+
+    @property
+    def ridge_fp4(self) -> float:
+        return self.fp4_tflops / self.hbm_bw_tb_s
+
+
+HARDWARE_CATALOG: dict[str, HardwareSpec] = {
+    h.id: h for h in (
+        HardwareSpec("a100_80gb", "A100 80GB", "NVIDIA", 80, 2.04, 312,
+                     interconnect_bw_gb_s=600, interconnect_type="NVLink"),
+        HardwareSpec("h100_sxm", "H100 SXM", "NVIDIA", 80, 3.35, 989, 1979,
+                     interconnect_bw_gb_s=900, interconnect_type="NVLink"),
+        HardwareSpec("h200_sxm", "H200 SXM", "NVIDIA", 141, 4.80, 989, 1979,
+                     interconnect_bw_gb_s=900, interconnect_type="NVLink"),
+        HardwareSpec("h20_96gb", "H20 96GB", "NVIDIA", 96, 4.00, 148, 296,
+                     interconnect_bw_gb_s=900, interconnect_type="NVLink"),
+        HardwareSpec("b200_sxm", "B200 SXM", "NVIDIA", 192, 8.00, 2250, 4500, 9000,
+                     1800, "NVLink"),
+        HardwareSpec("gb200_nvl72", "GB200 NVL72 (per GPU)", "NVIDIA", 192, 8, 2500,
+                     5000, 10000, 1800, "NVLS"),
+        HardwareSpec("gb300_nvl144", "GB300 NVL144 (per GPU)", "NVIDIA", 288, 8, 2500,
+                     5000, 15000, 1800, "NVLS"),
+        HardwareSpec("rtx_5090", "RTX 5090", "NVIDIA", 32, 1.79, 209, 419, 838,
+                     128, "PCIe5", notes="GDDR7; BF16 field uses supplied FP16 peak."),
+        HardwareSpec("apple_m4_max", "Apple M4 Max", "Apple", 128, .546, 45,
+                     interconnect_type="Unified SoC",
+                     notes="Unified memory; BF16 field uses FP16 peak; shared with OS."),
+        HardwareSpec("apple_m3_ultra", "Apple M3 Ultra", "Apple", 512, .819, 54,
+                     interconnect_type="Unified SoC",
+                     notes="Unified memory; BF16 field uses FP16 peak; shared with OS."),
+    )
+}

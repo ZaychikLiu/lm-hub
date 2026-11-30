@@ -1,0 +1,249 @@
+"""Portable dense-reference implementations of sparse token routing.
+
+Masks express the sparse algorithms explicitly; these reference paths do not
+claim sparse-kernel speedups and intentionally work on CPU, MPS and CUDA.
+"""
+from __future__ import annotations
+
+import math
+
+import torch
+from torch import Tensor, nn
+import torch.nn.functional as F
+
+from ..config import LMConfig
+from ..norms import RMSNorm
+from ..pe import RotaryEmbedding, RoPE2D, apply_rotary_emb, build_alibi_bias
+from .modifiers import CausalShortConv1d, OutputGate, _safe_float
+
+
+def _fp32_matmul(a: Tensor, b: Tensor) -> Tensor:
+    with torch.autocast(device_type=a.device.type, enabled=False):
+        return a.float() @ b.float()
+
+
+def _masked_probs(scores: Tensor, mask: Tensor) -> Tensor:
+    """All-masked rows are exactly zero, including their gradients."""
+    probs = scores.masked_fill(~mask, -torch.finfo(scores.dtype).max).softmax(-1)
+    probs = probs * mask.to(probs.dtype)
+    return probs / probs.sum(-1, keepdim=True).clamp_min(1e-20)
+
+
+class SparseAttentionMixer(nn.Module):
+    def __init__(self, config: LMConfig, layer_idx: int, mixer_type: str, pe_type: str):
+        super().__init__()
+        if mixer_type not in {"nsa", "moba", "dsa", "qsa", "seer", "cobs"}:
+            raise ValueError(f"Unknown sparse mixer: {mixer_type}")
+        if config.sparse_block_size < 1 or config.sparse_topk < 1:
+            raise ValueError("Sparse block size and top-k must be positive")
+        if config.qsa_pool_size < 1:
+            raise ValueError("QSA pool size must be positive")
+        self.config, self.layer_idx = config, layer_idx
+        self.block_size = config.qsa_pool_size if mixer_type == "qsa" else config.sparse_block_size
+        self.mixer_type, self.pe_type = mixer_type, pe_type
+        self.n_heads, self.head_dim = config.n_heads, config.head_dim
+        width = self.n_heads * self.head_dim
+        self.q_proj = nn.Linear(config.d_model, width, bias=False)
+        self.k_proj = nn.Linear(config.d_model, width, bias=False)
+        self.v_proj = nn.Linear(config.d_model, width, bias=False)
+        self.out_proj = nn.Linear(width, config.d_model, bias=False)
+        self.q_norm = RMSNorm(self.head_dim, config.norm_eps) if config.qk_norm and not config.key_norm_only else nn.Identity()
+        self.k_norm = RMSNorm(self.head_dim, config.norm_eps) if config.qk_norm or config.key_norm_only else nn.Identity()
+        self.v_norm = RMSNorm(self.head_dim, config.norm_eps) if config.v_norm else nn.Identity()
+        self.k_conv = CausalShortConv1d(width, config.conv_kernel_size) if mixer_type == "moba" else nn.Identity()
+        self.output_gate = OutputGate(config.d_model, self.n_heads, self.head_dim, config.output_gate)
+        self.rope = None
+        if pe_type in {"rope", "partial_rope", "yarn", "fope"}:
+            self.rope = RotaryEmbedding(self.head_dim, base=config.rope_base,
+                yarn_scale=config.yarn_scale if pe_type == "yarn" else 1.0,
+                partial_ratio=config.partial_rope_ratio if pe_type == "partial_rope" else 1.0,
+                fope=pe_type == "fope")
+        if pe_type == "rope_2d":
+            self.rope = RoPE2D(self.head_dim, base=config.rope_base, grid_width=max(1, config.window_size))
+        if mixer_type == "nsa":
+            self.branch_gate = nn.Linear(config.d_model, self.n_heads * 3)
+        if mixer_type == "seer":
+            self.seer_q = nn.Linear(config.d_model, width, bias=False)
+            self.seer_k = nn.Linear(config.d_model, width, bias=False)
+        if mixer_type == "dsa":
+            index_width = config.dsa_indexer_heads * config.dsa_indexer_dim
+            self.index_q = nn.Linear(config.d_model, index_width, bias=False)
+            self.index_k = nn.Linear(config.d_model, config.dsa_indexer_dim, bias=False)
+            self.index_weights = nn.Linear(config.d_model, config.dsa_indexer_heads)
+        # LMConfig has no dedicated DSA loss field; expose the coefficient for
+        # callers to set to zero when indexer distillation is unwanted.
+        self.indexer_aux_loss_coef = float(getattr(config, "dsa_aux_loss_coef", 0.01))
+        self.value_residual_logit = nn.Parameter(torch.zeros(()))
+        self.last_telemetry: dict[str, float] = {}
+
+    def _heads(self, x: Tensor) -> Tensor:
+        return x.view(x.shape[0], x.shape[1], self.n_heads, self.head_dim).transpose(1, 2)
+
+    def _value_input(self, value: Tensor, target: Tensor) -> Tensor:
+        if value.ndim == 3:
+            value = self._heads(value)
+        if value.shape != target.shape:
+            raise ValueError("Value augmentation/residual must match projected values")
+        return value
+
+    def _block_data(self, k: Tensor, v: Tensor):
+        """Block means; partial blocks are never visible as compressed history."""
+        length, block = k.shape[-2], self.block_size
+        count = (length + block - 1) // block
+        pad = count * block - length
+        def pool(z):
+            z = F.pad(z, (0, 0, 0, pad))
+            z = z.reshape(*z.shape[:-2], count, block, z.shape[-1]).sum(-2)
+            sizes = (length - torch.arange(count, device=k.device) * block).clamp(min=1, max=block)
+            return z / sizes.to(z.dtype)[None, None, :, None]
+        return pool(k), pool(v)
+
+    def _block_mask(self, q: Tensor, block_k: Tensor, length: int):
+        block = self.block_size
+        pos = torch.arange(length, device=q.device)
+        block_ids = torch.arange(block_k.shape[-2], device=q.device)
+        completed = (block_ids[None, :] + 1) * block - 1 <= pos[:, None]
+        routing = _fp32_matmul(q, block_k.transpose(-1, -2)) / math.sqrt(self.head_dim)
+        routing = routing.masked_fill(~completed, -torch.finfo(routing.dtype).max)
+        selected = routing.topk(min(self.config.sparse_topk, block_k.shape[-2]), dim=-1).indices
+        chosen = torch.zeros_like(routing, dtype=torch.bool).scatter(-1, selected, True)
+        chosen = chosen & completed
+        token_mask = chosen.index_select(-1, pos // block)
+        # The unfinished current block uses only its causal token prefix. Its
+        # full mean must never route an earlier query (that would leak future).
+        token_mask = token_mask | ((pos[:, None] // block) == (pos[None, :] // block))
+        return token_mask & (pos[None, :] <= pos[:, None]), completed, routing
+
+    def _cumulant_mask(self, q: Tensor, k: Tensor) -> Tensor:
+        """Route top-k blocks using moments of each query's causal prefix.
+
+        The current partial block uses only observed keys, including in its
+        routing score. Dense reference masks make the selection inspectable.
+        """
+        length, block = k.shape[-2], self.block_size
+        positions = torch.arange(length, device=k.device)
+        block_ids = positions // block
+        blocks = torch.arange((length + block - 1) // block, device=k.device)
+        members = ((positions[None, None, :] <= positions[:, None, None])
+                   & (block_ids[None, None, :] == blocks[None, :, None]))
+        with torch.autocast(device_type=q.device.type, enabled=False):
+            count = members.sum(-1).float()
+            weights = members.float() / count.clamp_min(1)[..., None]
+            mean = torch.einsum("tcs,bhsd->bhtcd", weights, k.float())
+            second = torch.einsum("tcs,bhsd->bhtcd", weights, k.float().square())
+            variance = (second - mean.square()).clamp_min(0)
+            query = q.float().unsqueeze(-2)
+            routing = (count.clamp_min(1).log() + (query * mean).sum(-1)
+                       + 0.5 * (query.square() * variance).sum(-1))
+            routing = routing.masked_fill(count == 0, -torch.inf)
+            indices = routing.topk(min(self.config.sparse_topk, blocks.numel()), -1).indices
+            selected = torch.zeros_like(routing, dtype=torch.bool).scatter(-1, indices, True)
+            selected = selected & (count > 0)
+            return selected.index_select(-1, block_ids) & (positions[None, :] <= positions[:, None])
+
+    def forward(self, x: Tensor, *, shared_kv=None, v0=None, v_aug=None,
+                token_ids=None, exec_mode: str | None = None,
+                shared_indexer_logits: Tensor | None = None) -> tuple[Tensor, Tensor, dict]:
+        batch, length, _ = x.shape
+        if length < 1:
+            raise ValueError("Sparse attention requires a nonempty sequence")
+        q = self.q_norm(self._heads(self.q_proj(x)))
+        k = self.k_norm(self._heads(self.k_conv(self.k_proj(x))))
+        v = self.v_norm(self._heads(self.v_proj(x)))
+        if shared_kv is not None:
+            k, v = shared_kv
+            if k.shape != q.shape or v.shape != q.shape:
+                raise ValueError("Sparse shared KV must have shape (B, H, T, D)")
+        if v0 is not None:
+            mix = self.value_residual_logit.sigmoid()
+            v = (1 - mix) * v + mix * self._value_input(v0, v)
+        if v_aug is not None:
+            v = v + self._value_input(v_aug, v)
+        if self.rope is not None:
+            cos, sin = self.rope(length, device=x.device, dtype=q.dtype)
+            q = apply_rotary_emb(q, cos, sin)
+            if shared_kv is None:
+                k = apply_rotary_emb(k, cos, sin)
+        scores = _fp32_matmul(q, k.transpose(-1, -2)) / math.sqrt(self.head_dim)
+        if self.config.logit_softcap > 0:
+            cap = self.config.logit_softcap
+            scores = cap * torch.tanh(scores / cap)
+        if self.pe_type == "alibi":
+            scores = scores + build_alibi_bias(self.n_heads, length, x.device, scores.dtype)
+        positions = torch.arange(length, device=x.device)
+        causal = positions[None, :] <= positions[:, None]
+        aux = scores.new_zeros(())
+        index_scores = None
+        if shared_indexer_logits is not None and not (self.mixer_type == "dsa" and self.config.dsa_share_indexer):
+            raise ValueError("Shared indexer logits require dsa_share_indexer on DSA")
+        if self.mixer_type == "cobs":
+            selected_mask = self._cumulant_mask(q, k)
+            probs = _masked_probs(scores, selected_mask)
+            out = _fp32_matmul(F.dropout(probs, self.config.dropout, self.training), v)
+        elif self.mixer_type in {"nsa", "moba", "qsa", "seer"}:
+            block_k, block_v = self._block_data(k, v)
+            if self.mixer_type == "seer":
+                gate_q = self._heads(self.seer_q(x))
+                gate_k, _ = self._block_data(self._heads(self.seer_k(x)), v)
+                selected_mask, completed, routing = self._block_mask(gate_q, gate_k, length)
+                # Distill causal block attention into the discrete selection gate.
+                # Incomplete blocks never participate in either side of this loss.
+                teacher_logits = _fp32_matmul(q, block_k.transpose(-1, -2)) / math.sqrt(self.head_dim)
+                teacher = _masked_probs(teacher_logits.detach(), completed)
+                student = _masked_probs(routing, completed)
+                kl = teacher * (teacher.clamp_min(1e-20).log() - student.clamp_min(1e-20).log())
+                aux = self.indexer_aux_loss_coef * kl.sum(-1).mean()
+            else:
+                selected_mask, completed, _ = self._block_mask(q, block_k, length)
+            selected_probs = _masked_probs(scores, selected_mask)
+            probs = selected_probs
+            selected_out = _fp32_matmul(F.dropout(selected_probs, self.config.dropout, self.training), v)
+            if self.mixer_type != "nsa":
+                out = selected_out
+            else:
+                compressed_scores = _fp32_matmul(q, block_k.transpose(-1, -2)) / math.sqrt(self.head_dim)
+                compressed_probs = _masked_probs(compressed_scores, completed)
+                compressed_out = _fp32_matmul(F.dropout(compressed_probs, self.config.dropout, self.training), block_v)
+                local_mask = causal & (positions[:, None] - positions[None, :] < max(1, self.config.window_size))
+                local_probs = _masked_probs(scores, local_mask)
+                local_out = _fp32_matmul(F.dropout(local_probs, self.config.dropout, self.training), v)
+                gates = self.branch_gate(x).view(batch, length, self.n_heads, 3).transpose(1, 2).sigmoid().float()
+                out = (gates[..., 0, None] * compressed_out + gates[..., 1, None] * selected_out
+                       + gates[..., 2, None] * local_out)
+        else:
+            if shared_indexer_logits is not None:
+                if shared_indexer_logits.shape != (batch, length, length):
+                    raise ValueError("Shared indexer logits must have shape (B, T, T)")
+                index_scores = shared_indexer_logits.float()
+            else:
+                ih, idim = self.config.dsa_indexer_heads, self.config.dsa_indexer_dim
+                index_x = x.detach() if getattr(self.config, "sparse_detach_indexer", True) else x
+                iq = self.index_q(index_x).view(batch, length, ih, idim).transpose(1, 2)
+                ik = self.index_k(index_x)
+                weights = self.index_weights(index_x).transpose(1, 2).float()
+                index_scores = ((_fp32_matmul(iq, ik.transpose(-1, -2).unsqueeze(1)) / math.sqrt(idim)).relu()
+                                * weights.unsqueeze(-1)).sum(1)
+            routed = index_scores.masked_fill(~causal, -torch.finfo(index_scores.dtype).max)
+            indices = routed.topk(min(self.config.sparse_topk, length), dim=-1).indices
+            mask = torch.zeros_like(routed, dtype=torch.bool).scatter(-1, indices, True) & causal
+            probs = _masked_probs(scores, mask[:, None])
+            out = _fp32_matmul(F.dropout(probs, self.config.dropout, self.training), v)
+            if self.indexer_aux_loss_coef:
+                # Stop gradients into the attention teacher, train the indexer
+                # against the full causal head-averaged attention distribution.
+                teacher = _masked_probs(scores.detach(), causal).mean(1)
+                student = _masked_probs(index_scores, causal)
+                kl = teacher * (teacher.clamp_min(1e-20).log() - student.clamp_min(1e-20).log())
+                aux = self.indexer_aux_loss_coef * kl.sum(-1).mean()
+            selected_mask = mask[:, None]
+        out = self.output_gate(x, out.to(v.dtype))
+        out = self.out_proj(out.transpose(1, 2).reshape(batch, length, -1))
+        with torch.no_grad():
+            entropy = -(probs * probs.clamp_min(1e-20).log()).sum(-1).mean()
+            self.last_telemetry = {"attn_entropy": _safe_float(entropy),
+                "selected_fraction": _safe_float(selected_mask.float().mean()),
+                "max_attn_logit": _safe_float(scores.masked_fill(~causal, -torch.inf).amax())}
+        extras = {"kv": (k, v), "v": v, "telemetry": self.last_telemetry}
+        if self.mixer_type == "dsa" and self.config.dsa_share_indexer:
+            extras["shared_indexer_logits"] = index_scores
+        return out, aux, extras

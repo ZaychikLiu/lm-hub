@@ -1,0 +1,278 @@
+"""Small, reproducible architecture presets for local comparisons.
+
+These configurations demonstrate mechanisms, not published checkpoint recipes.
+An empty ``arxiv_id`` means that no single paper is asserted for that composition.
+"""
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+from .config import LMConfig
+
+if TYPE_CHECKING:
+    from .lm import ModularLM
+
+
+PRESETS: dict[str, LMConfig] = {}
+PRESET_META: dict[str, dict[str, str]] = {}
+
+
+def _register(
+    name: str, family: str, title: str, tagline: str, chapter: str,
+    mechanism: str, caveat: str, arxiv_id: str = "", **options: Any,
+) -> None:
+    config = LMConfig(
+        name=name, family=family, description=tagline, n_kv_heads=options.pop("n_kv_heads", 2), **options,
+    )
+    config.validate()
+    PRESETS[name] = config
+    PRESET_META[name] = {
+        "family": family, "title": title, "tagline": tagline,
+        "domain_code": chapter, "arxiv_id": arxiv_id,
+        "key_mechanism": mechanism, "design_caveat": caveat,
+    }
+
+
+_register("dense_gqa", "baseline", "Dense GQA", "A compact grouped-query baseline.",
+          "1.3", "Two KV heads serve four query heads.",
+          "Grouping reduces KV storage, not the quadratic attention map.",
+          "2305.13245")
+_register("dense_mha", "baseline", "Dense MHA", "A full multi-head attention baseline.",
+          "1.4", "Independent keys and values for each attention head.",
+          "Quadratic attention remains the reference cost.", "1706.03762", mixer="mha", n_kv_heads=4)
+
+_register("gdn", "linear", "Gated DeltaNet", "Gated delta-rule recurrent memory.",
+          "1.1", "Decay plus delta updates replace a growing KV cache.",
+          "Keep beta below 2 and use short convolution on keys.",
+          "2412.06464", mixer="gdn", pe="nope")
+_register("kda", "linear", "Kimi Delta Attention", "Channel-dependent recurrent decay.",
+          "1.1", "Fine-grained decay controls a delta-rule memory.",
+          "Use small chunks and a safe log-decay floor.", mixer="kda", pe="nope")
+_register("deltanet", "linear", "DeltaNet", "Associative memory with delta updates.",
+          "1.1", "Prediction-error updates overwrite redundant key associations.",
+          "State size is fixed; exact arbitrary token retrieval is not guaranteed.",
+          mixer="deltanet", pe="nope")
+_register("gla", "linear", "Gated Linear Attention", "Data-dependent forgetting in linear attention.",
+          "1.1", "Gates control recurrent state retention.",
+          "Recurrent and chunkwise paths should agree numerically.",
+          "2312.06635", mixer="gla", pe="nope")
+_register("mamba2", "linear", "Mamba-2", "State-space token mixing.",
+          "1.1", "Structured state-space recurrence with input-dependent controls.",
+          "This micro implementation is not a fused production kernel.",
+          "2405.21060", mixer="mamba2", pe="nope")
+
+_register("dsa", "sparse", "DeepSeek Sparse Attention", "A lightweight indexer selects token context.",
+          "1.2", "Indexed top-k token selection precedes attention.",
+          "Indexer overhead can dominate at short sequence lengths.", mixer="dsa")
+_register("nsa", "sparse", "Native Sparse Attention", "Compression, selection, and local context.",
+          "1.2", "Combines block-level context selection with a local window.",
+          "A dense reference mask does not demonstrate sparse-kernel speedups.",
+          "2502.11089", mixer="nsa")
+_register("moba", "sparse", "Mixture of Block Attention", "Content-based block routing.",
+          "1.2", "Queries attend to selected causal context blocks.",
+          "Block size and selection overhead matter for realized efficiency.",
+          "2502.13189", mixer="moba")
+
+_register("mla", "kv_friendly", "Multi-head Latent Attention", "Compress the persistent KV representation.",
+          "1.3", "Low-rank latent KV projections with decoupled rotary dimensions.",
+          "Do not add QK normalization to MLA without checking absorption semantics.",
+          "2405.04434", mixer="mla", qk_norm=False)
+_register("yoco", "kv_friendly", "YOCO", "Cache once across the decoder midpoint.",
+          "1.3", "A self-decoder supplies shared KV to the cross-decoder.",
+          "Cross-decoder layers must consume the midpoint cache causally.",
+          "2405.05254", mixer="yoco")
+_register("yoco_pp", "kv_friendly", "YOCO++", "Shared cross-layer decoder context.",
+          "1.3", "A shared KV boundary separates self and cross decoding.",
+          "Treat this as a mechanism demonstration, not a checkpoint reproduction.",
+          mixer="yoco_pp")
+
+_register("hybrid_kda_mla_3_1", "hybrid", "KDA + MLA (3:1)", "Three recurrent layers followed by latent attention.",
+          "1.1 / 1.3", "Periodic global attention supplements recurrent memory.",
+          "The global layer uses NoPE and disables MLA QK normalization.",
+          mixer="kda", pe="nope", hybrid_global_every=4,
+          hybrid_global_mixer="mla", hybrid_global_pe="nope", qk_norm=False)
+_register("hybrid_gdn_full_3_1", "hybrid", "GDN + Full Attention (3:1)", "Three delta layers followed by global attention.",
+          "1.1 / 1.4", "Full attention periodically restores token-addressable context.",
+          "The global layer still incurs sequence-dependent KV storage.",
+          mixer="gdn", pe="nope", hybrid_global_every=4,
+          hybrid_global_mixer="gqa", hybrid_global_pe="nope")
+
+_register("hc", "residual", "Hyper-Connections", "Learned interactions between parallel residual streams.",
+          "2.4", "Dynamic and static pre, post, and residual routing matrices.",
+          "Unconstrained stream mixing can amplify hidden-state magnitudes.",
+          "2409.19606", residual="hc")
+_register("mhc", "residual", "Manifold Hyper-Connections", "Doubly stochastic residual stream mixing.",
+          "2.4", "Sinkhorn projects residual routing onto the Birkhoff polytope.",
+          "Finite Sinkhorn iterations approximate the row/column constraints.", residual="mhc")
+_register("attnres", "residual", "Attention Residuals", "Learned attention over depth.",
+          "2.4", "Each sublayer queries RMS-normalized depth keys.",
+          "Queries start near zero; normalize keys before the depth dot product.", residual="attnres")
+_register("block_attnres", "residual", "Block Attention Residuals", "Attend over grouped depth sources.",
+          "2.4", "Block aggregation reduces the number of depth-attention sources.",
+          "Keep the current block causal and RMS-normalize all depth keys.", residual="block_attnres")
+
+_register("moe_aux_free", "moe", "Auxiliary-free MoE", "Fine-grained experts with unbiased output weights.",
+          "2.1", "Top-k selection uses balancing bias; combination uses unbiased scores.",
+          "Run router arithmetic in FP32 and update balancing bias after the training step.",
+          "2412.19437", ffn="moe", moe_balance="aux_free")
+_register("latent_moe", "moe", "Latent MoE", "Dispatch experts in a narrower latent space.",
+          "2.1", "Down-project before expert routing and up-project the combined result.",
+          "Latent compression changes the expert capacity; compare active parameters.",
+          ffn="latent_moe", moe_balance="aux_loss")
+_register("moe_hash", "moe", "Hash-routed MoE", "Deterministic token-ID expert selection.",
+          "2.1", "A static token-to-expert mapping replaces learned top-k selection.",
+          "Hash routing requires token IDs and may reflect vocabulary frequency imbalance.",
+          ffn="moe", moe_balance="hash")
+
+_register("loop_prc", "looped", "Prelude–Recurrent–Coda", "Repeat a tied core between untied endpoints.",
+          "2.2", "One prelude layer, a two-layer recurrent core, and one coda layer.",
+          "Repeated compute does not add independent parameters.",
+          loop_mode="prc", loop_repeats=3)
+_register("loop_ouro", "looped", "Ouro Multi-exit", "Learn a distribution over recurrent exits.",
+          "2.2", "Per-step halting weights combine all exit losses.",
+          "Training must supervise all exits and include the halting entropy term.",
+          loop_mode="ouro", loop_repeats=3)
+_register("loop_mor", "looped", "Mixture of Recursions", "Route individual tokens through repeated depth.",
+          "2.2", "A lightweight halting router controls token recursion.",
+          "Masked reference execution does not imply sparse-kernel compute savings.",
+          loop_mode="mor", loop_repeats=3)
+_register("loop_deeploop", "looped", "DeepLoop", "Scaled residuals stabilize a tied repeated stack.",
+          "2.2", "Residual branches scale as 1 / sqrt(2 R).",
+          "Use the square-root exponent rather than a fourth-root scale.",
+          loop_mode="deeploop", loop_repeats=3)
+
+_register("engram_gqa", "memory", "Engram + GQA", "Hashed local language memory beside attention.",
+          "2.3", "Multi-head n-gram lookup with contextual gating and causal convolution.",
+          "N-gram table parameters must be excluded from weight decay.", memory_aug="engram")
+_register("memory_attn_gqa", "memory", "Memory Attention + GQA", "Augment values with token-indexed memory.",
+          "2.3", "RMS-normalized token memory is projected into KV value space.",
+          "Exclude memory tables from weight decay and preserve causal attention.", memory_aug="memory_attn")
+
+
+# These are compact mechanism studies, not copies of upstream training budgets.
+# Cost audits trace each configuration; calibration to an anchor is a separate step.
+def _study(name: str, family: str, mechanism: str, **options: Any) -> None:
+    chapters = {"linear": "1.1", "sparse": "1.2", "kv_friendly": "1.3",
+                "baseline": "1.4", "others": "1.4", "hybrid": "1.1 / 1.2",
+                "residual": "2.4", "moe": "2.1", "looped": "2.2", "memory": "2.3"}
+    _register(name, family, name.replace("_", " "), mechanism, chapters[family],
+              mechanism, "Reference mechanism study; calibrate cost before comparing quality.", **options)
+
+
+_study("dense_full", "baseline", "Full causal multi-head attention with value embeddings.",
+       mixer="mha", n_kv_heads=4, use_value_embed=True)
+_study("dense_sssl", "others", "Three sliding-window layers followed by full attention.",
+       mixer="swa", hybrid_global_every=4, hybrid_global_pe="rope", use_value_embed=True)
+_study("mha_no_ve", "baseline", "Full multi-head attention without value embeddings.", mixer="mha", n_kv_heads=4)
+_study("dense_mqa", "kv_friendly", "A single KV head shared by every query head.", mixer="mqa", n_kv_heads=1)
+for _name, _pe, _norm in (("mla_nope", "nope", False), ("mla_qknorm", "rope", True),
+                          ("mla_nope_qknorm", "nope", True)):
+    _study(_name, "kv_friendly", "Latent KV attention with an explicit positional/QK-norm ablation.",
+           mixer="mla", pe=_pe, qk_norm=_norm, mla_qk_norm=_norm,
+           mla_absorb_decode=not _norm, rope_head_dim=0 if _pe == "nope" else 16)
+
+for _name in ("retnet", "elu_linear", "elu_norm", "elu_qknorm", "gsa", "rwkv7", "hgrn2",
+              "mamba3", "deltaproduct", "path", "mesanet", "log_linear", "gdn2", "mom_sse",
+              "comba", "rodimus", "ham_lola", "ttt_linear", "ttt_mlp", "titans", "lact"):
+    _study(_name, "linear", f"{_name} causal recurrent token mixing.", mixer={"mom_sse": "mom", "ham_lola": "ham"}.get(_name, _name), pe="nope")
+_study("kda_no_ve", "linear", "KDA without token-indexed value embeddings.", mixer="kda", pe="nope", use_value_embed=False)
+_study("gsa_qknorm", "linear", "Gated slot attention with QK normalization.", mixer="gsa", pe="nope", qk_norm=True)
+for _name in ("qsa", "seer", "cobs_sparse"):
+    _study(_name, "sparse", f"{_name} causal context selection.", mixer="cobs" if _name == "cobs_sparse" else _name)
+for _name in ("swa", "gva", "fox", "fix", "wall_attn", "multimax", "lfm2_conv", "hysparse2",
+              "entmax_attn", "gau_relu2", "row_l2_attn", "mova", "kv_mirror"):
+    _study(_name, "kv_friendly" if _name in ("gva", "mova", "kv_mirror") else "others",
+           f"{_name} attention mechanism ablation.", mixer=_name)
+_study("diff_attn_v2_gqa", "others", "Differential attention V2 with grouped KV heads.", use_diff_attn_v2=True)
+
+_study("deltanet_hybrid", "hybrid", "Delta recurrence interleaved with exact global attention.",
+       mixer="deltanet", pe="nope", hybrid_global_every=4)
+_study("gdn_hybrid_swa", "hybrid", "Alternating gated delta recurrence and sliding-window attention.",
+       mixer="gdn", pe="nope", hybrid_global_every=2, hybrid_global_mixer="swa", hybrid_global_pe="rope")
+_study("qsa_hybrid", "hybrid", "Three gated delta layers followed by pooled sparse retrieval.",
+       mixer="gdn", pe="nope", hybrid_global_every=4, hybrid_global_mixer="qsa")
+_study("moba_hybrid", "hybrid", "Block-routed attention followed by a full attention layer.",
+       mixer="moba", hybrid_global_every=4, hybrid_global_pe="rope")
+for _name, _base in (("gdn_hybrid", "hybrid_gdn_full_3_1"), ("kda_hybrid", "hybrid_kda_mla_3_1")):
+    PRESETS[_name] = PRESETS[_base].with_updates(name=_name)
+    PRESET_META[_name] = dict(PRESET_META[_base])
+
+_study("residual_standard", "residual", "Standard pre-normalized residual addition.", residual="prenorm")
+for _name, _residual in (("simplehc", "simple_hc"), ("msar", "msar"), ("mhc_lite", "mhc_lite"),
+                        ("go_mhc", "go_mhc"), ("xhc", "xhc"), ("mhar", "mhar"),
+                        ("lr_attnres", "lr_attnres"), ("moda", "moda"), ("ngpt", "ngpt"),
+                        ("unet_skip", "unet_skip"), ("whitematter", "whitematter")):
+    _study(_name, "residual", f"{_name} depth information routing.", residual=_residual)
+for _name in ("attnres_canon_abcd", "attnres_full_canon_abcd"):
+    _study(_name, "residual", "Full attention over depth with causal Canon A/B/C/D filters.",
+           residual="block_attnres" if _name == "attnres_canon_abcd" else "attnres", canon_abcd=True, ffn="relu2")
+_study("gated_attention", "others", "Elementwise gating of attention output.", output_gate="elementwise")
+_study("gated_attention_headwise", "others", "One attention output gate per head.", output_gate="headwise")
+_study("inkling_rel", "others", "Query-dependent learned relative positional attention.", mixer="inkling_rel", pe="nope", inkling_d_rel=16, inkling_rel_extent=2048)
+_study("xsa", "others", "Remove the self-value projection in FP32.", use_xsa=True)
+
+for _name, _balance in (("moe_quantile", "quantile"), ("moe_mqb", "mqb"), ("moe_zero_top_p", "zero_expert_top_p")):
+    _study(_name, "moe", f"Sparse expert dispatch with {_balance} balancing.", ffn="moe", moe_balance=_balance)
+_study("moe_shared_pool", "moe", "Experts shared between transformer layers.", ffn="moe", moe_shared_pool=True)
+_study("t3_moe_relu2", "moe", "Compact T3-style MoE shell with a dense first layer.",
+       mixer="mha", n_kv_heads=4, ffn="moe", moe_expert_ffn="relu2", moe_dense_prefix_layers=1)
+_study("t3_hybrid_kda_dsa_moe", "hybrid", "Three KDA layers and one DSA layer over an expert FFN.",
+       mixer="kda", pe="nope", hybrid_global_every=4, hybrid_global_mixer="dsa", ffn="moe", moe_expert_ffn="relu2", moe_dense_prefix_layers=1)
+_study("t3_looped_moe", "looped", "Shared expert core repeated between independent endpoints.",
+       mixer="mha", n_kv_heads=4, ffn="moe", moe_expert_ffn="relu2", moe_dense_prefix_layers=1, loop_mode="prc", loop_repeats=2)
+for _name, _mode in (("loop_fixed_recursive", "fixed_recursive"), ("loop_huginn", "huginn"),
+                     ("loop_ut_act", "ut_act"), ("loop_loopformer", "loopformer"),
+                     ("loop_circle", "circle"), ("loop_plt", "plt"),
+                     ("loop_discoloop", "discoloop"), ("loop_foil", "foil"),
+                     ("loop_shift1_fbt", "shift1_fbt")):
+    _study(_name, "looped", f"Tied depth with {_mode} recurrence.", loop_mode=_mode, loop_repeats=3, ffn="moe" if _mode == "foil" else "swiglu")
+for _name, _memory in (("xgram_gqa", "xgram"), ("pkm_gqa", "pkm"), ("ple_stem_gqa", "ple_stem"),
+                       ("cartridge_gqa", "cartridge")):
+    _study(_name, "memory", f"Grouped-query attention with {_memory} external memory.", memory_aug=_memory)
+for _name, _pe in (("grape_gqa", "grape"), ("drope_gqa", "drope"), ("rope2d_gqa", "rope_2d")):
+    _study(_name, "others", f"Grouped-query attention with {_pe} positions.", pe=_pe)
+_study("cplm_gqa", "memory", "Copy-paste language model output head.", use_cplm_head=True)
+_study("smear_backout_gqa", "memory", "Causal input smear and learned output backout.", use_smear=True, use_backout=True)
+_study("sps_gqa", "memory", "Separate prediction stream with grouped-query attention.", use_sps_stream=True)
+
+
+def get_preset(name: str, **overrides: Any) -> LMConfig:
+    """Return a frozen configuration with validated caller overrides."""
+    if name not in PRESETS:
+        from .plugins import apply_plugin, discover_plugins
+        if name in discover_plugins():
+            return apply_plugin(LMConfig(), name, **overrides)
+        raise KeyError(f"Unknown preset {name!r}. Available: {', '.join(list_presets())}")
+    from .plugins import apply_plugin, discover_plugins
+    if name in discover_plugins():
+        return apply_plugin(PRESETS[name], name, **overrides)
+    config = PRESETS[name].with_updates(**overrides)
+    config.validate()
+    return config
+
+
+def build_model(config_or_name: LMConfig | str, **overrides: Any) -> ModularLM:
+    """Construct a model from either a registered name or an explicit config."""
+    from .lm import ModularLM
+
+    if isinstance(config_or_name, str):
+        config = get_preset(config_or_name, **overrides)
+    elif isinstance(config_or_name, LMConfig):
+        config = config_or_name.with_updates(**overrides)
+        config.validate()
+    else:
+        raise TypeError("config_or_name must be an LMConfig or preset name")
+    from .plugins import build_plugin_model, discover_plugins
+    if config.name in discover_plugins():
+        return build_plugin_model(config.name, config=config)
+    return ModularLM(config)
+
+
+def list_presets(family: str | None = None) -> list[str]:
+    """List preset names in stable alphabetical order, optionally by family."""
+    from .plugins import discover_plugins
+    names = {name for name, config in PRESETS.items()
+             if family is None or config.family == family}
+    names.update(name for name, spec in discover_plugins().items()
+                 if family is None or spec["family"] == family)
+    return sorted(names)

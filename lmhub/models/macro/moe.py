@@ -1,0 +1,190 @@
+"""Reference feed-forward layers and FP32, tensor-only expert routing."""
+from __future__ import annotations
+
+import math
+import torch
+from torch import Tensor, nn
+import torch.nn.functional as F
+
+from ..config import LMConfig
+
+
+class DenseFFN(nn.Module):
+    def __init__(self, config: LMConfig) -> None:
+        super().__init__()
+        self.kind = 'relu2' if config.ffn == 'relu2' else 'swiglu'
+        self.clamp = config.swiglu_clamp
+        self.w_up = nn.Linear(config.d_model, config.d_ff, bias=False)
+        self.w_gate = nn.Linear(config.d_model, config.d_ff, bias=False) if self.kind == 'swiglu' else None
+        self.w_down = nn.Linear(config.d_ff, config.d_model, bias=False)
+
+    def forward(self, x: Tensor, token_ids: Tensor | None = None) -> tuple[Tensor, Tensor]:
+        up = self.w_up(x)
+        if self.w_gate is None:
+            h = F.relu(up).square()
+        else:
+            h = F.silu(self.w_gate(x)) * up
+            if self.clamp > 0:
+                h = h.clamp(-self.clamp, self.clamp)
+        return self.w_down(h), x.new_zeros((), dtype=torch.float32)
+
+
+class MoEFFN(nn.Module):
+    """Fine-grained MoE reference; fixed-shape masked dispatch supports FakeTensor.
+
+    Every expert is evaluated on the token batch, with only selected expert outputs
+    contributing. This deliberately favors portable autograd/shape tracing over a
+    device-specific packed sparse dispatch kernel.
+    """
+    def __init__(self, config: LMConfig, layer_idx: int,
+                 shared_experts_pool: nn.ModuleList | None = None) -> None:
+        super().__init__()
+        self.config = config
+        self.layer_idx = layer_idx
+        self.num_experts = config.moe_num_experts
+        self.top_k = config.moe_top_k
+        if not 1 <= self.top_k <= self.num_experts:
+            raise ValueError('moe_top_k must be in [1, moe_num_experts]')
+        if config.moe_balance not in ('aux_loss', 'aux_free', 'quantile', 'hash', 'mqb', 'expert_choice', 'zero_expert_top_p'):
+            raise ValueError(f'Unknown MoE balancing mode: {config.moe_balance}')
+        dim = config.moe_latent_dim if config.ffn == 'latent_moe' else config.d_model
+        self.in_proj = nn.Linear(config.d_model, dim, bias=False) if dim != config.d_model else nn.Identity()
+        self.out_proj = nn.Linear(dim, config.d_model, bias=False) if dim != config.d_model else nn.Identity()
+        self.num_zero_experts = getattr(config, 'moe_num_zero_experts', 1) if config.moe_balance == 'zero_expert_top_p' else 0
+        self.router = nn.Linear(config.d_model, self.num_experts + self.num_zero_experts, bias=False)
+        if isinstance(self.in_proj, nn.Linear):
+            self.in_proj.weight._lmhub_role_sub = 'latent_down'
+            self.out_proj.weight._lmhub_role_sub = 'latent_up'
+        self.router.weight._lmhub_role = 'router'
+        expert_config = config.with_updates(d_model=dim, d_ff=config.moe_expert_dim, ffn=config.moe_expert_ffn)
+        self.experts = shared_experts_pool if shared_experts_pool is not None else nn.ModuleList(DenseFFN(expert_config) for _ in range(self.num_experts))
+        if len(self.experts) != self.num_experts:
+            raise ValueError("Shared expert pool has incorrect size")
+        self.shared_experts = nn.ModuleList(DenseFFN(expert_config) for _ in range(config.moe_num_shared))
+        self.register_buffer('bias', torch.zeros(self.num_experts, dtype=torch.float32))
+        self.register_buffer('load_counts', torch.zeros(self.num_experts, dtype=torch.float32))
+        self.register_buffer('quantile_target', torch.zeros(self.num_experts, dtype=torch.float32))
+        token = torch.arange(config.vocab_size).unsqueeze(-1)
+        slots = torch.arange(self.top_k).unsqueeze(0)
+        self.register_buffer('tid2eid', (token + layer_idx + slots).remainder(self.num_experts))
+        self.last_telemetry: dict[str, Tensor] = {}
+        self._has_load = False
+
+    def forward(self, x: Tensor, token_ids: Tensor | None = None) -> tuple[Tensor, Tensor]:
+        c = self.config
+        flat = x.reshape(-1, x.shape[-1])
+        # Explicitly disable autocast: float() alone does not protect GEMM.
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            logits = F.linear(flat.float(), self.router.weight.float())
+            scores = logits.softmax(-1) if c.moe_balance == 'aux_loss' else logits.sigmoid()
+            selection_scores = scores + F.pad(self.bias.float(), (0, self.num_zero_experts))
+            if c.moe_balance == 'mqb':
+                # Each sequence has its own history; neither future tokens nor
+                # another batch member can alter a prefix routing decision.
+                sequence = scores.reshape(*x.shape[:-1], -1)
+                thresholds = []
+                for t in range(x.shape[-2]):
+                    ordered = sequence[..., :t + 1, :].detach().sort(dim=-2).values
+                    rank = t * (1 - self.top_k / self.num_experts)
+                    lo = int(rank)
+                    thresholds.append(ordered[..., lo, :].lerp(ordered[..., min(lo + 1, t), :], rank - lo))
+                selection_scores = scores - torch.stack(thresholds, -2).reshape_as(scores)
+            if c.moe_balance == 'hash':
+                if token_ids is None:
+                    raise ValueError('Hash routing requires token_ids')
+                selected = self.tid2eid[token_ids.reshape(-1)]
+            else:
+                selected = selection_scores.topk(self.top_k, dim=-1).indices
+            selected_scores = scores.gather(-1, selected)
+            weights = selected_scores / selected_scores.sum(-1, keepdim=True).clamp_min(1e-9)
+            dispatch = torch.zeros_like(scores).scatter(-1, selected, weights)
+            assignments = torch.zeros_like(scores).scatter(-1, selected, 1.0)
+            if c.moe_balance == 'expert_choice':
+                sequence = selection_scores.reshape(*x.shape[:-1], -1)
+                length = x.shape[-2]
+                if c.moe_expert_choice_causal:
+                    chosen = []
+                    for t in range(length):
+                        capacity = max(1, math.ceil((t + 1) * self.top_k / self.num_experts))
+                        # Current token wins ties; capacity is computed solely
+                        # from the prefix length, never the eventual sequence.
+                        rank = (sequence[..., :t + 1, :] > sequence[..., t:t + 1, :]).sum(-2)
+                        chosen.append(rank < capacity)
+                    assignments = torch.stack(chosen, -2).reshape_as(scores).float()
+                else:
+                    capacity = min(length, max(1, math.ceil(length * self.top_k / self.num_experts)))
+                    chosen = sequence.topk(capacity, dim=-2).indices
+                    assignments = torch.zeros_like(sequence).scatter(-2, chosen, 1).reshape_as(scores)
+                dispatch = scores * assignments
+                dispatch = dispatch / dispatch.sum(-1, keepdim=True).clamp_min(1e-9)
+            elif c.moe_balance == 'zero_expert_top_p':
+                probabilities = logits.softmax(-1)
+                ordered, indices = probabilities.sort(-1, descending=True)
+                keep = ordered.cumsum(-1) - ordered < c.moe_top_p
+                assignments = torch.zeros_like(scores).scatter(-1, indices, keep.float())
+                dispatch = probabilities * assignments
+                dispatch = dispatch / dispatch.sum(-1, keepdim=True).clamp_min(1e-9)
+            self.last_dispatch = dispatch.detach()
+            counts = assignments[:, :self.num_experts].sum(0)
+            mean_load = counts.mean().clamp_min(1e-9)
+            self.last_telemetry = {
+                'moe_max_vio': ((counts.max() - mean_load) / mean_load).detach(),
+                'moe_load_cv': (counts.std(unbiased=False) / mean_load).detach(),
+                'moe_dead_frac': (counts == 0).float().mean().detach(),
+                'moe_tie_ratio': (selection_scores.sort(-1).values.diff(dim=-1) == 0).float().mean().detach() if self.num_experts > 1 else logits.new_zeros(()),
+            }
+            aux = logits.new_zeros(())
+            if c.moe_balance == 'aux_loss':
+                load_fraction = assignments.mean(0) / self.top_k
+                aux = c.moe_aux_loss_coef * self.num_experts * (scores.mean(0) * load_fraction).sum()
+                aux = aux + c.moe_z_loss_coef * logits.logsumexp(-1).square().mean()
+            if self.training and c.moe_balance in ('aux_free', 'quantile'):
+                with torch.no_grad():
+                    self.load_counts.add_(counts.detach())
+                    if c.moe_balance == 'quantile':
+                        # The negative per-expert upper-quantile threshold aligns
+                        # all experts at zero; additive common offsets cancel.
+                        ordered = scores.detach().sort(dim=0).values
+                        rank = (scores.shape[0] - 1) * (1.0 - self.top_k / self.num_experts)
+                        lower = int(rank)
+                        upper = min(lower + 1, scores.shape[0] - 1)
+                        threshold = ordered[lower].lerp(ordered[upper], rank - lower)
+                        self.quantile_target.copy_(-threshold + threshold.mean())
+                    self._has_load = True
+        latent = self.in_proj(flat)
+        combined = torch.zeros_like(latent)
+        for index, expert in enumerate(self.experts):
+            expert_out, _ = expert(latent)
+            combined = combined + expert_out * dispatch[:, index:index + 1].to(expert_out.dtype)
+        if self.num_zero_experts:
+            combined = combined + latent * dispatch[:, self.num_experts:].sum(-1, keepdim=True).to(latent.dtype)
+        combined = combined * c.moe_routed_scaling_factor
+        for expert in self.shared_experts:
+            shared, _ = expert(latent)
+            combined = combined + shared
+        return self.out_proj(combined).reshape_as(x), aux
+
+    @torch.no_grad()
+    def update_load_balance_bias(self) -> None:
+        if not self._has_load:
+            return
+        if self.config.moe_balance == 'aux_free':
+            direction = (self.load_counts.float() - self.load_counts.float().mean()).sign()
+            self.bias.sub_((self.config.moe_bias_lr * (direction - direction.mean())).to(self.bias.dtype))
+        elif self.config.moe_balance == 'quantile':
+            rate = min(max(self.config.moe_bias_lr, 0.0), 1.0)
+            self.bias.lerp_(self.quantile_target.to(self.bias.dtype), rate)
+        self.load_counts.zero_()
+        self._has_load = False
+
+
+class LatentMoE(MoEFFN):
+    """MoE with tagged down/up latent projections."""
+
+
+def build_ffn(config: LMConfig, layer_idx: int,
+              shared_experts_pool: nn.ModuleList | None = None) -> nn.Module:
+    if config.ffn in ('swiglu', 'relu2') or layer_idx < config.moe_dense_prefix_layers:
+        return DenseFFN(config)
+    cls = LatentMoE if config.ffn == 'latent_moe' else MoEFFN
+    return cls(config, layer_idx, shared_experts_pool)

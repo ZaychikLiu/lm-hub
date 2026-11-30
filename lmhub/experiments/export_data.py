@@ -1,0 +1,289 @@
+"""Portable, compact architecture and systems research exports."""
+from __future__ import annotations
+
+import getpass
+import json
+import math
+from pathlib import Path
+import re
+import socket
+from typing import Any, get_args
+
+from lmhub.models.config import MixerType
+
+import torch
+
+from lmhub.models.registry import PRESET_META, get_preset
+from lmhub.protocol.compute import audit_model_cost
+
+# Ordered design principles, not historical dates or community votes.
+DESIGN_TIMELINE = [
+    {"id": tag, "stage": i, "period": tag, "tag": tag,
+     "title": title, "zh_title": zh_title, "rule": rule, "zh_rule": zh_rule}
+    for i, (tag, title, zh_title, rule, zh_rule) in enumerate([
+        ("evaluation", "Memory capacity before perplexity", "同时评估记忆容量", "Pair language loss with recall and induction.", "语言损失与关联召回、归纳准确率一起报告。"),
+        ("architecture", "Hybrid recurrent and global attention", "混合递归与全局注意力", "Measure retrieval alongside state and KV costs.", "同时测量检索能力、递归状态与 KV 开销。"),
+        ("alignment", "Fair sparse and recurrent comparisons", "对齐稀疏与递归模型", "Align compute, parameters, storage, and throughput.", "对齐计算量、参数量、存储和吞吐。"),
+        ("numerics", "Observe numerical stability", "观测数值稳定性", "Track logits, entropy, tail loss, and recurrent drift.", "跟踪注意力分数、熵、尾部损失和递归漂移。"),
+        ("optimization", "Separate optimizer roles", "区分优化器参数角色", "Separate matrix and other parameter updates; check width transfer.", "区分矩阵与其他参数更新，并检查宽度迁移。"),
+        ("systems", "Serving-aware architecture choices", "按推理负载评估架构", "Include bandwidth, communication, state copies, prefill and decode.", "计入带宽、通信、状态复制、预填充和解码。"),
+        ("reproducibility", "Reproducible evidence", "可复现的实验依据", "Freeze protocols, fingerprint source, and report limitations.", "冻结协议、记录源码指纹并报告局限。"),
+    ], 1)
+]
+
+_RULE_ROWS = [
+    ('Linear / SSM', 'Perplexity hides memory failures', 'Always pair language loss with MQAR/phonebook and induction accuracy.',
+     '线性注意力与状态空间', '困惑度无法充分反映记忆能力不足', '同时报告语言损失、MQAR/电话簿任务的召回准确率和归纳准确率。'),
+    ('Linear / SSM', 'Fixed state has finite recall capacity', 'Report recurrent-state bytes and sweep the number of queried associations.',
+     '线性注意力与状态空间', '固定大小的状态限制召回容量', '报告递归状态的字节数，并扫描不同的查询关联数量。'),
+    ('Linear / SSM', 'Unstable delta updates', 'Keep DeltaNet/GDN beta below 2, with a 1.95 ceiling.',
+     '线性注意力与状态空间', '增量更新不稳定', '将 DeltaNet/GDN 的 beta 保持在 2 以下，上限设为 1.95。'),
+    ('Linear / SSM', 'KDA chunk instability', 'Use chunk size 16 by default, at most 32, and a -5.0 log-decay floor.',
+     '线性注意力与状态空间', 'KDA 分块计算不稳定', '默认分块大小为 16，最大为 32，并将对数衰减值的下限设为 -5.0。'),
+    ('Linear / SSM', 'Removing key short convolution', 'Test recall and induction before removing key short convolution.',
+     '线性注意力与状态空间', '移除键分支的短卷积可能影响记忆能力', '移除键分支的短卷积前，先测试召回和归纳能力。'),
+    ('Sparse Attention', 'Reference sparsity is not kernel speed', 'Include indexer overhead and measured wall-clock throughput.',
+     '稀疏注意力', '参考实现的稀疏性不代表内核加速', '计入索引器开销，并报告按实际运行时间测得的吞吐量。'),
+    ('KV-Friendly', 'MLA normalization breaks absorption assumptions', 'Check absorption semantics before adding QK normalization to MLA.',
+     'KV 高效架构', 'MLA 归一化可能破坏权重吸收的前提', '为 MLA 添加 QK 归一化前，检查权重吸收是否仍保持计算语义一致。'),
+    ('MoE Routing', 'Sparse parameter-count shortcuts', 'Report total, active, and geometric-mean effective parameters with FLOPs.',
+     '混合专家路由', '仅用单一参数量衡量稀疏模型', '同时报告总参数量、激活参数量、按几何平均计算的有效参数量，以及 FLOPs。'),
+    ('MoE Routing', 'Router precision and balancing drift', 'Keep routing in FP32 and update auxiliary-free bias after each optimizer step.',
+     '混合专家路由', '路由精度与负载均衡可能发生偏移', '使用 FP32 进行路由计算，并在每次优化器更新后更新无辅助损失负载均衡的偏置。'),
+    ('Looped Depth', 'Looped depth counted as independent parameters', 'Count tied weights once and repeated execution in compute; use square-root residual scaling.',
+     '循环深度', '将循环执行误计为独立参数', '共享权重只计一次，重复执行计入计算量；残差采用平方根缩放。'),
+    ('External Memory', 'Decaying memory tables', 'Exclude Engram n-gram tables from weight decay.',
+     '外部记忆', '记忆表受到权重衰减影响', '对 Engram 的 n-gram 记忆表禁用权重衰减。'),
+    ('Residuals', 'Uncontrolled residual mixing', 'Monitor residual amplification and validate constrained mixing and normalized depth keys.',
+     '残差与归一化', '残差混合缺少约束', '监测残差放大程度，并验证受约束的混合方式和归一化的深度键。'),
+    ('Optimizers', 'Matrix optimizers applied indiscriminately', 'Route only hidden 2D matrices to Muon/NorMuon/Hyperball; use AdamW for other roles.',
+     '优化器', '不区分参数类型地使用矩阵优化器', '仅将隐藏层的二维权重矩阵交给 Muon/NorMuon/Hyperball 更新，其他类型的参数使用 AdamW。'),
+    ('Low Precision', 'Low-precision sensitive arithmetic', 'Keep RoPE construction, recurrent state/cumsum, A_log, routers, and cross-entropy in FP32.',
+     '低精度计算', '敏感运算使用低精度', 'RoPE 构造、递归状态与累积求和、A_log、路由器及交叉熵均使用 FP32。'),
+    ('Diagnostics', 'Mean loss conceals instability', 'Track logit maxima, entropy, update/weight RMS, effective rank, load violation, and NLL p99.',
+     '诊断指标', '平均损失难以反映不稳定性', '跟踪 logit 最大值、熵、更新量与权重的均方根、有效秩、负载超限情况及 NLL 的第 99 百分位数。'),
+    ('Train-Infer Parity', 'Chunkwise train-infer mismatch', 'Require canonical FP32 chunk/recurrent max error below 1e-4 and test batch invariance.',
+     '训练与推理一致性', '分块训练与递归推理结果不一致', '要求标准 FP32 分块模式与递归模式的最大绝对误差小于 1e-4，并测试批次不变性。'),
+    ('Scaling & muP', 'Hyperparameters transferred without a coordinate check', 'Compare SP and muP activation/update slopes across widths before claiming transfer.',
+     '规模扩展与 muP', '迁移超参数前未检查参数化方式', '在宣称超参数可迁移前，比较 SP 与 muP 在不同宽度下的激活值和更新量变化斜率。'),
+    ('Low Precision', 'Sequence-shared V scales leak future tokens', 'Perturb suffix outliers and require unchanged prefix outputs; use causal V quantization scales.',
+     '低精度计算', '序列共享的 V 量化尺度泄露未来信息', '扰动后缀中的异常值，确认前缀输出不变；V 的量化尺度应满足因果性。'),
+    ('MoE Routing', 'Expert-Choice routing leaks suffix capacity', 'Use causal admission for autoregression; bidirectional DLM context is a separate setting.',
+     '混合专家路由', 'Expert-Choice 路由通过容量分配泄露后缀信息', '自回归模型采用满足因果性的接纳规则；扩散语言模型的双向上下文应作为独立设置处理。'),
+    ('Position & Attention', 'QKVO-RoPE placement changes the operator', 'Audit rotation placement and train/decode parity, including V/O rotations.',
+     '位置编码与注意力', 'QKVO-RoPE 的旋转位置改变算子语义', '检查旋转位置以及训练与解码的一致性，包括 V/O 的旋转。'),
+    ('Optimizers', 'Unmatched angular effective learning rate', 'Match per-step angular displacement before comparing Hyperball and Muon plus weight decay.',
+     '优化器', '角度意义下的有效学习率未对齐', '比较 Hyperball 与使用权重衰减的 Muon 前，先对齐每步的角位移。'),
+    ('Low Precision', 'Sparse updates vanish in BF16', 'Measure update survival under round-to-nearest and stochastic rounding at matched update norms.',
+     '低精度计算', '稀疏更新在 BF16 中被舍入为零', '在更新范数一致的条件下，测量最近舍入和随机舍入后仍能生效的更新比例。'),
+    ('Low Precision', 'Expert reduction outliers', 'Compare direct low-precision reduction with a common Hadamard basis across all experts.',
+     '低精度计算', '专家输出归约中出现异常值', '比较直接低精度归约与所有专家共用同一 Hadamard 基底的归约方式。'),
+    ('Diffusion LM', 'Mean order log likelihood is not mixture likelihood', 'Use logsumexp over exact reveal orders and report the Jensen gap.',
+     '扩散语言模型', '不同顺序的平均对数似然不等于混合似然', '对精确枚举的揭示顺序使用 logsumexp 计算混合似然，并报告 Jensen 间隙。'),
+    ('RLVR', 'RL rollout and training distributions differ', 'Measure actual sampling likelihood ratios and compare TIS and sequence-level correction.',
+     '可验证奖励强化学习', '强化学习采样与训练分布不一致', '测量实际采样的似然比，并比较 TIS 与序列级校正。'),
+    ('Linear / SSM', 'ShortConv loses key/value alignment', 'Compare Q-only, K+V, tied K/V, and dynamic convolution on recall and K/V correlation.',
+     '线性注意力与状态空间', '短卷积导致键和值的对齐关系丢失', '比较仅对 Q 卷积、对 K+V 卷积、K/V 共享卷积及动态卷积的召回表现与 K/V 相关性。'),
+    ('Linear / SSM', 'Hybrid layers compete for local loss', 'Report global retrieval and local language loss under full-attention LR and linear-layer throttle controls.',
+     '线性注意力与状态空间', '混合架构各层竞争优化局部损失', '在控制全注意力层学习率和线性层更新强度的条件下，报告全局检索表现与局部语言损失。'),
+    ('Protocol', 'Evaluation-driven compute matching', 'Calibrate costs before evaluation; enforce 1% preflight and 2% cumulative FLOPs tolerances.',
+     '实验协议', '根据评估结果调整计算量匹配', '在评估前校准成本；严格执行预检 1% 和累计 FLOPs 2% 的容差。'),
+]
+ENGINEERING_RULES = [
+    {"rank": index, "domain": chapter, "chapter": chapter, "pitfall": pitfall, "rule": rule,
+     "zh_domain": zh_domain, "zh_pitfall": zh_pitfall, "zh_rule": zh_rule}
+    for index, (chapter, pitfall, rule, zh_domain, zh_pitfall, zh_rule) in enumerate(_RULE_ROWS, 1)
+]
+
+
+def _sanitize(value: Any, identities: tuple[str, ...] | None = None) -> Any:
+    """Remove local paths and host identity while retaining ordinary web URLs."""
+    if identities is None:
+        hostname = socket.gethostname()
+        identities = tuple(sorted({getpass.getuser(), hostname, hostname.split(".")[0]},
+                                  key=len, reverse=True))
+    if isinstance(value, dict):
+        return {_sanitize(str(k), identities): _sanitize(v, identities) for k, v in value.items()
+                if str(k).lower() not in {"path", "local_path", "absolute_path", "hostname", "username",
+                                         "host", "machine", "machine_name", "home", "cwd", "user"}}
+    if isinstance(value, (list, tuple)):
+        return [_sanitize(item, identities) for item in value]
+    if isinstance(value, Path):
+        return "[redacted-path]"
+    if isinstance(value, torch.Tensor):
+        return _sanitize(value.detach().cpu().tolist(), identities)
+    if isinstance(value, str):
+        for identity in identities:
+            if identity:
+                value = re.sub(r"(?<!\w)" + re.escape(identity) + r"(?!\w)",
+                               "[redacted-identity]", value, flags=re.IGNORECASE)
+        value = re.sub(r"/Users/[^\s\"<>]*", "[redacted-path]", value)
+        value = re.sub(r"(?<!\w)[A-Za-z]:[\\/][^\s\"<>]+", "[redacted-path]", value)
+        return re.sub(r"(?:^|(?<=[\s\"'=]))/(?:Users|home|var|tmp|opt|private|etc|root|Volumes)(?:/[^\s\"<>]*)+", "[redacted-path]", value)
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("Non-finite value in observatory data")
+    return value
+
+
+def _research_landscape() -> dict[str, Any]:
+    """Count registered mechanisms by their public technical taxonomy."""
+    from lmhub.models.plugins import discover_plugins
+    from .ablations import ABLATION_SUITES
+    from .conjectures import CONJECTURE_LABS
+
+    rows = [
+        ("1.1", "Linear / SSM", "线性注意力与状态空间", "Recurrent state and fast weights", "递归状态与快权重"),
+        ("1.2", "Sparse Attention", "稀疏注意力", "Sparse retrieval and long context", "稀疏检索与长上下文"),
+        ("1.3", "KV-Friendly", "KV 高效架构", "Grouped and compressed KV storage", "分组与压缩 KV 存储"),
+        ("1.4", "Position & Attention", "位置编码与注意力", "Position, sinks, and attention modifiers", "位置编码、注意力汇聚与算子修饰"),
+        ("2.1", "MoE Routing", "混合专家路由", "Expert capacity and load balancing", "专家容量与负载均衡"),
+        ("2.2", "Looped Depth", "循环深度", "Weight sharing and repeated computation", "权重共享与重复计算"),
+        ("2.3", "External Memory", "外部记忆", "Adaptation and associative memory", "自适应与关联记忆"),
+        ("2.4", "Residuals", "残差与归一化", "Depth mixing and stable residual paths", "深度混合与稳定残差路径"),
+        ("2.6", "Diffusion LM", "扩散语言模型", "Denoising and reveal-order objectives", "去噪与揭示顺序目标"),
+        ("3.1", "Optimizers", "优化器", "Matrix geometry and parameter roles", "矩阵几何与参数角色"),
+        ("3.2", "Low Precision", "低精度计算", "Quantization and numerical stability", "量化与数值稳定性"),
+        ("4.2", "Scaling & Systems", "规模扩展与系统", "Width transfer, compute, and throughput", "宽度迁移、计算量与吞吐"),
+    ]
+    domains = [dict(id=code, name=name, zh_name=zh_name, focus=focus, zh_focus=zh_focus,
+                    preset_count=sum(code in meta["domain_code"].split(" / ") for meta in PRESET_META.values()))
+               for code, name, zh_name, focus, zh_focus in rows]
+    plugins = discover_plugins()
+    return {"title": "LM Hub Architecture & Systems Research Atlas",
+            "preset_count": len(PRESET_META), "plugin_count": len(plugins),
+            "mixer_count": len(get_args(MixerType)), "optimizer_count": 17,
+            "ablation_suite_count": len(ABLATION_SUITES), "conjecture_lab_count": len(CONJECTURE_LABS),
+            "rule_count": len(ENGINEERING_RULES), "domain_count": len(domains), "domains": domains}
+
+
+_COST_FIELDS = ("params_total", "params_active", "params_effective", "flops_per_token",
+                "fixed_state_bytes", "kv_or_state_bytes_per_token")
+_CONFIG_FIELDS = ("d_model", "n_layers", "n_heads", "n_kv_heads", "head_dim", "d_ff",
+                  "mixer", "pe", "residual", "norm", "ffn", "loop_mode", "memory_aug",
+                  "moe_num_experts", "moe_top_k", "chunk_size", "beta_max", "learnable_sink",
+                  "output_gate", "use_xsa")
+
+
+def _compact_benchmark(value: Any, *, root: bool = True) -> Any:
+    """Preserve measured results while removing repeated diagnostics and configs."""
+    if isinstance(value, dict):
+        compact = {}
+        for key, item in value.items():
+            if key in {"health_curve", "uncalibrated_config", "effective_rank_by_parameter"} or (key == "protocol" and not root):
+                continue
+            if key == "config" and isinstance(item, dict):
+                key = "config_summary"
+                item = {field: item[field] for field in _CONFIG_FIELDS if field in item}
+            elif key == "cost_audit":
+                item = {field: item[field] for field in _COST_FIELDS if field in item}
+            elif key == "calibration":
+                item = {field: item[field] for field in
+                        ("matched", "rel_error", "adjusted_field", "calibrated_width", "evaluations")
+                        if field in item}
+            compact[key] = _compact_benchmark(item, root=False)
+        return compact
+    if isinstance(value, (list, tuple)):
+        return [_compact_benchmark(item, root=False) for item in value]
+    return value
+
+
+def _build_research_atlas() -> dict[str, Any]:
+    """Audit every canonical preset, without allocating real model weights."""
+    from lmhub.models.plugins import discover_plugins
+
+    plugins = discover_plugins()
+    presets = []
+    previous_threads = torch.get_num_threads()
+    try:
+        torch.set_num_threads(1)
+        for name, metadata in PRESET_META.items():
+            config = get_preset(name)
+            cost = audit_model_cost(config)
+            if cost["unknown_ops"]:
+                raise ValueError(f"Incomplete cost audit for {name}: {cost['unknown_ops']}")
+            cost.pop("elapsed_seconds", None)
+            presets.append({"name": name, **metadata, "config_summary": {key: getattr(config, key) for key in _CONFIG_FIELDS},
+                            "config_fingerprint": config.fingerprint, "cost_audit": {key: cost[key] for key in _COST_FIELDS if key != "params_effective"}
+                            | {"unknown_ops": {}},
+                            "cost_audit_complete": not bool(cost["unknown_ops"])})
+    finally:
+        torch.set_num_threads(previous_threads)
+    return _sanitize({
+        "schema": "lmhub-research-atlas-v1", "preset_count": len(presets),
+        "presets": presets, "plugins": plugins,
+        "plugin_count": len(plugins), "landscape": _research_landscape(),
+        "design_timeline": DESIGN_TIMELINE, "engineering_rules": ENGINEERING_RULES,
+    })
+
+
+def run_gym_demo() -> dict[str, Any]:
+    """Exercise budget reservation, a bounded real run, and evidence verification."""
+    from lmhub.gym.server import GymController
+
+    controller = GymController(total_flops=10**12, max_runs=1)
+    threads = torch.get_num_threads()
+    try:
+        torch.set_num_threads(1)
+        before = controller.call("get_budget")
+        submitted = controller.call("submit_candidate_run", {
+            "preset": "dense_gqa",
+            "config": {"d_model": 32, "n_layers": 1, "n_heads": 2,
+                       "n_kv_heads": 2, "head_dim": 16, "d_ff": 88},
+            "timeout_s": 30,
+        })
+        if "evidence" not in submitted:
+            raise ValueError(f"Gym smoke run produced no evidence: {submitted['status']}")
+        verified = controller.call("verify_evidence", {"signed_bundle": submitted["evidence"]})
+        if not verified["valid"]:
+            raise ValueError("Gym smoke evidence failed verification")
+        return _sanitize({"budget_before": before, "budget_after": controller.call("get_budget"),
+                          "status": submitted["status"], "smoke_passed": submitted["status"] == "completed",
+                          "check_status": submitted["evidence"]["payload"]["check_status"],
+                          "evidence_verified": verified["valid"],
+                          "note": "Bounded synthetic forward/backward smoke check; not benchmark admission."})
+    finally:
+        controller.close()
+        torch.set_num_threads(threads)
+
+
+def run_vertical_tracks(*, fast: bool = False, seed: int = 42) -> dict[str, Any]:
+    """Compact CPU diffusion, RLVR, and signed gym execution summaries."""
+    from lmhub.dlm.diffusion import run_dlm_vs_ar_multiepoch
+    from lmhub.rl.trainer import run_rlvr_demo
+
+    dlm = run_dlm_vs_ar_multiepoch(steps=2 if fast else 8, epochs=2 if fast else 4, seed=seed)
+    rl = [run_rlvr_demo(algorithm=name, steps=2 if fast else 8, mismatch_noise=noise,
+                        use_tis=tis, seed=seed)
+          for name, tis in (("grpo", False), ("grpo", True), ("gspo", True),
+                            ("cispo", True), ("reinforce_zero", False))
+          for noise in (0.0, 0.6)]
+    return _sanitize({
+        "dlm_multiepoch": dlm,
+        "rlvr_compare": [{k: v for k, v in row.items() if k not in {"curves", "reward_curve"}}
+                         | {"final_metrics": {k: v[-1] for k, v in row["curves"].items()}} for row in rl],
+        "gym_demo": run_gym_demo(),
+    })
+
+
+def export_observatory_data(output_dir: str | Path = "website/src/data", fast: bool = False) -> tuple[Path, Path]:
+    """Export benchmark, ablations, conjectures, vertical tracks and the research atlas."""
+    from .runner import run_full_benchmark
+    from .ablations import run_all_ablation_suites
+    from .conjectures import run_all_conjectures
+
+    benchmark = run_full_benchmark(fast=fast)
+    benchmark["ablations"] = run_all_ablation_suites(fast=fast)
+    benchmark["conjectures"] = run_all_conjectures(fast=fast)
+    benchmark["vertical_tracks"] = run_vertical_tracks(fast=fast)
+    atlas = _build_research_atlas()
+    # Serialize everything before writing: malformed metadata must not truncate an export.
+    documents = [json.dumps(_sanitize(data), ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
+                 for data in (_compact_benchmark(benchmark), atlas)]
+    if any("/Users/" in document for document in documents):
+        raise ValueError("Local user path in observatory export")
+    directory = Path(output_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    paths = (directory / "benchmark_data.json", directory / "research_atlas.json")
+    for path, document in zip(paths, documents):
+        path.write_text(document, encoding="utf-8")
+    return paths

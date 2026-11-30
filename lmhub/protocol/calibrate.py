@@ -1,0 +1,209 @@
+"""Cost-only width calibration and fail-closed protocol admission."""
+from __future__ import annotations
+
+import math
+from typing import Any
+
+from lmhub.models.config import LMConfig
+from .compute import OPTIMIZER_COST_KEYS, audit_model_cost
+from .spec import Protocol
+
+
+def calibrate_to_anchor(
+    config: LMConfig,
+    anchor_flops_per_token: float,
+    tolerance: float = 0.01,
+    step: int | None = None,
+    min_mult: float | None = None,
+    max_mult: float | None = None,
+    optimizer_step_tokens: int | None = None,
+    optimizer: str = "muon_hybrid",
+) -> tuple[LMConfig, dict[str, Any]]:
+    """Calibrate only FFN/MoE width so FLOPs/token match the anchor within tolerance."""
+    if not math.isfinite(anchor_flops_per_token) or anchor_flops_per_token <= 0:
+        raise ValueError("anchor_flops_per_token must be finite and positive")
+    if not 0 <= tolerance < 1:
+        raise ValueError("invalid tolerance")
+
+    is_moe = config.ffn in ("moe", "latent_moe")
+    field = "moe_expert_dim" if is_moe else "d_ff"
+    eff_min = (0.25 if is_moe else 0.5) if min_mult is None else min_mult
+    eff_max = (4.0 if is_moe else 6.0) if max_mult is None else max_mult
+    if not 0 < eff_min <= eff_max:
+        raise ValueError("invalid width search bounds")
+
+    if optimizer not in OPTIMIZER_COST_KEYS:
+        raise ValueError("Optimizer has no verified analytical cost rule")
+    opt_key = OPTIMIZER_COST_KEYS[optimizer]
+    eval_cache: dict[int, tuple[LMConfig, dict[str, Any]]] = {}
+
+    def _search(grid_step: int) -> tuple[LMConfig, dict[str, Any], float]:
+        lo = max(1, math.ceil(config.d_model * eff_min / grid_step))
+        hi = max(lo, math.floor(config.d_model * eff_max / grid_step))
+
+        def evaluate(index: int) -> float:
+            width = index * grid_step
+            if width not in eval_cache:
+                candidate = config.with_updates(**{field: width})
+                audit = audit_model_cost(candidate, optimizer_step_tokens=optimizer_step_tokens)
+                if audit.get("unknown_ops"):
+                    raise ValueError(f"Cost trace has unknown operations: {sorted(audit['unknown_ops'])}")
+                cost = audit["flops_per_token_by_optimizer"].get(opt_key, audit["flops_per_token"])
+                if not math.isfinite(cost) or cost <= 0:
+                    raise ValueError("invalid audited cost")
+                eval_cache[width] = (candidate, audit)
+            _, aud = eval_cache[width]
+            return aud["flops_per_token_by_optimizer"].get(opt_key, aud["flops_per_token"])
+
+        lower, upper = lo, hi
+        f_lo = evaluate(lo)
+        f_hi = evaluate(hi)
+        if f_lo < anchor_flops_per_token < f_hi and hi - lo > 2:
+            est = max(lo + 1, min(hi - 1, round(
+                lo + (anchor_flops_per_token - f_lo) / (f_hi - f_lo) * (hi - lo))))
+            f_est = evaluate(est)
+            neighbor = min(hi, est + 1) if f_est < anchor_flops_per_token else max(lo, est - 1)
+            f_nb = evaluate(neighbor)
+            left, right = sorted((est, neighbor))
+            f_left, f_right = (f_est, f_nb) if est == left else (f_nb, f_est)
+            # The secant proposes widths only; exact adjacent audits certify the
+            # crossing for the same monotone cost assumption as binary search.
+            # Keep the original search if sampled costs violate monotonicity.
+            if f_lo <= f_left < f_right <= f_hi:
+                if f_left < anchor_flops_per_token <= f_right:
+                    lower, upper = right, left
+                elif f_right < anchor_flops_per_token:
+                    lower = right + 1
+                else:
+                    upper = left - 1
+        while lower <= upper:
+            middle = (lower + upper) // 2
+            cost = evaluate(middle)
+            if cost < anchor_flops_per_token:
+                lower = middle + 1
+            else:
+                upper = middle - 1
+        for i in (upper, lower):
+            if lo <= i <= hi:
+                evaluate(i)
+        best_width = min(
+            (idx * grid_step for idx in range(lo, hi + 1) if (idx * grid_step) in eval_cache),
+            key=lambda w: abs(eval_cache[w][1]["flops_per_token_by_optimizer"].get(opt_key, eval_cache[w][1]["flops_per_token"]) / anchor_flops_per_token - 1),
+        )
+        cand, aud = eval_cache[best_width]
+        err = abs(aud["flops_per_token_by_optimizer"].get(opt_key, aud["flops_per_token"]) / anchor_flops_per_token - 1)
+        return cand, aud, err
+
+    primary_step = (8 if is_moe else 16) if step is None else step
+    if primary_step < 1:
+        raise ValueError("step must be positive")
+    candidate, audit, error = _search(primary_step)
+    # Fine fallback to step=8 if caller used default coarse step and hit boundary quantization.
+    if error > tolerance and step is None and primary_step > 8:
+        fine_cand, fine_aud, fine_err = _search(8)
+        if fine_err < error:
+            candidate, audit, error = fine_cand, fine_aud, fine_err
+
+    audit_copy = dict(audit)
+    audit_copy["optimizer"] = optimizer
+    audit_copy["flops_per_token"] = audit["flops_per_token_by_optimizer"].get(opt_key, audit["flops_per_token"])
+    lo_px = math.ceil(config.d_model * eff_min / primary_step) * primary_step
+    hi_px = math.floor(config.d_model * eff_max / primary_step) * primary_step
+    return candidate, dict(
+        matched=error <= tolerance,
+        rel_error=error,
+        tolerance=tolerance,
+        anchor_flops_per_token=anchor_flops_per_token,
+        adjusted_field=field,
+        original_width=getattr(config, field),
+        calibrated_width=getattr(candidate, field),
+        evaluations=len(eval_cache),
+        search_bounds=[lo_px, hi_px],
+        audit=audit_copy,
+        reasons=[] if error <= tolerance else ["No grid width within tolerance in the requested range"],
+    )
+
+
+def admit_config(
+    config: LMConfig,
+    anchor_flops_per_token: float,
+    protocol: Protocol,
+    optimizer_step_tokens: int | None = None,
+) -> dict[str, Any]:
+    reasons: list[str] = []
+    audit: dict[str, Any] = {}
+    error = float("inf")
+    if config.seq_len != protocol.seq_len:
+        reasons.append("Configuration sequence length does not match protocol")
+    if config.vocab_size != protocol.vocab_size:
+        reasons.append("Configuration vocabulary does not match protocol")
+    if config.precision_sim != protocol.precision:
+        reasons.append("Configuration precision does not match protocol")
+    if not math.isfinite(anchor_flops_per_token) or anchor_flops_per_token <= 0:
+        reasons.append("Anchor FLOPs must be finite and positive")
+    else:
+        try:
+            step_tokens = optimizer_step_tokens
+            audit = audit_model_cost(
+                config,
+                seq_len=protocol.seq_len,
+                optimizer_step_tokens=step_tokens,
+            )
+            optimizer = protocol.optimizer
+            optimizer_key = OPTIMIZER_COST_KEYS.get(optimizer, optimizer)
+            if optimizer_key not in audit["optimizer_flops_by_name"]:
+                reasons.append("Protocol optimizer has no verified analytical cost rule")
+            else:
+                if protocol.global_batch_tokens <= 0:
+                    raise ValueError("global_batch_tokens must be positive")
+                audit = dict(audit)
+                audit["optimizer"] = optimizer
+                audit["flops_per_token"] = audit["flops_per_token_by_optimizer"][optimizer_key]
+                error = abs(audit["flops_per_token"] / anchor_flops_per_token - 1)
+            if audit.get("unknown_ops"):
+                reasons.append("Unaccounted operations in cost trace: " + ", ".join(sorted(audit["unknown_ops"])))
+            if not math.isfinite(error) or error > protocol.preflight_flops_tol:
+                reasons.append("Preflight FLOPs deviation exceeds protocol tolerance")
+        except Exception as exc:
+            reasons.append("Cost audit failed: " + type(exc).__name__)
+    return {"admitted": not reasons, "rel_error": error, "reasons": reasons, "audit": audit}
+
+
+def calibrate_triple_aligned(
+    config: LMConfig,
+    anchor_audit: dict[str, Any],
+    tolerance: float = 0.02,
+    optimizer_step_tokens: int | None = None,
+    *,
+    step: int | None = None,
+    min_mult: float | None = None,
+    max_mult: float | None = None,
+    optimizer: str = "muon_hybrid",
+) -> tuple[LMConfig, dict[str, Any]]:
+    """Calibrate compute to anchor and report SMELT triple-alignment gaps (FLOPs, Params, Cache)."""
+    calibrated, cal_info = calibrate_to_anchor(
+        config,
+        anchor_audit["flops_per_token"],
+        tolerance=tolerance,
+        optimizer_step_tokens=optimizer_step_tokens or anchor_audit.get("optimizer_step_tokens"),
+        step=step,
+        min_mult=min_mult,
+        max_mult=max_mult,
+        optimizer=optimizer,
+    )
+    cand_audit = cal_info["audit"]
+    anchor_active = max(1, int(anchor_audit.get("params_active", anchor_audit.get("params_total", 1))))
+    cand_active = int(cand_audit.get("params_active", cand_audit.get("params_total", 0)))
+    anchor_cache = int(anchor_audit.get("kv_or_state_bytes_per_token", 0)) * int(anchor_audit.get("seq_len", config.seq_len)) + int(anchor_audit.get("fixed_state_bytes", 0))
+    cand_cache = int(cand_audit.get("kv_or_state_bytes_per_token", 0)) * int(cand_audit.get("seq_len", calibrated.seq_len)) + int(cand_audit.get("fixed_state_bytes", 0))
+    param_ratio = cand_active / anchor_active
+    cache_ratio = cand_cache / max(1, anchor_cache)
+    return calibrated, {
+        **cal_info,
+        "triple_alignment": {
+            "flops_rel_err": cal_info["rel_error"],
+            "active_param_ratio": param_ratio,
+            "cache_bytes_ratio": cache_ratio,
+            "triple_aligned": cal_info["matched"] and abs(param_ratio - 1.0) <= 0.15 and cache_ratio <= 1.25,
+        },
+    }

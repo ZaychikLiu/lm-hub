@@ -1,0 +1,204 @@
+"""Deterministic local shard streaming, boundary-aware packing and split isolation."""
+from __future__ import annotations
+
+import hashlib
+from numbers import Integral
+from pathlib import Path
+from collections.abc import Mapping
+
+from torch.utils.data import IterableDataset
+
+from .tokenizer import ByteTokenizer
+
+
+class ShardDataset(IterableDataset):
+    """Re-iterable local documents in sorted shard order; no implicit shuffling.
+
+    Text files stream one line/document at a time (newlines are preserved).
+    JSONL/Parquet use ``text_key`` or a pre-tokenized ``tokens_key`` column.
+    Headerless binary files require an explicit known uint16/uint32 layout;
+    ``binary_dtype`` defaults to little-endian uint16. Binary chunk boundaries
+    are storage boundaries, not known document boundaries. No EOS is inserted
+    here. DataLoader workers partition shards deterministically; distributed
+    ranks can use ``rank`` and ``world_size``.
+    """
+
+    def __init__(self, shards, tokenizer=None, *, binary_dtype="uint16", chunk_size=65536,
+                 text_key="text", tokens_key="input_ids", rank=0, world_size=1):
+        super().__init__()
+        if isinstance(shards, (str, Path)):
+            shards = [shards]
+        self.shards = tuple(sorted((Path(p) for p in shards), key=str))
+        if not self.shards:
+            raise ValueError("At least one shard is required")
+        if len({p.resolve() for p in self.shards}) != len(self.shards):
+            raise ValueError("Duplicate shards")
+        for path in self.shards:
+            if not path.is_file():
+                raise FileNotFoundError(path)
+            if path.suffix.lower() not in {".txt", ".jsonl", ".bin", ".parquet"}:
+                raise ValueError(f"Unsupported shard format: {path.suffix}")
+        dtypes = {"uint16": "<u2", "uint32": "<u4", "<u2": "<u2", "<u4": "<u4"}
+        if binary_dtype not in dtypes:
+            raise ValueError("binary_dtype must be uint16 or uint32 (little-endian)")
+        if not isinstance(chunk_size, int) or chunk_size < 1:
+            raise ValueError("chunk_size must be a positive integer")
+        if not isinstance(world_size, int) or not isinstance(rank, int) or not 0 <= rank < world_size:
+            raise ValueError("Require world_size > 0 and 0 <= rank < world_size")
+        self.tokenizer = tokenizer if tokenizer is not None else ByteTokenizer()
+        self.binary_dtype, self.chunk_size = dtypes[binary_dtype], chunk_size
+        self.text_key, self.tokens_key = text_key, tokens_key
+        self.rank, self.world_size = rank, world_size
+
+    def _record(self, record):
+        if not isinstance(record, Mapping):
+            raise ValueError("Each record must be a mapping")
+        if self.tokens_key in record and record[self.tokens_key] is not None:
+            tokens = record[self.tokens_key]
+            if not isinstance(tokens, list) or any(not isinstance(t, Integral) or t < 0 for t in tokens):
+                raise ValueError("Pre-tokenized records must contain a list of nonnegative integers")
+            return list(tokens)
+        text = record.get(self.text_key)
+        if not isinstance(text, str):
+            raise ValueError(f"Record requires string {self.text_key!r} or list {self.tokens_key!r}")
+        return self.tokenizer.encode(text)
+
+    def __iter__(self):
+        import json
+        # torch is a core dependency, but avoid loading it just to import data.
+        from torch.utils.data import get_worker_info
+        worker = get_worker_info()
+        worker_id, workers = (worker.id, worker.num_workers) if worker else (0, 1)
+        shards = self.shards[self.rank::self.world_size][worker_id::workers]
+        for path in shards:
+            suffix = path.suffix.lower()
+            if suffix == ".bin":
+                import numpy as np
+                dtype = np.dtype(self.binary_dtype)
+                if path.stat().st_size % dtype.itemsize:
+                    raise ValueError(f"Binary shard size is not divisible by {dtype.itemsize}: {path.name}")
+                with path.open("rb") as stream:
+                    while True:
+                        chunk = np.fromfile(stream, dtype=dtype, count=self.chunk_size)
+                        if not len(chunk):
+                            break
+                        yield chunk.astype("int64").tolist()
+            elif suffix == ".parquet":
+                try:
+                    import pyarrow.parquet as pq
+                except ImportError as exc:
+                    raise ImportError("Parquet shards require optional package 'pyarrow' (pip install pyarrow)") from exc
+                parquet = pq.ParquetFile(path)
+                columns = [k for k in (self.text_key, self.tokens_key) if k in parquet.schema.names]
+                if not columns:
+                    raise ValueError("Parquet shard has no text or token column")
+                for batch in parquet.iter_batches(batch_size=self.chunk_size, columns=columns):
+                    for record in batch.to_pylist():
+                        yield self._record(record)
+            else:
+                with path.open(encoding="utf-8") as stream:
+                    for line in stream:
+                        if suffix == ".txt":
+                            yield self.tokenizer.encode(line)
+                        elif line.strip():
+                            yield self._record(json.loads(line))
+
+
+def pack_sequences_varlen(sequences: list[list[int]], max_seq_len: int, eos_id: int,
+                          doc_mask_ratio: float = 0.0) -> dict:
+    """Flatten aligned causal pairs with independent segments of at most max_seq_len.
+
+    Each document gets a terminal EOS if absent. Chunking preserves every
+    next-token transition (including the last token -> EOS), without predicting
+    the next document's first token. ``cu_seqlens`` is int32 for varlen kernels;
+    callers MUST pass it to a boundary-aware model/kernel to isolate attention.
+    There is no padding or cross-document loss. Empty documents have no pairs.
+    ``doc_mask_ratio`` independently inserts a block boundary before each interior
+    input token with this probability, restricting causal attention to its block.
+    Targets are preserved. Sampling uses the torch CPU RNG; zero consumes no RNG
+    and retains the original packing. Callers must honor ``cu_seqlens``.
+    """
+    import torch
+    if not isinstance(max_seq_len, int) or max_seq_len < 1:
+        raise ValueError("max_seq_len must be a positive integer")
+    if not isinstance(eos_id, Integral) or eos_id < 0:
+        raise ValueError("eos_id must be a nonnegative integer")
+    if not 0.0 <= doc_mask_ratio <= 1.0:
+        raise ValueError("doc_mask_ratio must be in [0, 1]")
+    inputs, targets, cumulative = [], [], [0]
+    for sequence in sequences:
+        if any(not isinstance(t, Integral) or t < 0 for t in sequence):
+            raise ValueError("Sequences must contain nonnegative integer token IDs")
+        tokens = list(sequence)
+        if not tokens:
+            continue
+        if tokens[-1] != eos_id:
+            tokens.append(int(eos_id))
+        for start in range(0, len(tokens) - 1, max_seq_len):
+            end = min(start + max_seq_len, len(tokens) - 1)
+            offset = len(inputs)
+            inputs.extend(tokens[start:end])
+            targets.extend(tokens[start + 1:end + 1])
+            if doc_mask_ratio > 0:
+                boundaries = torch.rand(end - start - 1) < doc_mask_ratio
+                cumulative.extend(offset + i + 1 for i, split in enumerate(boundaries.tolist()) if split)
+            cumulative.append(len(inputs))
+    lengths = [b - a for a, b in zip(cumulative, cumulative[1:])]
+    return {"input_ids": torch.tensor(inputs, dtype=torch.long),
+            "targets": torch.tensor(targets, dtype=torch.long),
+            "cu_seqlens": torch.tensor(cumulative, dtype=torch.int32),
+            "max_seqlen": max(lengths, default=0)}
+
+
+class SplitManager:
+    """Reject shared paths, symlinks/hardlinks and identical shard contents.
+
+    This enforces shard-level separation, not semantic deduplication of documents
+    across different shards. Manifests are mappings from the three split names
+    to path iterables. Content hashing streams files and does not store paths in
+    audit ledgers. Instances revalidate before returning a split to detect edits.
+    """
+    names = ("train", "dev", "heldout_val")
+
+    def __init__(self, manifests=None, *, train=None, dev=None, heldout_val=None):
+        if manifests is not None and any(v is not None for v in (train, dev, heldout_val)):
+            raise ValueError("Supply either manifests or named split arguments")
+        manifests = manifests if manifests is not None else dict(train=train, dev=dev, heldout_val=heldout_val)
+        if set(manifests) != set(self.names):
+            raise ValueError("Exactly train, dev and heldout_val manifests are required")
+        self._manifests = {}
+        for name in self.names:
+            paths = manifests[name]
+            if paths is None or isinstance(paths, (str, Path)):
+                raise ValueError(f"{name} must be a nonempty iterable of shard paths")
+            self._manifests[name] = tuple(sorted((Path(p).resolve() for p in paths), key=str))
+            if not self._manifests[name]:
+                raise ValueError(f"Empty {name} manifest")
+        self.validate()
+
+    def validate(self):
+        seen_paths, seen_inodes, seen_hashes = {}, {}, {}
+        for name, paths in self._manifests.items():
+            for path in paths:
+                stat = path.stat()
+                if not path.is_file():
+                    raise ValueError("Shard must be a file")
+                digest = hashlib.sha256()
+                with path.open("rb") as stream:
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                for seen, key in ((seen_paths, path), (seen_inodes, (stat.st_dev, stat.st_ino)),
+                                  (seen_hashes, digest.hexdigest())):
+                    if key in seen:
+                        raise ValueError(f"Shard overlap/duplicate between {seen[key]} and {name}")
+                    seen[key] = name
+        return True
+
+    def get_shards(self, split):
+        if split not in self.names:
+            raise ValueError(f"Unknown split: {split}")
+        self.validate()
+        return self._manifests[split]
+
+    def __getitem__(self, split):
+        return self.get_shards(split)

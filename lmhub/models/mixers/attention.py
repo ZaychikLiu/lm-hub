@@ -1,0 +1,519 @@
+"""Portable dense attention, latent attention and shared-KV reference mixers."""
+from __future__ import annotations
+
+import math
+import torch
+from torch import Tensor, nn
+from torch.nn import functional as F
+
+from ..config import LMConfig
+from ..norms import RMSNorm
+from ..pe import RotaryEmbedding, RoPE2D, GRAPERotaryEmbedding, DroPE, InklingRelPosBias, apply_rotary_emb, build_alibi_bias
+from .modifiers import OutputGate, CausalShortConv1d, DiffAttnV2, apply_learnable_sink, apply_xsa, _safe_float
+
+
+def flashbias_absorb(q: Tensor, k: Tensor, u: Tensor, v: Tensor, scale: float):
+    """Return Q', K' with Q'K'^T = scale QK^T + UV^T (no bias matrix).
+
+    The caller must use unit score scale on the augmented dot product.
+    """
+    if scale < 0:
+        raise ValueError("score scale must be nonnegative")
+    root = math.sqrt(scale)
+    return torch.cat((q * root, u), -1), torch.cat((k * root, v), -1)
+
+
+def _entmax_bisect(scores: Tensor, mask: Tensor, alpha: float) -> Tensor:
+    """Alpha-entmax threshold solved by fixed bisection, including exact zeros."""
+    if not 1 < alpha <= 2:
+        raise ValueError("entmax_alpha must be in (1, 2]")
+    z = (alpha - 1) * scores
+    z = z.masked_fill(~mask, -torch.inf)
+    hi = z.amax(-1, keepdim=True)
+    lo = hi - 1
+    for _ in range(50):
+        mid = (lo + hi) * 0.5
+        mass = (z - mid).clamp_min(0).pow(1 / (alpha - 1)).sum(-1, keepdim=True)
+        lo, hi = torch.where(mass > 1, mid, lo), torch.where(mass > 1, hi, mid)
+    p = (z - (lo + hi) * 0.5).clamp_min(0).pow(1 / (alpha - 1))
+    return p / p.sum(-1, keepdim=True).clamp_min(1e-20)
+
+
+class _Entmax(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, scores, mask, alpha):
+        p = _entmax_bisect(scores, mask, alpha)
+        ctx.save_for_backward(p)
+        ctx.alpha = alpha
+        return p
+
+    @staticmethod
+    def backward(ctx, grad):
+        (p,) = ctx.saved_tensors
+        support = torch.where(p > 0, p.clamp_min(1e-30).pow(2 - ctx.alpha), 0)
+        mean = (grad * support).sum(-1, keepdim=True) / support.sum(-1, keepdim=True).clamp_min(1e-20)
+        return support * (grad - mean), None, None
+
+
+def _entmax(scores, mask, alpha):
+    return _Entmax.apply(scores, mask, alpha)
+
+
+def _heads(x: Tensor, n_heads: int) -> Tensor:
+    return x.reshape(x.shape[0], x.shape[1], n_heads, -1).transpose(1, 2)
+
+
+def _expand_heads(x: Tensor, heads: int) -> Tensor:
+    if heads % x.shape[1]:
+        raise ValueError("KV head count must divide query head count")
+    return x.repeat_interleave(heads // x.shape[1], dim=1)
+
+
+def _value_like(value: Tensor, target: Tensor) -> Tensor:
+    """Accept either projected BH TD values or flattened BTD memory values."""
+    if value.ndim == 3:
+        value = _heads(value, target.shape[1])
+    if value.shape[1] != target.shape[1]:
+        value = _expand_heads(value, target.shape[1])
+    if value.shape != target.shape:
+        raise ValueError(f"Value shape {value.shape} does not match {target.shape}")
+    return value
+
+
+def _rope(config: LMConfig, dim: int, pe_type: str):
+    if pe_type in ("nope", "alibi"):
+        return None
+    if pe_type == "rope_2d":
+        return RoPE2D(dim, base=config.rope_base, grid_width=max(1, config.window_size))
+    if pe_type == "grape":
+        return GRAPERotaryEmbedding(dim, base=config.rope_base)
+    if pe_type == "drope":
+        return DroPE(dim, config.drope_drop_step, base=config.rope_base)
+    return RotaryEmbedding(dim, base=config.rope_base,
+                           yarn_scale=config.yarn_scale if pe_type == "yarn" else 1.0,
+                           partial_ratio=config.partial_rope_ratio if pe_type == "partial_rope" else 1.0,
+                           fope=pe_type == "fope")
+
+
+def _apply_position(rotary, q, k, shared=False):
+    if rotary is None:
+        return q, k
+    if isinstance(rotary, GRAPERotaryEmbedding):
+        return rotary(q, offset=k.shape[-2] - q.shape[-2]), k if shared else rotary(k)
+    cos, sin = rotary(k.shape[-2], device=q.device, dtype=q.dtype)
+    return (apply_rotary_emb(q, cos[-q.shape[-2]:], sin[-q.shape[-2]:]),
+            k if shared else apply_rotary_emb(k, cos, sin))
+
+
+class StandardAttentionMixer(nn.Module):
+    """Explicit FP32 attention and portable mechanism-level variants.
+
+    CSA2 routes completed compressed blocks; KSA reads all completed summaries;
+    Maglev adds evicted-block memory to a sliding window; NHA combines causal
+    normalized slots with local attention. Orthros uses a preceding-token cache
+    when no shared temporal cache is supplied. These are reference mechanisms,
+    not upstream checkpoint-compatible reproductions or optimized kernels.
+    """
+    def __init__(self, config: LMConfig, layer_idx: int, mixer_type: str, pe_type: str):
+        super().__init__()
+        self.config, self.layer_idx = config, layer_idx
+        self.mixer_type, self.pe_type = mixer_type, pe_type
+        self.n_heads, self.head_dim = config.n_heads, config.head_dim
+        if mixer_type == "lfm2_conv":
+            self.conv_in = nn.Linear(config.d_model, 3 * config.d_model, bias=False)
+            self.short_conv = CausalShortConv1d(config.d_model, config.conv_kernel_size)
+            self.conv_out = nn.Linear(config.d_model, config.d_model, bias=False)
+            self.rotary = None
+            self.last_telemetry = {}
+            return
+        self.n_kv_heads = (1 if mixer_type == "mqa" else
+                           config.n_heads if mixer_type in ("mha", "gva") else config.n_kv_heads)
+        if self.n_heads % self.n_kv_heads:
+            raise ValueError("n_kv_heads must divide n_heads")
+        self.diff_mode = getattr(config, "diff_attn_v2_mode", "split_gn")
+        self.query_heads = self.n_heads * (2 if config.use_diff_attn_v2 and self.diff_mode == "published" else 1)
+        self.q_proj = nn.Linear(config.d_model, self.query_heads * self.head_dim, bias=False)
+        self.v_proj = None if mixer_type == "mova" else nn.Linear(config.d_model, self.n_kv_heads * self.head_dim, bias=False)
+        # kv_equal ties the content projection; positional K rotation and key
+        # normalization remain separate from the value representation.
+        self.k_proj = None if mixer_type == "gva" or getattr(config, "kv_equal", False) else nn.Linear(config.d_model, self.n_kv_heads * self.head_dim, bias=False)
+        if mixer_type == "gva":
+            self.v_to_k = nn.Parameter(torch.eye(self.head_dim).repeat(self.n_heads, 1, 1))
+        self.q_norm = RMSNorm(self.head_dim, config.norm_eps) if config.qk_norm and not config.key_norm_only else nn.Identity()
+        self.k_norm = RMSNorm(self.head_dim, config.norm_eps) if config.qk_norm or config.key_norm_only or mixer_type == "gva" else nn.Identity()
+        self.v_norm = RMSNorm(self.head_dim, config.norm_eps) if config.v_norm else nn.Identity()
+        self.rotary = _rope(config, self.head_dim, pe_type)
+        self.out_proj = nn.Linear(self.n_heads * self.head_dim, config.d_model, bias=False)
+        self.output_gate = OutputGate(config.d_model, self.n_heads, self.head_dim, config.output_gate)
+        self.value_mix_logit = nn.Parameter(torch.zeros(()))
+        self.sink_bias = nn.Parameter(torch.zeros(self.n_heads)) if config.learnable_sink else None
+        self.forget_proj = nn.Linear(config.d_model, self.n_heads) if mixer_type == "fox" else None
+        self.q2_proj = nn.Linear(config.d_model, self.n_heads * self.head_dim, bias=False) if config.use_softdelta else None
+        self.delta_logit = nn.Parameter(torch.zeros(self.n_heads)) if config.use_softdelta else None
+        self.value_embed = nn.Embedding(config.vocab_size, self.n_kv_heads * self.head_dim) if config.use_value_embed else None
+        self.inkling = InklingRelPosBias(config.d_model, self.n_heads,
+            d_rel=getattr(config, "inkling_d_rel", 16), rel_extent=getattr(config, "inkling_rel_extent", 128),
+            scale_by_sqrt_d=getattr(config, "inkling_scale_by_sqrt_d", False)) if mixer_type == "inkling_rel" else None
+        self.diff_attn = DiffAttnV2(self.head_dim, mode=self.diff_mode,
+            d_model=config.d_model if self.diff_mode == "published" else None,
+            n_heads=self.n_heads if self.diff_mode == "published" else None) if config.use_diff_attn_v2 else None
+        self.wall_gate = nn.Linear(config.d_model, self.n_heads * self.head_dim) if mixer_type == "wall_attn" else None
+        if mixer_type == "multimax":
+            self.multimax_slopes = nn.Parameter(torch.zeros(3))
+            self.multimax_bounds = nn.Parameter(torch.tensor([-1.0, 1.0]))
+        if mixer_type == "fix":
+            self.fine_forget = nn.Linear(config.d_model, self.n_heads * self.head_dim)
+            self.post_norm = RMSNorm(self.head_dim, config.norm_eps)
+        if mixer_type == "gau_relu2":
+            self.gau_gate = nn.Linear(config.d_model, self.n_heads * self.head_dim)
+        if mixer_type == "mova":
+            self.value_experts = nn.ModuleList([nn.Linear(config.d_model, self.n_kv_heads * self.head_dim, bias=False)
+                                               for _ in range(config.moe_num_experts)])
+            self.value_router = nn.Linear(config.d_model, config.moe_num_experts, bias=False)
+        if mixer_type in {"csa2", "ksa", "maglev", "nha"}:
+            self.branch_gate = nn.Linear(config.d_model, self.n_heads)
+        if mixer_type == "nha":
+            self.slot_proj = nn.Linear(config.d_model, self.n_kv_heads * config.gsa_num_slots)
+        self.last_telemetry = {}
+
+    def set_step(self, step: int) -> None:
+        if isinstance(self.rotary, DroPE):
+            self.rotary.set_step(step)
+
+    def _project(self, x: Tensor, shared_kv=None):
+        q = self.q_norm(_heads(self.q_proj(x), self.query_heads))
+        source = x
+        if self.mixer_type == "kv_mirror" and isinstance(shared_kv, dict):
+            source = shared_kv["kv_mirror_h"]
+            shared_kv = None
+        if self.mixer_type == "orthros" and shared_kv is None:
+            # Temporal encoder cache: only the preceding hidden state is visible.
+            source = torch.cat((torch.zeros_like(x[:, :1]), x[:, :-1]), 1)
+        if self.mixer_type == "gva":
+            # K = KeyNorm(V) W^T; move W to the query to avoid a K projection.
+            q = torch.einsum("bhti,hij->bhtj", q, self.v_to_k.repeat_interleave(self.query_heads // self.n_heads, 0))
+        if shared_kv is None:
+            if self.mixer_type == "mova":
+                with torch.autocast(device_type=source.device.type, enabled=False):
+                    logits = F.linear(source.float(), self.value_router.weight.float())
+                    top = logits.topk(min(self.config.moe_top_k, len(self.value_experts)), -1).indices
+                    route = logits.masked_fill(~torch.zeros_like(logits, dtype=torch.bool).scatter(-1, top, True), -torch.inf).softmax(-1)
+                values = torch.stack([expert(source) for expert in self.value_experts], -2)
+                v = self.v_norm(_heads((values.float() * route[..., None]).sum(-2).to(x.dtype), self.n_kv_heads))
+            else:
+                v = self.v_norm(_heads(self.v_proj(source), self.n_kv_heads))
+            k = self.k_norm(v if self.k_proj is None else _heads(self.k_proj(source), self.n_kv_heads))
+        else:
+            k, v = shared_kv
+        q, k = _apply_position(self.rotary, q, k, shared_kv is not None)
+        return q, k, v
+
+    def _summary_attention(self, x, q, k, v, scores, causal):
+        """Dense reference for compressed history and independent local softmax.
+
+        Only completed blocks are summarized. NHA instead maintains causal
+        normalized slots. These mechanisms do not emulate upstream kernels or
+        cross-layer CSA2 index reuse.
+        """
+        b, h, t, d = q.shape
+        s = k.shape[-2]
+        if t != s:
+            raise ValueError("Summary references require aligned full sequences")
+        pos = torch.arange(t, device=x.device)
+        local = causal & (pos[None, :] > pos[:, None] - max(1, self.config.window_size))
+        local_out = scores.masked_fill(~local, -torch.inf).softmax(-1) @ v
+        if self.mixer_type == "nha":
+            slots = self.config.gsa_num_slots
+            assignment = F.linear(x.float(), self.slot_proj.weight.float(), self.slot_proj.bias.float())
+            assignment = assignment.reshape(b, t, self.n_kv_heads, slots).transpose(1, 2).softmax(-1)
+            assignment = _expand_heads(assignment, h)
+            mass = assignment.cumsum(-2, dtype=torch.float32).clamp_min(1e-6)
+            sk = (assignment[..., None] * k.unsqueeze(-2)).cumsum(2, dtype=torch.float32) / mass[..., None]
+            sv = (assignment[..., None] * v.unsqueeze(-2)).cumsum(2, dtype=torch.float32) / mass[..., None]
+            p = (q.unsqueeze(-2) * sk).sum(-1).div(math.sqrt(d)).softmax(-1)
+            memory_out = (p.unsqueeze(-1) * sv).sum(-2)
+        else:
+            block = max(1, self.config.sparse_block_size)
+            count = (t + block - 1) // block
+            padding = count * block - t
+            def pool(z):
+                padded = F.pad(z, (0, 0, 0, padding))
+                return padded.reshape(b, h, count, block, d).mean(-2)
+            sk, sv = pool(k), pool(v)
+            ends = (torch.arange(count, device=x.device) + 1) * block - 1
+            valid = ends[None, :] <= pos[:, None]
+            if self.mixer_type == "maglev":
+                valid = valid & (ends[None, :] <= pos[:, None] - max(1, self.config.window_size))
+            logits = q @ sk.transpose(-1, -2) / math.sqrt(d)
+            logits = logits.masked_fill(~valid, -torch.inf)
+            if self.mixer_type == "csa2":
+                indices = logits.topk(min(max(1, self.config.sparse_topk), count), -1).indices
+                chosen = torch.zeros_like(logits, dtype=torch.bool).scatter(-1, indices, True)
+                valid = valid & chosen
+            present = valid.any(-1, keepdim=True)
+            logits = torch.where(present, logits.masked_fill(~valid, -torch.inf), torch.zeros_like(logits))
+            p = logits.softmax(-1) * valid
+            memory_out = p @ sv
+        gate = F.linear(x.float(), self.branch_gate.weight.float(), self.branch_gate.bias.float()).transpose(1, 2).sigmoid().unsqueeze(-1)
+        return local_out * (1 - gate) + memory_out * gate
+
+    def _attend(self, x: Tensor, q: Tensor, k: Tensor, v: Tensor):
+        cfg = self.config
+        t, s = q.shape[-2], k.shape[-2]
+        k, v = _expand_heads(k, self.n_heads), _expand_heads(v, self.n_heads)
+        # Autocast must not silently downcast attention scores or gate cumsums.
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            score_q = q[:, ::2] if self.query_heads != self.n_heads else q
+            scores = score_q.float() @ k.float().transpose(-1, -2) / math.sqrt(self.head_dim)
+            row = torch.arange(t, device=x.device) + s - t
+            col = torch.arange(s, device=x.device)
+            mask = col[None, :] <= row[:, None]
+            if self.mixer_type == "swa":
+                mask = mask & (col[None, :] > row[:, None] - cfg.window_size)
+            if self.forget_proj is not None:
+                log_f = F.logsigmoid(F.linear(x.float(), self.forget_proj.weight.float(), self.forget_proj.bias.float())).transpose(1, 2)
+                prefix = log_f.cumsum(-1, dtype=torch.float32)
+                if t != s:
+                    raise ValueError("Forgetting attention requires a full sequence")
+                scores = scores + prefix.unsqueeze(-1) - prefix.unsqueeze(-2)
+            bias = self.inkling(x.to(self.inkling.query.weight.dtype), s) if self.inkling is not None else None
+            if bias is not None:
+                scores = scores + bias
+            if self.wall_gate is not None:
+                if t != s:
+                    raise ValueError("Wall attention requires full-sequence gates")
+                g = _heads(F.linear(x.float(), self.wall_gate.weight.float(), self.wall_gate.bias.float()), self.n_heads)
+                prefix = F.logsigmoid(g).cumsum(-2, dtype=torch.float32)
+                # Clamp future differences before exp; those entries are masked.
+                decay = (prefix.unsqueeze(-2) - prefix.unsqueeze(-3)).clamp(max=0).exp()
+                scores = (score_q.float().unsqueeze(-2) * decay * k.float().unsqueeze(-3)).sum(-1) / math.sqrt(self.head_dim)
+            if self.mixer_type == "multimax":
+                slopes = self.multimax_slopes.float().exp()
+                low, high = self.multimax_bounds.float().sort().values.unbind()
+                scores = slopes[1] * scores + (slopes[0] - slopes[1]) * (scores - low).clamp(max=0) + (slopes[2] - slopes[1]) * (scores - high).clamp(min=0)
+            if self.pe_type == "alibi":
+                scores = scores + build_alibi_bias(self.n_heads, s, x.device, torch.float32)[..., -t:, :]
+            if cfg.logit_softcap > 0:
+                scores = cfg.logit_softcap * torch.tanh(scores / cfg.logit_softcap)
+            scores = scores.masked_fill(~mask, -torch.inf)
+            lse = torch.logsumexp(scores, dim=-1, keepdim=True)
+            probs = (_entmax(scores, mask, getattr(cfg, "entmax_alpha", 1.5))
+                     if self.mixer_type == "entmax_attn" else torch.softmax(scores, dim=-1))
+            weights = probs if self.diff_attn is None else self.diff_attn.weights(q, k, mask, bias, x=x)
+            if self.q2_proj is not None:
+                q2 = _heads(self.q2_proj(x.to(self.q2_proj.weight.dtype)), self.n_heads).float()
+                scores2 = q2 @ k.float().transpose(-1, -2) / math.sqrt(self.head_dim)
+                # Branch two is shifted strictly into the past: diagonal is zero.
+                past = col[None, :] < row[:, None]
+                scores2 = scores2.masked_fill(~(mask & past), -torch.inf)
+                valid = (mask & past).any(-1, keepdim=True)
+                p2 = torch.softmax(torch.where(valid, scores2, torch.zeros_like(scores2)), -1)
+                p2 = p2 * (mask & past)
+                weights = probs - torch.sigmoid(self.delta_logit)[None, :, None, None] * p2
+            if self.mixer_type == "gau_relu2":
+                weights = scores.masked_fill(~mask, 0).relu().square() / (row + 1).clamp_min(1)[:, None]
+            elif self.mixer_type == "row_l2_attn":
+                signed = scores.masked_fill(~mask, 0)
+                weights = signed / (signed.norm(dim=-1, keepdim=True) + cfg.norm_eps)
+            out = F.dropout(weights, cfg.dropout, self.training) @ v.float()
+            if self.mixer_type == "fix":
+                if t != s:
+                    raise ValueError("FiX requires full-sequence gates")
+                gates = _heads(F.linear(x.float(), self.fine_forget.weight.float(), self.fine_forget.bias.float()), self.n_heads)
+                prefix = F.logsigmoid(gates).cumsum(-2, dtype=torch.float32)
+                decay = (prefix.unsqueeze(-2) - prefix.unsqueeze(-3)).clamp(max=0).exp()
+                out = (weights.unsqueeze(-1) * decay * v.float().unsqueeze(-3)).sum(-2)
+                out = self.post_norm(out)
+            if self.mixer_type == "gau_relu2":
+                gate = _heads(F.linear(x.float(), self.gau_gate.weight.float(), self.gau_gate.bias.float()), self.n_heads)
+                out = out * F.silu(gate)
+            if self.mixer_type in {"csa2", "ksa", "maglev", "nha"}:
+                out = self._summary_attention(x, score_q.float(), k.float(), v.float(), scores, mask)
+            if self.diff_attn is not None:
+                out = self.diff_attn.normalize(out)
+            if self.sink_bias is not None:
+                out = apply_learnable_sink(out, lse, self.sink_bias[None, :, None, None])
+            if cfg.use_xsa:
+                out = apply_xsa(out, v[..., -t:, :].float())
+            with torch.no_grad():
+                self.last_telemetry = {
+                    "max_attn_logit": _safe_float(scores.amax()),
+                    "attn_entropy": _safe_float(-(probs * probs.clamp_min(1e-30).log()).sum(-1).mean()),
+                    "qk_norm_rms": _safe_float(((q.float().square().mean() + k.float().square().mean()) / 2).sqrt()),
+                }
+        return out.to(x.dtype)
+
+    def forward(self, x: Tensor, *, shared_kv=None, v0=None, v_aug=None, token_ids=None, exec_mode: str | None = None):
+        if self.mixer_type == "lfm2_conv":
+            a, b, c = self.conv_in(x).chunk(3, -1)
+            out = self.conv_out(a.sigmoid() * self.short_conv(b.sigmoid() * c))
+            return out, x.new_zeros(()), {"kv": None, "v": None, "telemetry": {}}
+        q, k, v = self._project(x, shared_kv)
+        if self.value_embed is not None and token_ids is not None:
+            if token_ids.shape != (x.shape[0], v.shape[-2]):
+                raise ValueError("Value embedding IDs must cover the entire KV sequence")
+            v = v + _expand_heads(_heads(self.value_embed(token_ids), self.n_kv_heads), v.shape[1])
+        # Expand values before residual mixing, allowing shared GQA/MQA caches.
+        v = _expand_heads(v, self.n_heads)
+        if v0 is not None:
+            a = self.value_mix_logit.sigmoid()
+            v = (1 - a) * v + a * _value_like(v0, v)
+        if v_aug is not None:
+            v = v + _value_like(v_aug, v)
+        out = self.output_gate(x, self._attend(x, q, k, v))
+        out = self.out_proj(out.transpose(1, 2).reshape(x.shape[0], x.shape[1], -1))
+        extras = {"kv": (k, v), "v": v, "telemetry": self.last_telemetry}
+        if self.mixer_type == "kv_mirror":
+            extras["kv_mirror_h"] = x
+        return out, x.new_zeros(()), extras
+
+
+class MLAMixer(nn.Module):
+    """DeepSeek-style latent KV with normalized bottlenecks and decoupled RoPE.
+
+    For one-token decode, the content key projection is absorbed into Q and
+    the value projection is applied after latent attention. Per-head QK norm
+    requires materialized keys and therefore uses the expanded reference path.
+    """
+    def __init__(self, config: LMConfig, layer_idx: int, pe_type: str):
+        super().__init__()
+        self.config, self.layer_idx, self.pe_type = config, layer_idx, pe_type
+        h, d, r = config.n_heads, (getattr(config, "mla_qk_nope_dim", 0) or config.head_dim), config.rope_head_dim
+        vd = getattr(config, "mla_v_head_dim", 0) or config.head_dim
+        self.value_dim = vd
+        self.n_heads, self.head_dim, self.rope_dim = h, d, r
+        self.q_down = nn.Linear(config.d_model, config.q_lora_rank, bias=False)
+        self.q_latent_norm = RMSNorm(config.q_lora_rank, config.norm_eps)
+        self.q_up = nn.Linear(config.q_lora_rank, h * (d + r), bias=False)
+        self.kv_down = nn.Linear(config.d_model, config.kv_lora_rank, bias=False)
+        self.kv_latent_norm = RMSNorm(config.kv_lora_rank, config.norm_eps)
+        self.k_up = nn.Linear(config.kv_lora_rank, h * d, bias=False)
+        self.v_up = nn.Linear(config.kv_lora_rank, h * vd, bias=False)
+        self.k_rope = nn.Linear(config.d_model, r, bias=False) if r else None
+        self.rotary = _rope(config, r, pe_type) if r else None
+        self.q_norm = RMSNorm(d, config.norm_eps) if config.mla_qk_norm else nn.Identity()
+        self.k_norm = RMSNorm(d, config.norm_eps) if config.mla_qk_norm else nn.Identity()
+        self.out_proj = nn.Linear(h * vd, config.d_model, bias=False)
+        self.output_gate = OutputGate(config.d_model, h, vd, config.output_gate)
+        self.value_embed = nn.Embedding(config.vocab_size, config.n_kv_heads * vd) if config.use_value_embed else None
+        self.last_telemetry = {}
+
+    def set_step(self, step: int) -> None:
+        if isinstance(self.rotary, DroPE):
+            self.rotary.set_step(step)
+
+    def forward(self, x: Tensor, *, shared_kv=None, v0=None, v_aug=None, token_ids=None, exec_mode: str | None = None):
+        cfg = self.config
+        b, t, _ = x.shape
+        cq = self.q_latent_norm(self.q_down(x))
+        ckv = self.kv_latent_norm(self.kv_down(x))
+        q = _heads(self.q_up(cq), self.n_heads)
+        qr = kr = None
+        if self.rope_dim > 0:
+            q, qr = q.split((self.head_dim, self.rope_dim), -1)
+            kr = self.k_rope(x).unsqueeze(1)
+        if shared_kv is not None:
+            # Latent cache contract: (normalized c_kv [B,S,R], rotated k_R [B,1,S,Dr]).
+            ckv, kr = shared_kv
+        if self.rope_dim > 0:
+            qr, kr = _apply_position(self.rotary, qr, kr, shared_kv is not None)
+        absorbed = cfg.mla_absorb_decode and t == 1 and not cfg.mla_qk_norm and v0 is None and v_aug is None and not (self.value_embed is not None and token_ids is not None)
+        s = ckv.shape[1]
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            if absorbed:
+                wk = self.k_up.weight.float().reshape(self.n_heads, self.head_dim, -1)
+                qa = torch.einsum("bhtd,hdr->bhtr", q.float(), wk)
+                scores = torch.einsum("bhtr,bsr->bhts", qa, ckv.float())
+                k = None
+            else:
+                q = self.q_norm(q)
+                k = self.k_norm(_heads(self.k_up(ckv.to(self.k_up.weight.dtype)), self.n_heads))
+                scores = q.float() @ k.float().transpose(-1, -2)
+            if self.rope_dim > 0:
+                scores = scores + qr.float() @ kr.float().transpose(-1, -2)
+            scores = scores / math.sqrt(self.head_dim + self.rope_dim)
+            if self.pe_type == "alibi":
+                scores = scores + build_alibi_bias(self.n_heads, s, x.device, torch.float32)[..., -t:, :]
+            if cfg.logit_softcap > 0:
+                scores = cfg.logit_softcap * torch.tanh(scores / cfg.logit_softcap)
+            causal = torch.arange(s, device=x.device)[None, :] <= (torch.arange(t, device=x.device) + s - t)[:, None]
+            scores = scores.masked_fill(~causal, -torch.inf)
+            p = torch.softmax(scores, -1)
+            pd = F.dropout(p, cfg.dropout, self.training)
+            if absorbed:
+                latent_out = torch.einsum("bhts,bsr->bhtr", pd, ckv.float())
+                wv = self.v_up.weight.float().reshape(self.n_heads, self.value_dim, -1)
+                out = torch.einsum("bhtr,hdr->bhtd", latent_out, wv)
+                # Values are supplied for the common residual contract; they do
+                # not participate in the absorbed attention computation.
+                v = _heads(F.linear(ckv.float(), self.v_up.weight.float()), self.n_heads)
+            else:
+                v = _heads(self.v_up(ckv.to(self.v_up.weight.dtype)), self.n_heads)
+                if self.value_embed is not None and token_ids is not None:
+                    if token_ids.shape != (b, s):
+                        raise ValueError("Value embedding IDs must cover the entire KV sequence")
+                    v = v + _expand_heads(_heads(self.value_embed(token_ids), cfg.n_kv_heads), self.n_heads)
+                if v0 is not None:
+                    v = (v + _value_like(v0, v)) * 0.5
+                if v_aug is not None:
+                    v = v + _value_like(v_aug, v)
+                out = pd @ v.float()
+            with torch.no_grad():
+                self.last_telemetry = {"max_attn_logit": _safe_float(scores.amax()),
+                                       "attn_entropy": _safe_float(-(p * p.clamp_min(1e-30).log()).sum(-1).mean()),
+                                       "qk_norm_rms": _safe_float(q.float().square().mean().sqrt()),
+                                       "absorbed_decode": absorbed}
+        out = self.output_gate(x, out.to(x.dtype))
+        out = self.out_proj(out.transpose(1, 2).reshape(b, t, -1))
+        return out, x.new_zeros(()), {"kv": (ckv, kr), "v": v.to(x.dtype), "telemetry": self.last_telemetry}
+
+
+class YOCOCrossAttentionMixer(StandardAttentionMixer):
+    """Cross decoder consuming the already encoded midpoint KV cache.
+
+    A missing cache uses local KV, allowing standalone layer execution. YOCO++
+    adds learned residual local KV contributions to the shared midpoint cache.
+    """
+    def __init__(self, config: LMConfig, layer_idx: int, pe_type: str):
+        kind = config.resolved_layer_mixers()[layer_idx] if layer_idx < config.n_layers else config.mixer
+        super().__init__(config, layer_idx, "gqa", pe_type)
+        self.mixer_type = "yoco_pp" if kind == "yoco_pp" else "yoco"
+        self.kv_residual_weight = nn.Parameter(torch.zeros(2)) if self.mixer_type == "yoco_pp" else None
+
+    def forward(self, x: Tensor, *, shared_kv=None, v0=None, v_aug=None, token_ids=None, exec_mode: str | None = None):
+        if shared_kv is not None and self.kv_residual_weight is not None:
+            _, local_k, local_v = self._project(x)
+            k, v = shared_kv
+            local_k = _expand_heads(local_k, k.shape[1])
+            local_v = _expand_heads(local_v, v.shape[1])
+            if local_k.shape[-2] != k.shape[-2]:
+                raise ValueError("YOCO++ residual KV requires aligned cached sequence")
+            shared_kv = (k + self.kv_residual_weight[0].tanh() * local_k,
+                         v + self.kv_residual_weight[1].tanh() * local_v)
+        return super().forward(x, shared_kv=shared_kv, v0=v0, v_aug=v_aug, token_ids=token_ids, exec_mode=exec_mode)
+
+
+class HySparse2Mixer(nn.Module):
+    """Global KV bridge plus independently projected per-layer window KV.
+
+    ``shared_kv`` accepts a full-layer KV tuple or this mixer's extras dict.
+    Only ``full_kv`` crosses layers; ``swa_kv`` is never reused.
+    """
+    def __init__(self, config: LMConfig, layer_idx: int, pe_type: str):
+        super().__init__()
+        self.full = StandardAttentionMixer(config, layer_idx, "gqa", pe_type)
+        self.local = StandardAttentionMixer(config, layer_idx, "swa", pe_type)
+        self.mix_logit = nn.Parameter(torch.zeros(()))
+
+    def set_step(self, step: int) -> None:
+        self.full.set_step(step)
+        self.local.set_step(step)
+
+    def forward(self, x: Tensor, *, shared_kv=None, v0=None, v_aug=None, token_ids=None, exec_mode=None):
+        if isinstance(shared_kv, dict):
+            shared_kv = shared_kv["full_kv"]
+        full, aux, extra = self.full(x, shared_kv=shared_kv, v0=v0, v_aug=v_aug, token_ids=token_ids, exec_mode=exec_mode)
+        local, local_aux, local_extra = self.local(x, v0=v0, v_aug=v_aug, token_ids=token_ids, exec_mode=exec_mode)
+        mix = self.mix_logit.sigmoid()
+        return mix * full + (1 - mix) * local, aux + local_aux, {
+            **extra, "full_kv": extra["kv"], "swa_kv": local_extra["kv"]}

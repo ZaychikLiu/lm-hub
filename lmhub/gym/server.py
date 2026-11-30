@@ -1,0 +1,278 @@
+"""One dispatch surface for local JSON-RPC/MCP and HTTP research clients.
+
+This initial gym executes registered LMConfig architectures, not uploaded Python
+plugins. Packages are retained in signed identities but custom code is rejected
+until LM Hub provides a native plugin execution contract. Micro checks establish
+finite forward/backward execution only, never benchmark quality or admission.
+"""
+from __future__ import annotations
+
+import copy
+import json
+import math
+import secrets
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from .ledger import BudgetLedger
+from .packaging import package_candidate, sign_evidence, verify_evidence
+from .sandbox import ExecutionSandbox
+
+
+def _schema(properties=None, required=()):
+    return {"type": "object", "properties": properties or {},
+            "required": list(required), "additionalProperties": False}
+
+
+_CANDIDATE = {"preset": {"type": "string"}, "config": {"type": "object"}}
+_TOOLS = [
+    {"name": "list_methods", "description": "List registered LM Hub architectures.", "inputSchema": _schema()},
+    {"name": "audit_candidate", "description": "Static cost audit of a frozen configuration.", "inputSchema": _schema(_CANDIDATE)},
+    {"name": "calibrate_candidate", "description": "Cost-only calibration to dense_gqa within 1%.", "inputSchema": _schema(_CANDIDATE)},
+    {"name": "submit_candidate_run", "description": "Calibrate and run a bounded synthetic forward/backward check; sign and settle evidence.",
+     "inputSchema": _schema({**_CANDIDATE, "files": {"type": "object"}, "timeout_s": {"type": "number", "minimum": 0.01, "maximum": 300}})},
+    {"name": "get_budget", "description": "Read shared campaign accounting.", "inputSchema": _schema()},
+    {"name": "verify_evidence", "description": "Authenticate an evidence bundle.", "inputSchema": _schema({"signed_bundle": {"type": "object"}}, ("signed_bundle",))},
+]
+
+
+class GymController:
+    def __init__(self, ledger=None, *, db_path=":memory:", total_flops=10**12,
+                 max_runs=100, secret_key=None, sandbox=None, protocol=None):
+        from lmhub.protocol.spec import PROTOCOLS
+        self.ledger = ledger if ledger is not None else BudgetLedger(db_path, total_flops, max_runs)
+        self.secret_key = secret_key if secret_key is not None else secrets.token_hex(32)
+        if not isinstance(self.secret_key, str) or not self.secret_key:
+            raise ValueError("secret_key must be a nonempty string")
+        self.sandbox = sandbox if sandbox is not None else ExecutionSandbox("subprocess_rlimit")
+        self.protocol = protocol if protocol is not None else PROTOCOLS["local-micro-v1"]
+        self._worker_lock = threading.Lock()
+        self._servers = []
+
+    def list_mcp_tools(self):
+        return copy.deepcopy(_TOOLS)
+
+    def _config(self, arguments):
+        from lmhub.models.registry import get_preset
+        overrides = arguments.get("config", {})
+        if any(k in overrides for k in ("name", "description")):
+            raise ValueError("identity overrides are not supported")
+        config = get_preset(arguments.get("preset", "dense_gqa"), **overrides)
+        if (config.seq_len != self.protocol.seq_len or config.vocab_size != self.protocol.vocab_size
+                or config.precision_sim != self.protocol.precision):
+            raise ValueError("configuration must match frozen protocol dimensions and precision")
+        # This local service has a bounded research scope, independent of run budget.
+        for value in config.to_dict().values():
+            if isinstance(value, (int, float)) and (not math.isfinite(value) or abs(value) > 1_000_000):
+                raise ValueError("configuration exceeds local micro limits")
+        if (config.n_layers > 16 or config.d_model > 512 or config.d_ff > 4096
+                or config.seq_len > 512 or config.vocab_size > 4096
+                or config.moe_num_experts > 16 or config.loop_repeats > 8):
+            raise ValueError("configuration exceeds local micro limits")
+        if config.beta_max > 1.95:
+            raise ValueError("beta_max exceeds 1.95 ceiling")
+        return config
+
+    def _calibrate(self, config):
+        from lmhub.models.registry import get_preset
+        from lmhub.protocol.compute import audit_model_cost
+        from lmhub.protocol.calibrate import calibrate_to_anchor
+        anchor = get_preset("dense_gqa", seq_len=self.protocol.seq_len,
+                            vocab_size=self.protocol.vocab_size, precision_sim=self.protocol.precision,
+                            d_model=config.d_model, n_layers=config.n_layers,
+                            n_heads=config.n_heads, n_kv_heads=config.n_kv_heads,
+                            head_dim=config.head_dim, d_ff=max(16, int(config.d_model * 2.75)))
+        anchor_audit = audit_model_cost(anchor, optimizer_step_tokens=self.protocol.global_batch_tokens)
+        opt = self.protocol.optimizer
+        key = "muon_hybrid" if opt in ("muon_hybrid", "normuon_hybrid", "sso_hybrid") else opt
+        target = anchor_audit["flops_per_token_by_optimizer"][key]
+        return calibrate_to_anchor(config, target, tolerance=min(.01, self.protocol.preflight_flops_tol),
+                                   optimizer_step_tokens=self.protocol.global_batch_tokens, optimizer=opt)
+
+    def call(self, name, arguments=None):
+        arguments = {} if arguments is None else arguments
+        tool = next((t for t in _TOOLS if t["name"] == name), None)
+        if tool is None:
+            raise ValueError("unknown tool")
+        self._validate(arguments, tool["inputSchema"])
+        if name == "list_methods":
+            from lmhub.models.registry import list_presets, PRESET_META
+            return {"methods": [{"name": n, **PRESET_META[n]} for n in list_presets()]}
+        if name == "get_budget":
+            return self.ledger.get_budget()
+        if name == "verify_evidence":
+            return {"valid": verify_evidence(arguments["signed_bundle"], self.secret_key)}
+        config = self._config(arguments)
+        if name == "audit_candidate":
+            from lmhub.protocol.compute import audit_model_cost
+            return {"config_fingerprint": config.fingerprint, "protocol_fingerprint": self.protocol.fingerprint,
+                    "audit": audit_model_cost(config, optimizer_step_tokens=self.protocol.global_batch_tokens)}
+        if name == "calibrate_candidate":
+            config, report = self._calibrate(config)
+            return {"config": config.to_dict(), "config_fingerprint": config.fingerprint, "calibration": report}
+        return self._submit(config, arguments)
+
+    @staticmethod
+    def _validate(args, schema):
+        if not isinstance(args, dict) or set(args) - set(schema["properties"]) or set(schema["required"]) - set(args):
+            raise ValueError("invalid tool arguments")
+        types = {"object": dict, "string": str, "number": (int, float)}
+        for key, value in args.items():
+            rule = schema["properties"][key]
+            if not isinstance(value, types[rule["type"]]) or (rule["type"] == "number" and isinstance(value, bool)):
+                raise ValueError("invalid argument type")
+            if rule["type"] == "number" and (not math.isfinite(value) or value < rule.get("minimum", -math.inf) or value > rule.get("maximum", math.inf)):
+                raise ValueError("argument outside bounds")
+
+    def _submit(self, config, arguments):
+        from lmhub.protocol.audit import build_run_audit
+        # No user commands, environment, host paths, or plug-in imports cross this API.
+        files = arguments.get("files")
+        if files is not None:
+            package = package_candidate(files)
+            if set(package["files"]) != {"architecture.json"}:
+                raise ValueError("micro runs support architecture.json only")
+            if json.loads(package["files"]["architecture.json"]) != config.to_dict():
+                raise ValueError("packaged architecture differs from requested configuration")
+        with self._worker_lock:
+            calibrated, report = self._calibrate(config)
+            if not report["matched"]:
+                return {"status": "rejected", "reason": "cost_calibration_failed", "calibration": report}
+            config = calibrated
+            package = package_candidate({"architecture.json": config.canonical_json()})
+            cost = report["audit"]
+            # Charge the audited full training-token bound for one forward/backward.
+            charge = math.ceil(cost["flops_per_token"] * config.seq_len)
+            reservation = self.ledger.reserve(charge)
+            if reservation["status"] == "rejected":
+                return {"run_id": reservation["run_id"], "status": "rejected", "reason": "budget_exhausted"}
+            run_id = reservation["run_id"]
+            source_root = str(Path(__file__).resolve().parents[2])
+            script = (
+                "import sys,json;sys.path.insert(0," + repr(source_root) + ");"
+                "import torch;torch.set_num_threads(1);torch.manual_seed(" + str(self.protocol.seed) + ");"
+                "from lmhub.models.config import LMConfig;from lmhub.models.registry import build_model;"
+                "c=LMConfig.from_dict(json.loads(" + repr(config.canonical_json()) + "));"
+                "m=build_model(c);x=torch.randint(c.vocab_size,(1,c.seq_len));"
+                "r=m(x,targets=x);loss=r['loss'];"
+                "assert torch.isfinite(loss).all();loss.backward();"
+                "assert all(torch.isfinite(p.grad).all() for p in m.parameters() if p.grad is not None)"
+            )
+            try:
+                result = self.sandbox.run_bounded([sys.executable, "-c", script], arguments.get("timeout_s", 30))
+                status = "completed" if result["ok"] else "failed"
+                audit = build_run_audit(config, self.protocol, cost,
+                                        {"check": "synthetic_forward_backward", "passed": result["ok"],
+                                         "benchmark_complete": False, "wall_clock_throughput": None,
+                                         "mqar": None, "phonebook": None, "induction": None,
+                                         "internal_health": None})
+                payload = {"schema": "lmhub-gym-evidence-v1", "run_id": run_id, "status": status,
+                           "candidate_sha256": package["sha256"], "charged_flops": charge,
+                           "audit": audit, "check_status": result["status"]}
+                signed = sign_evidence(payload, self.secret_key)
+                self.ledger.settle(run_id, charge, status, signed)
+                return {"run_id": run_id, "status": status, "evidence": signed}
+            except BaseException:
+                # Unknown work is charged, never silently refunded.
+                self.ledger.settle(run_id, charge, "failed")
+                raise
+
+    def handle_mcp_request(self, req):
+        if not isinstance(req, dict) or req.get("jsonrpc") != "2.0" or not isinstance(req.get("method"), str):
+            return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid request"}}
+        notification = "id" not in req
+        response = {"jsonrpc": "2.0", "id": req.get("id")}
+        try:
+            method = req["method"]
+            params = req.get("params", {})
+            if not isinstance(params, dict):
+                raise ValueError("invalid params")
+            if method == "initialize":
+                result = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}},
+                          "serverInfo": {"name": "lmhub-gym", "version": "1"}}
+            elif method == "tools/list":
+                result = {"tools": self.list_mcp_tools()}
+            elif method == "tools/call":
+                value = self.call(params.get("name"), params.get("arguments", {}))
+                result = {"content": [{"type": "text", "text": json.dumps(value, allow_nan=False)}],
+                          "structuredContent": value, "isError": False}
+            elif method == "ping" or method.startswith("notifications/"):
+                result = {}
+            else:
+                response["error"] = {"code": -32601, "message": "Method not found"}
+                return None if notification else response
+            response["result"] = result
+        except (ValueError, TypeError, KeyError):
+            response["error"] = {"code": -32602, "message": "Invalid tool arguments or candidate"}
+        except Exception:
+            response["error"] = {"code": -32603, "message": "Tool execution failed"}
+        return None if notification else response
+
+    def serve_stdio(self, input_stream=None, output_stream=None):
+        source, target = input_stream or sys.stdin, output_stream or sys.stdout
+        for line in source:
+            try:
+                response = self.handle_mcp_request(json.loads(line))
+            except (ValueError, TypeError):
+                response = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}
+            if response is not None:
+                target.write(json.dumps(response, allow_nan=False) + "\n")
+                target.flush()
+
+    def start_http_server(self, host="127.0.0.1", port=0):
+        """Start a loopback-only service; caller may shutdown/server_close its handle."""
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            raise ValueError("unauthenticated local service requires loopback")
+        controller = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_POST(self):
+                self.connection.settimeout(10)
+                code, result = 200, None
+                try:
+                    if self.path != "/v1/call":
+                        code, result = 404, {"error": "not_found"}
+                    else:
+                        size = int(self.headers.get("Content-Length", "0"))
+                        if not 0 < size <= 2_097_152 or self.headers.get("Transfer-Encoding"):
+                            raise ValueError("invalid body size")
+                        body = json.loads(self.rfile.read(size))
+                        if not isinstance(body, dict) or set(body) - {"name", "arguments"}:
+                            raise ValueError("invalid request")
+                        result = controller.call(body.get("name"), body.get("arguments", {}))
+                    data = json.dumps(result, allow_nan=False).encode()
+                except (ValueError, TypeError, KeyError):
+                    code, data = 400, b'{"error":"invalid_request_or_candidate"}'
+                except Exception:
+                    code, data = 500, b'{"error":"execution_failed"}'
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        class Server(ThreadingHTTPServer):
+            daemon_threads = True
+
+        if host == "::1":
+            import socket
+            Server.address_family = socket.AF_INET6
+        server = Server((host, port), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self._servers.append((server, thread))
+        return server
+
+    def close(self):
+        for server, thread in self._servers:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+        self._servers.clear()
+        with self._worker_lock:
+            self.ledger.close()
