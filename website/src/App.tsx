@@ -415,7 +415,7 @@ export const App: React.FC = () => {
   const docsHref = docsUrl(lang);
   const heroPresetCount = atlas?.preset_count ?? 258;
   const heroOptCount = atlas?.landscape?.optimizer_count ?? COMPOSER_OPTIMIZERS.length;
-  const heroPluginCount = atlas?.plugin_count ?? 14;
+  const heroPluginCount = atlas?.plugin_count ?? 16;
 
   return (
     <div className="dream-sky">

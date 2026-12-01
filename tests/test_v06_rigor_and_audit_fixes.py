@@ -677,3 +677,36 @@ def test_v06_repo_is_free_of_dynamically_built_forbidden_terms():
         assert scan_text(f'prefix {token} suffix'), token
     report = check_public_repo(ROOT)
     assert report['passed'] is True, report['findings']
+
+
+def test_probe_isolation_capabilities_checks_bwrap_execution(monkeypatch):
+    import lmhub.gym.isolation as iso_mod
+
+    monkeypatch.setattr(iso_mod.sys, 'platform', 'linux')
+    monkeypatch.setattr(
+        iso_mod.shutil,
+        'which',
+        lambda name: '/usr/bin/bwrap' if name == 'bwrap' else None,
+    )
+    monkeypatch.setattr(iso_mod, '_BWRAP_PROBE_CACHE', {})
+
+    monkeypatch.setattr(
+        iso_mod.subprocess,
+        'run',
+        lambda *args, **kwargs: subprocess.CompletedProcess(['/usr/bin/bwrap'], returncode=1),
+    )
+    caps_denied = iso_mod.probe_isolation_capabilities()
+    assert caps_denied['bwrap_available'] is False
+    assert caps_denied['recommended_mode'] == 'subprocess_rlimit'
+    assert GymController._select_default_sandbox().mode == 'subprocess_rlimit'
+
+    monkeypatch.setattr(iso_mod, '_BWRAP_PROBE_CACHE', {})
+    monkeypatch.setattr(
+        iso_mod.subprocess,
+        'run',
+        lambda *args, **kwargs: subprocess.CompletedProcess(['/usr/bin/bwrap'], returncode=0),
+    )
+    caps_ok = iso_mod.probe_isolation_capabilities()
+    assert caps_ok['bwrap_available'] is True
+    assert caps_ok['recommended_mode'] == 'bwrap'
+    assert GymController._select_default_sandbox().mode == 'bwrap'

@@ -13,6 +13,8 @@ import sys
 from typing import Any
 
 _IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255}$")
+_BWRAP_PROBE_CACHE: dict[tuple[str, str], bool] = {}
+_BWRAP_SYSTEM_PATHS = ("/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc/ld.so.cache")
 _LANDLOCK_CREATE_RULESET_VERSION = 1 << 0
 _LANDLOCK_SYSNO = {
     "x86_64": 444,
@@ -103,11 +105,66 @@ def docker_image_available(image: str = "lmhub-gym-worker:local", docker_bin: st
         return False
 
 
+def _probe_bwrap_works(bwrap_bin: str) -> bool:
+    """Return True only when ``bwrap`` can execute a minimal unshared namespace probe."""
+    key = (bwrap_bin, sys.executable)
+    cached = _BWRAP_PROBE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    candidate_paths: list[str] = [*_BWRAP_SYSTEM_PATHS, sys.prefix, sys.base_prefix]
+    for exe_root in (Path(sys.executable).parent.parent, Path(sys.executable).resolve().parent.parent):
+        for path_str in (str(exe_root), str(exe_root.resolve())):
+            if path_str != "/":
+                candidate_paths.append(path_str)
+    binds: list[str] = []
+    for path in dict.fromkeys(candidate_paths):
+        path_obj = Path(path)
+        try:
+            resolved = str(path_obj.resolve())
+        except OSError:
+            continue
+        if resolved == "/" or not path_obj.exists():
+            continue
+        binds.extend(["--ro-bind", path, path])
+    try:
+        proc = subprocess.run(
+            [
+                bwrap_bin,
+                "--die-with-parent",
+                "--new-session",
+                "--unshare-all",
+                *binds,
+                "--proc",
+                "/proc",
+                "--dev",
+                "/dev",
+                "--tmpfs",
+                "/tmp",
+                "--",
+                sys.executable,
+                "-I",
+                "-c",
+                "pass",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=3.0,
+            check=False,
+            close_fds=True,
+        )
+        ok = proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    _BWRAP_PROBE_CACHE[key] = ok
+    return ok
+
+
 def probe_isolation_capabilities() -> dict[str, Any]:
     """Inspect available OS isolation backends without falling back silently."""
     bwrap_bin = shutil.which("bwrap")
     docker_bin = shutil.which("docker")
-    bwrap_available = sys.platform == "linux" and bwrap_bin is not None
+    bwrap_available = sys.platform == "linux" and bwrap_bin is not None and _probe_bwrap_works(bwrap_bin)
     docker_available = docker_bin is not None
     landlock_supported, landlock_abi = _probe_linux_landlock()
     if docker_available:

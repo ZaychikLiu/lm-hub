@@ -304,7 +304,7 @@ const DICT = {
     ablTitlePrefix: 'Isolated Mechanisms, ',
     ablTitleEm: 'Deterministic Labs & Tracks',
     ablDesc:
-      'Fourteen controlled ablation matrices with triple-alignment reporting, deterministic verification labs, and diffusion / RLVR / multimodal / signed-gym tracks.',
+      'Sixteen controlled ablation matrices with triple-alignment reporting, deterministic verification labs, and diffusion / RLVR / multimodal / signed-gym tracks.',
     suitesHeading: 'Ablation Suites',
     contrastsHeading: 'Single-Factor Contrasts',
     labsHeading: 'Verification Labs',
@@ -525,7 +525,7 @@ const DICT = {
     ablTitlePrefix: '单变量消融、',
     ablTitleEm: '确定性验证与垂直赛道',
     ablDesc:
-      '包含 14 套附带三指标对齐汇报的受控消融矩阵、确定性验证实验以及扩散语言模型 / RLVR / 多模态 / 签名 Gym 赛道。',
+      '包含 16 套附带三指标对齐汇报的受控消融矩阵、确定性验证实验以及扩散语言模型 / RLVR / 多模态 / 签名 Gym 赛道。',
     suitesHeading: '受控消融矩阵',
     contrastsHeading: '单因子主效应对比',
     labsHeading: '假设验证实验室',

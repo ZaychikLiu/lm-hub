@@ -190,7 +190,12 @@ class ExecutionSandbox:
                 raise RuntimeError("sandbox_unavailable")
             binds = []
             system_paths = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc/ld.so.cache"]
-            runtime_paths = [sys.prefix, sys.base_prefix, *readonly_paths]
+            extra_exe_roots: list[str] = []
+            for p in (Path(sys.executable).parent.parent, Path(sys.executable).resolve().parent.parent):
+                for candidate in (str(p), str(p.resolve())):
+                    if candidate != "/":
+                        extra_exe_roots.append(candidate)
+            runtime_paths = [sys.prefix, sys.base_prefix, *extra_exe_roots, *readonly_paths]
             for path in dict.fromkeys(system_paths + runtime_paths):
                 resolved = str(Path(path).resolve())
                 if resolved == "/":
