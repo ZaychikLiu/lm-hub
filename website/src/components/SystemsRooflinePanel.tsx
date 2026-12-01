@@ -400,8 +400,8 @@ function InteractiveRoofline({ hwId, profiles, lang }: { hwId: string; profiles:
       {[.01, .1, 1, 10, 100, 1000, 10000].filter((n) => n <= yMax).map((n) => <g key={n}><line x1={70} x2={650} y1={y(n)} y2={y(n)} stroke="var(--line)" /><text x={62} y={y(n) + 4} textAnchor="end" fill="var(--muted)" fontSize={11}>{n}</text></g>)}
       <path d={`M ${x(xMin)} ${y(ceilingTflops(xMin, hw.bandwidthTb, model.peak))} L ${x(model.ridge)} ${y(model.peak)} L ${x(xMax)} ${y(model.peak)}`} fill="none" stroke="var(--ink-strong)" strokeWidth={3} />
       <line x1={x(model.ridge)} x2={x(model.ridge)} y1={y(model.peak)} y2={300} stroke="var(--muted)" strokeDasharray="4 4" />
-      <text x={x(model.ridge)} y={y(model.peak) - 12} textAnchor="middle" fill="var(--ink-strong)" fontSize={11}>{tr('Ridge', '屋脊拐点')} {fmtNum(model.ridge, 1)} FLOP/B</text>
-      <text x={650} y={y(model.peak) - 12} textAnchor="end" fill="var(--muted)" fontSize={11}>{tr('Compute ceiling', '算力上限')} {model.peak} TFLOP/s</text>
+      <text x={Math.max(195, Math.min(x(model.ridge) - 8, 465))} y={y(model.peak) - 10} textAnchor="end" fill="var(--ink-strong)" fontSize={11}>{tr('Ridge', '屋脊拐点')} {fmtNum(model.ridge, 1)} FLOP/B</text>
+      <text x={650} y={y(model.peak) - 10} textAnchor="end" fill="var(--muted)" fontSize={11}>{tr('Compute ceiling', '算力上限')} {model.peak} TFLOP/s</text>
       <text x={90} y={280} fill="var(--muted)" fontSize={11}>{tr('Bandwidth ramp', '带宽斜坡')} · {hw.bandwidthTb} TB/s</text>
       {[model.prefill, model.decode].map((point, i) => {
         const px = x(point.ai);
