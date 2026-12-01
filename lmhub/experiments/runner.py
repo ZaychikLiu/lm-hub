@@ -1140,7 +1140,11 @@ def run_isoflop_shootout(
     eff_workers = (
         workers
         if workers is not None
-        else (min(12, os.cpu_count() or 1) if len(presets) >= 24 else 1)
+        else (
+            1
+            if os.environ.get("PYTEST_XDIST_WORKER")
+            else (min(12, os.cpu_count() or 1) if len(presets) >= 24 else 1)
+        )
     )
     vocab_size = 32
     seeds_used = list(crn_seeds) if crn_seeds is not None else ([seed] if (fast or steps < 20) else list(CRN_DEFAULT_SEEDS))
@@ -1461,7 +1465,11 @@ def run_optimizer_shootout(
     eff_workers = (
         workers
         if workers is not None
-        else (min(12, os.cpu_count() or 1) if (len(optimizers) >= 8 and not fast and steps > 4) else 1)
+        else (
+            1
+            if os.environ.get("PYTEST_XDIST_WORKER")
+            else (min(12, os.cpu_count() or 1) if (len(optimizers) >= 8 and not fast and steps > 4) else 1)
+        )
     )
     seeds_used = list(crn_seeds) if crn_seeds is not None else ([seed] if (fast or steps < 20) else list(CRN_DEFAULT_SEEDS))
     lr_grid = (3e-3, 1.0e-2) if (fast or steps < 10) else (1.5e-3, 4.0e-3, 1.0e-2, 2.5e-2, 5.0e-2)

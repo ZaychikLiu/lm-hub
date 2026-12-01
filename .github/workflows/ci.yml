@@ -23,7 +23,7 @@ env:
 jobs:
   checks_and_tests:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -37,12 +37,25 @@ jobs:
         run: python3 -m lmhub check-public
       - name: Audit drop-in method plugins
         run: python3 -m lmhub plugins --audit
-      - name: Verify immutable results & evidence ledgers
-        run: python3 -m lmhub export-run --check
       - name: Verify generated docs & charts freshness
         run: python3 docs/scripts/generate.py --check
       - name: Run fast PR test suite (<3m)
         run: python3 -m pytest -q -m "not slow" -n auto --dist worksteal
+
+  evidence_ledgers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: "pip"
+      - run: python3 -m pip install --upgrade pip
+      - run: pip install --index-url https://download.pytorch.org/whl/cpu "torch>=2.2.0"
+      - run: pip install -e ".[dev]"
+      - name: Verify immutable results & evidence ledgers
+        run: python3 -m lmhub export-run --check
 
   website_and_docs:
     runs-on: ubuntu-latest

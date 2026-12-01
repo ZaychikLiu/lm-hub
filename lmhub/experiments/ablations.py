@@ -1363,7 +1363,11 @@ def _run_suite(
     eff_workers = (
         workers
         if workers is not None
-        else (min(6, os.cpu_count() or 1) if len(plan["configs"]) >= 8 and pool is None else 1)
+        else (
+            1
+            if os.environ.get("PYTEST_XDIST_WORKER")
+            else (min(6, os.cpu_count() or 1) if len(plan["configs"]) >= 8 and pool is None else 1)
+        )
     )
     if pool is None and eff_workers > 1:
         ctx = multiprocessing.get_context("spawn")
