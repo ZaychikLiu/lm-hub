@@ -1,8 +1,18 @@
 import { useStepReplay } from '../lib/useStepReplay';
 import { useElementWidth } from '../lib/useElementWidth';
 import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { IsoFlopRow, Lang, PresetRecord, Theme } from '../lib/types';
+import type { IsoFlopRow, Lang, PresetRecord, Theme, TrackId } from '../lib/types';
 import { familyLabel, t } from '../lib/i18n';
+import {
+  extractMds6Scores,
+  extractNoiseFloor,
+  extractSeedStd,
+  inferRunFamily,
+  matchesTrack,
+  resolveFairnessDisplay,
+  TRACK_ORDER,
+  trackLabel,
+} from '../lib/tracks';
 import { shadeHex, toneForFamily } from '../lib/palette';
 import {
   fmtBytes,
@@ -27,7 +37,7 @@ interface LeaderboardViewProps {
 }
 
 type RankMetric = 'val_bpb' | 'mqar_acc' | 'induction_acc';
-type SortKey = 'preset' | 'family' | 'admitted' | 'rank' | 'val_bpb' | 'mqar_acc' | 'induction_acc' | 'params_active' | 'rel_flops_err';
+type SortKey = 'preset' | 'family' | 'admitted' | 'fairness' | 'mds6' | 'rank' | 'val_bpb' | 'mqar_acc' | 'induction_acc' | 'params_active' | 'rel_flops_err';
 
 export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
   runs,
@@ -40,6 +50,7 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
   onCompareRun,
   onResetFamily,
 }) => {
+  const [track, setTrack] = useState<TrackId>('all');
   const [metric, setMetric] = useState<RankMetric>('val_bpb');
   const [replayMode, setReplayMode] = useState<'final' | 'replay'>('final');
   const [raceTopN, setRaceTopN] = useState<8 | 12>(8);
@@ -64,10 +75,12 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
 
   const pool = useMemo(
     () =>
-      activeFamily === 'all'
-        ? runs
-        : runs.filter((r) => (presets.get(r.preset)?.family ?? 'others') === activeFamily),
-    [runs, activeFamily, presets],
+      runs.filter((r) => {
+        if (activeFamily !== 'all' && inferRunFamily(r, presets) !== activeFamily) return false;
+        if (!matchesTrack(r, track, presets)) return false;
+        return true;
+      }),
+    [runs, activeFamily, track, presets],
   );
 
   const ranked = useMemo(() => rankWithTies(pool, metric, activeStep), [pool, metric, activeStep]);
@@ -76,9 +89,26 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
     if (sortKey === 'rank') {
       return sortAsc ? ranked : [...ranked].reverse();
     }
+    const statusOrder: Record<'admitted' | 'provisional' | 'disqualified', number> = {
+      admitted: 0,
+      provisional: 1,
+      disqualified: 2,
+    };
     return [...ranked].sort((a, b) => {
-      if (sortKey === 'preset' || sortKey === 'family' || sortKey === 'admitted') {
-        const value = (r: IsoFlopRow) => sortKey === 'preset' ? (presets.get(r.preset)?.title ?? r.preset) : sortKey === 'family' ? (presets.get(r.preset)?.family ?? 'others') : String(r.admitted);
+      if (sortKey === 'fairness' || sortKey === 'admitted') {
+        const fa = statusOrder[resolveFairnessDisplay(a.run, lang).status];
+        const fb = statusOrder[resolveFairnessDisplay(b.run, lang).status];
+        const diff = fa - fb;
+        if (diff !== 0) return sortAsc ? diff : -diff;
+        return a.rank - b.rank;
+      }
+      if (sortKey === 'mds6') {
+        const ma = extractMds6Scores(a.run.mds6)?.composite ?? -1;
+        const mb = extractMds6Scores(b.run.mds6)?.composite ?? -1;
+        return sortAsc ? ma - mb : mb - ma;
+      }
+      if (sortKey === 'preset' || sortKey === 'family') {
+        const value = (r: IsoFlopRow) => sortKey === 'preset' ? (presets.get(r.preset)?.title ?? r.preset) : inferRunFamily(r, presets);
         const order = value(a.run).localeCompare(value(b.run));
         return sortAsc ? order : -order;
       }
@@ -96,7 +126,7 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
             : metricValueAtStep(b.run, sortKey, activeStep);
       return sortAsc ? valA - valB : valB - valA;
     });
-  }, [ranked, sortKey, sortAsc, activeStep, presets]);
+  }, [ranked, sortKey, sortAsc, activeStep, presets, lang]);
 
   // FLIP animation on step changes in replay mode
   useLayoutEffect(() => {
@@ -137,7 +167,7 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
       const startRank = ranks[0] ?? 1;
       const curRank = ranks[effectiveIdx] ?? startRank;
       const rankDelta = startRank - curRank; // >0 means climbed places
-      const fam = presets.get(item.run.preset)?.family ?? 'others';
+      const fam = inferRunFamily(item.run, presets);
       const color = shadeHex(toneForFamily(fam, theme).ink, lineIdx, topLines.length);
       return { row: item.run, ranks, startRank, curRank, rankDelta, color };
     });
@@ -182,7 +212,7 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
     if (sortKey === key) setSortAsc((v) => !v);
     else {
       setSortKey(key);
-      setSortAsc(key === 'rank' || key === 'val_bpb' || key === 'rel_flops_err');
+      setSortAsc(key === 'rank' || key === 'val_bpb' || key === 'rel_flops_err' || key === 'fairness' || key === 'admitted');
     }
   };
 
@@ -199,7 +229,7 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
         </div>
 
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center' }}>
-          <div className="seg-group" role="tablist" aria-label="Leaderboard mode">
+          <div className="seg-group" role="tablist" aria-label={lang === 'zh' ? '榜单模式' : 'Leaderboard mode'}>
             <button
               type="button"
               role="tab"
@@ -226,7 +256,7 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
             </button>
           </div>
 
-          <div className="seg-group" role="tablist" aria-label="Ranking metric">
+          <div className="seg-group" role="tablist" aria-label={lang === 'zh' ? '排序指标' : 'Ranking metric'}>
             {([
               ['val_bpb', t(lang, 'valBpb')],
               ['mqar_acc', t(lang, 'mqarAcc')],
@@ -247,10 +277,45 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
         </div>
       </div>
 
+      <div className="t0-scope-banner" role="note">
+        <strong>{t(lang, 't0ScopeTitle')}</strong>
+        <span>{t(lang, 't0ScopeBody')}</span>
+      </div>
+
+      <div className="track-filters" role="group" aria-label={t(lang, 'trackFilterLabel')}>
+        <span className="track-filter-label">{t(lang, 'trackFilterLabel')}</span>
+        {TRACK_ORDER.map((trk) => {
+          const count = runs.filter(
+            (r) =>
+              (activeFamily === 'all' || inferRunFamily(r, presets) === activeFamily) &&
+              matchesTrack(r, trk, presets),
+          ).length;
+          return (
+            <button
+              key={trk}
+              type="button"
+              className={`seg-btn ${track === trk ? 'active' : ''}`}
+              aria-pressed={track === trk}
+              onClick={() => setTrack(trk)}
+            >
+              {trackLabel(trk, lang)}
+              <span className="pill-count">{count}</span>
+            </button>
+          );
+        })}
+      </div>
+
       {pool.length === 0 ? (
         <div className="empty-state">
           <p>{t(lang, 'noResults')}</p>
-          <button type="button" className="btn-secondary" onClick={onResetFamily}>
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => {
+              setTrack('all');
+              onResetFamily();
+            }}
+          >
             {t(lang, 'resetFilter')}
           </button>
         </div>
@@ -258,8 +323,12 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
         <>
           <div className="podium-grid">
             {top3.map(({ run: row, rank, score }, idx) => {
-              const fam = presets.get(row.preset)?.family ?? 'others';
+              const fam = inferRunFamily(row, presets);
               const tone = toneForFamily(fam, theme);
+              const fair = resolveFairnessDisplay(row, lang);
+              const nf = extractNoiseFloor(row);
+              const mds = extractMds6Scores(row.mds6);
+              const std = extractSeedStd(row, metric);
               return (
                 <article
                   key={row.preset}
@@ -283,8 +352,23 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
                       {familyLabel(fam, lang)}
                     </span>
                   </div>
-                  <div className="mono" style={{ fontSize: 12.5, color: 'var(--muted)', margin: '4px 0 12px' }}>
+                  <div className="mono" style={{ fontSize: 12.5, color: 'var(--muted)', margin: '4px 0 8px' }}>
                     {row.preset}
+                  </div>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, marginBottom: 10 }}>
+                    <span className={`status-badge ${fair.tone}`} title={fair.tooltip}>
+                      {fair.label}
+                    </span>
+                    {nf.above !== null && (
+                      <span className={`status-badge ${nf.above ? 'ok' : 'warn'}`}>
+                        {nf.above ? t(lang, 'aboveNoiseLabel') : t(lang, 'withinNoiseLabel')}
+                      </span>
+                    )}
+                    {mds?.composite !== null && mds?.composite !== undefined && (
+                      <span className="status-badge info">
+                        MDS-6 {fmtNum(mds.composite, 3)}
+                      </span>
+                    )}
                   </div>
                   <div className="multiple-kpis">
                     <div className="kpi-cell">
@@ -295,7 +379,14 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
                             ? t(lang, 'mqarAcc')
                             : t(lang, 'inductionAcc')}
                       </span>
-                      <strong>{formatScore(score)}</strong>
+                      <strong className="nowrap-num">
+                        {formatScore(score)}
+                        {std !== null && (
+                          <small style={{ marginLeft: 4, fontWeight: 500, color: 'var(--muted)' }}>
+                            ±{metric === 'val_bpb' ? fmtNum(std, 3) : fmtPct(std, 1)}
+                          </small>
+                        )}
+                      </strong>
                     </div>
                     <div className="kpi-cell">
                       <span>{t(lang, 'paramsActive')}</span>
@@ -314,10 +405,10 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
           <div className="card" style={{ marginBottom: 18 }} ref={chartWrapRef}>
             <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 8 }}>
               <strong style={{ fontSize: 14.5, color: 'var(--ink-strong)' }}>
-                {t(lang, 'rankRaceTitle')} (Top {topLines.length})
+                {t(lang, 'rankRaceTitle')} ({lang === 'zh' ? `前 ${topLines.length} 名` : `Top ${topLines.length}`})
               </strong>
               <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
-                <div className="seg-group" role="group" aria-label="Trajectory lines count">
+                <div className="seg-group" role="group" aria-label={lang === 'zh' ? '轨迹线数量' : 'Trajectory lines count'}>
                   {([8, 12] as const).map((n) => (
                     <button
                       key={n}
@@ -326,7 +417,7 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
                       style={{ padding: '3px 9px', fontSize: 11.5 }}
                       onClick={() => setRaceTopN(n)}
                     >
-                      Top {n}
+                      {lang === 'zh' ? `前 ${n}` : `Top ${n}`}
                     </button>
                   ))}
                 </div>
@@ -448,7 +539,7 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
                   setPlaying(false);
                   setStepIdx(Number(e.target.value));
                 }}
-                aria-label="Rank trajectory step"
+                aria-label={lang === 'zh' ? '排名轨迹检查点' : 'Rank trajectory step'}
               />
             </div>
           </div>
@@ -485,6 +576,11 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
                     </button>
                   </th>
                   <th className="num hide-mobile">
+                    <button type="button" className="sort-btn" onClick={() => toggleSort('mds6')}>
+                      {t(lang, 'mds6Word')} {sortKey === 'mds6' ? (sortAsc ? '↑' : '↓') : '↕'}
+                    </button>
+                  </th>
+                  <th className="num hide-mobile">
                     <button type="button" className="sort-btn" onClick={() => toggleSort('params_active')}>
                       {t(lang, 'paramsActive')} {sortKey === 'params_active' ? (sortAsc ? '↑' : '↓') : '↕'}
                     </button>
@@ -494,17 +590,21 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
                       {t(lang, 'relErrWord')} {sortKey === 'rel_flops_err' ? (sortAsc ? '↑' : '↓') : '↕'}
                     </button>
                   </th>
-                  <th><button type="button" className="sort-btn" onClick={() => toggleSort('admitted')}>{t(lang, 'admittedWord')} {sortKey === 'admitted' ? (sortAsc ? '↑' : '↓') : '↕'}</button></th>
+                  <th><button type="button" className="sort-btn" onClick={() => toggleSort('fairness')}>{t(lang, 'fairnessWord')} {sortKey === 'fairness' ? (sortAsc ? '↑' : '↓') : '↕'}</button></th>
                   <th />
                 </tr>
               </thead>
               <tbody>
                 {sortedTableRows.map(({ run: row, rank, score }) => {
-                  const fam = presets.get(row.preset)?.family ?? 'others';
+                  const fam = inferRunFamily(row, presets);
                   const tone = toneForFamily(fam, theme);
                   const mqarStep = metricValueAtStep(row, 'mqar_acc', activeStep);
                   const indStep = metricValueAtStep(row, 'induction_acc', activeStep);
                   const alerts = row.health?.alerts ?? [];
+                  const fair = resolveFairnessDisplay(row, lang);
+                  const nf = extractNoiseFloor(row);
+                  const mds = extractMds6Scores(row.mds6);
+                  const std = extractSeedStd(row, metric);
                   return (
                     <tr
                       key={row.preset}
@@ -528,8 +628,8 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
                         <strong>{presets.get(row.preset)?.title ?? row.preset}</strong>
                         <div className="mono" style={{ fontSize: 12, color: 'var(--muted)' }}>
                           {row.preset}
-                          {row.effective_depth ? ` · eff L=${row.effective_depth}` : ''}
-                          {row.cost_basis === 'algorithmic_top_k' ? ' · alg top-k' : ''}
+                          {row.effective_depth ? ` · ${lang === 'zh' ? '有效深度' : 'eff'} L=${row.effective_depth}` : ''}
+                          {row.cost_basis === 'algorithmic_top_k' ? ` · ${lang === 'zh' ? '算法 top-k' : 'alg top-k'}` : ''}
                         </div>
                       </td>
                       <td className="hide-mobile">
@@ -538,7 +638,12 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
                         </span>
                       </td>
                       <td className="num mono" style={{ fontWeight: 650 }}>
-                        {formatScore(score)}
+                        <span>{formatScore(score)}</span>
+                        {std !== null && (
+                          <div style={{ fontSize: 11, fontWeight: 500, color: 'var(--muted)' }}>
+                            ± {metric === 'val_bpb' ? fmtNum(std, 3) : fmtPct(std, 1)}
+                          </div>
+                        )}
                         <span className="merit-bar-track hide-mobile" aria-hidden="true">
                           <span
                             className="merit-bar-fill"
@@ -548,13 +653,33 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
                       </td>
                       <td className="num mono hide-mobile">{fmtPct(mqarStep, 1)}</td>
                       <td className="num mono hide-mobile">{fmtPct(indStep, 1)}</td>
+                      <td className="num mono hide-mobile">
+                        {mds?.composite !== null && mds?.composite !== undefined ? (
+                          <div>
+                            <div>{fmtNum(mds.composite, 3)}</div>
+                            <div style={{ fontSize: 11, color: 'var(--muted)' }}>
+                              {mds.aboveCount}/{mds.totalAxes} {lang === 'zh' ? '轴过噪' : 'above'}
+                            </div>
+                          </div>
+                        ) : (
+                          '—'
+                        )}
+                      </td>
                       <td className="num hide-mobile">{fmtCount(row.params_active)}</td>
                       <td className="num mono hide-mobile">{fmtPct(row.rel_flops_err, 2)}</td>
                       <td>
                         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
-                          <span className={`status-badge ${row.admitted ? 'ok' : 'warn'}`}>
-                            {row.admitted ? t(lang, 'admittedLabel') : t(lang, 'checkLabel')}
+                          <span className={`status-badge ${fair.tone}`} title={fair.tooltip}>
+                            {fair.label}
                           </span>
+                          {nf.above !== null && (
+                            <span
+                              className={`status-badge ${nf.above ? 'ok' : 'warn'}`}
+                              title={nf.floor !== null ? `${lang === 'zh' ? '噪声基底' : 'noise_floor'}=${fmtNum(nf.floor, 3)}` : undefined}
+                            >
+                              {nf.above ? t(lang, 'aboveNoiseLabel') : t(lang, 'withinNoiseLabel')}
+                            </span>
+                          )}
                           {alerts.map((al) => (
                             <span key={al} className="status-badge warn" title={al}>
                               {al}

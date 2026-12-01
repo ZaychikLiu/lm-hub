@@ -23,10 +23,10 @@ python3 -m lmhub plugins --audit
 python3 -m lmhub conjectures --all --fast
 python3 -m lmhub conjectures --lab polar_express_vs_ns_and_psgd_shampoo
 
-# 14 组受控消融实验
+# 16 组受控消融实验（新增 moe_residual_240tpp、canon_shortconv_ablation）
 python3 -m lmhub ablate --suite residual_highways --fast
 
-# 完整 T0 微基准（65 个默认 IsoFLOP 候选）
+# 完整 T0 / T0-v2 微基准（110 个 IsoFLOP 候选）
 python3 -m lmhub bench --fast --out results/bench.json
 ```
 

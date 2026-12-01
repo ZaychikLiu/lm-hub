@@ -14,7 +14,7 @@ Closes #
 
 ## Protocol & Verification Checklist
 
-- [ ] `python3 -m pytest -q` passes locally
+- [ ] `python3 -m pytest -q -m "not slow"` (or full `python3 -m pytest -q`) passes locally
 - [ ] `python3 -m lmhub plugins --audit` passes with zero unknown operations
 - [ ] `python3 -m lmhub check-public` reports zero leaked paths, hostnames, secrets, or private terms
 - [ ] `python3 -m lmhub export-run --check` passes for all ledgered runs
@@ -24,5 +24,5 @@ Closes #
 
 ## AI Assistance & Autonomy Disclosure
 
-- Involvement tier (`L0` none / `L1` editing / `L2` agent-assisted / `L3` autonomous):
+- Involvement tier (`L0` no intervention / `L1` task specification / `L2` guided iteration / `L3` direct implementation):
 - Tools / models used (if any) and verification summary:

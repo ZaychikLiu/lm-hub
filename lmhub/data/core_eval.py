@@ -236,8 +236,14 @@ def evaluate_core22(model, *, tasks_dir: Path | None = None, smoke: bool = False
     return payload
 
 
-def evaluate_long_context(model, *, seq_lengths: tuple[int, ...] = (32, 64), seed: int = 42) -> dict:
-    """Evaluate causal NLL/BPB and synthetic needle retrieval across sequence lengths."""
+def evaluate_long_context(
+    model,
+    *,
+    seq_lengths: tuple[int, ...] = (32, 64),
+    seed: int = 42,
+    strict_length: bool = False,
+) -> dict:
+    """Evaluate causal NLL/BPB and synthetic needle retrieval across in-window and extrapolated lengths."""
     if not seq_lengths:
         raise ValueError("seq_lengths cannot be empty")
     vocab_size = int(getattr(getattr(model, "config", None), "vocab_size", 259))
@@ -261,50 +267,75 @@ def evaluate_long_context(model, *, seq_lengths: tuple[int, ...] = (32, 64), see
                     raise ValueError(f"Each seq_length must be an integer >= 8, got {length!r}")
                 gen = torch.Generator(device="cpu").manual_seed(seed + length)
                 stream = torch.randint(0, vocab_size, (1, length + 1), generator=gen, dtype=torch.long).to(device)
-                eff_len = min(length, model_seq_len) if model_seq_len is not None else length
-                if eff_len < 4:
-                    raise ValueError(f"Effective evaluation window must be >= 4, got {eff_len}")
-                windowed = model_seq_len is not None and length > model_seq_len
+                is_extrapolated = model_seq_len is not None and length > model_seq_len
+                context_regime = "extrapolated" if is_extrapolated else "in_window"
 
-                total_nll = 0.0
-                total_tokens = 0
-                step = eff_len
-                for start in range(0, length, step):
-                    end = min(start + eff_len, length)
-                    x = stream[:, start:end]
-                    y = stream[:, start + 1 : end + 1]
-                    logits = _logits(model, x)
-                    nll = F.cross_entropy(logits.flatten(0, 1), y.flatten(), reduction="sum")
-                    total_nll += float(nll.item())
-                    total_tokens += int(y.numel())
+                def _run_at_length(eval_len: int) -> tuple[float, float, float, float]:
+                    if eval_len < 4:
+                        raise ValueError(f"Effective evaluation window must be >= 4, got {eval_len}")
+                    total_nll = 0.0
+                    total_tokens = 0
+                    for start in range(0, length, eval_len):
+                        end = min(start + eval_len, length)
+                        x = stream[:, start:end]
+                        y = stream[:, start + 1 : end + 1]
+                        logits = _logits(model, x)
+                        nll = F.cross_entropy(logits.flatten(0, 1), y.flatten(), reduction="sum")
+                        total_nll += float(nll.item())
+                        total_tokens += int(y.numel())
 
-                mean_nll = total_nll / max(1, total_tokens)
-                bpb = mean_nll / math.log(2.0)
+                    mean_nll = total_nll / max(1, total_tokens)
+                    bpb = mean_nll / math.log(2.0)
 
-                # Synthetic needle retrieval inside effective context window.
-                rng = random.Random(seed + length * 13)
-                needle_low = min(4, max(0, vocab_size - 2))
-                prompts: list[list[int]] = []
-                answers: list[int] = []
-                for idx in range(8):
-                    ans = rng.randrange(needle_low, vocab_size) if vocab_size > needle_low else 0
-                    prompt = [0] * (eff_len - 1) + [1]
-                    pos = (idx * max(1, (eff_len - 3) // 8)) % max(1, eff_len - 2)
-                    prompt[pos : pos + 2] = [1 % vocab_size, ans]
-                    prompts.append(prompt)
-                    answers.append(ans)
-                nx = torch.tensor(prompts, dtype=torch.long, device=device)
-                ny = torch.tensor(answers, dtype=torch.long, device=device)
-                nlogits = _logits(model, nx)[:, -1]
-                needle_acc = float((nlogits.argmax(-1) == ny).float().mean().item())
-                needle_loss = float(F.cross_entropy(nlogits, ny).item())
+                    rng = random.Random(seed + length * 13)
+                    needle_low = min(4, max(0, vocab_size - 2))
+                    prompts: list[list[int]] = []
+                    answers: list[int] = []
+                    for idx in range(8):
+                        ans = rng.randrange(needle_low, vocab_size) if vocab_size > needle_low else 0
+                        prompt = [0] * (eval_len - 1) + [1]
+                        pos = (idx * max(1, (eval_len - 3) // 8)) % max(1, eval_len - 2)
+                        prompt[pos : pos + 2] = [1 % vocab_size, ans]
+                        prompts.append(prompt)
+                        answers.append(ans)
+                    nx = torch.tensor(prompts, dtype=torch.long, device=device)
+                    ny = torch.tensor(answers, dtype=torch.long, device=device)
+                    nlogits = _logits(model, nx)[:, -1]
+                    needle_acc = float((nlogits.argmax(-1) == ny).float().mean().item())
+                    needle_loss = float(F.cross_entropy(nlogits, ny).item())
+                    return mean_nll, bpb, needle_acc, needle_loss
+
+                fallback_reason: str | None = None
+                try:
+                    mean_nll, bpb, needle_acc, needle_loss = _run_at_length(length)
+                    eff_len = length
+                    windowed = False
+                    clamped = False
+                    evaluation_mode = "extrapolated_full" if is_extrapolated else "in_window"
+                except (RuntimeError, ValueError, IndexError) as exc:
+                    if not (is_extrapolated and not strict_length and model_seq_len is not None):
+                        raise
+                    eff_len = model_seq_len
+                    mean_nll, bpb, needle_acc, needle_loss = _run_at_length(eff_len)
+                    windowed = True
+                    clamped = True
+                    evaluation_mode = "windowed_fallback"
+                    fallback_reason = type(exc).__name__
+
                 if not all(math.isfinite(v) for v in (mean_nll, bpb, needle_acc, needle_loss)):
                     raise ValueError("Non-finite long-context metric encountered")
 
                 results[str(length)] = {
                     "requested_seq_len": length,
                     "effective_window": eff_len,
+                    "context_regime": context_regime,
+                    "in_window": not is_extrapolated,
+                    "extrapolated": is_extrapolated,
+                    "extrapolation_ratio": float(length / model_seq_len) if model_seq_len else 1.0,
+                    "evaluation_mode": evaluation_mode,
                     "windowed": windowed,
+                    "clamped": clamped,
+                    "fallback_reason": fallback_reason,
                     "causal_nll": mean_nll,
                     "causal_bpb": bpb,
                     "needle_acc": needle_acc,
@@ -317,5 +348,8 @@ def evaluate_long_context(model, *, seq_lengths: tuple[int, ...] = (32, 64), see
         "schema": "lmhub-long-context-v1",
         "seed": seed,
         "model_seq_len": model_seq_len,
+        "in_window_lengths": [l for l in seq_lengths if model_seq_len is None or l <= model_seq_len],
+        "extrapolated_lengths": [l for l in seq_lengths if model_seq_len is not None and l > model_seq_len],
+        "clamped_lengths": [l for l in seq_lengths if results[str(l)]["clamped"]],
         "results": results,
     }

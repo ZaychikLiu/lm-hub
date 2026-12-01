@@ -1,4 +1,5 @@
-import type { CoreTaskScore } from './types';
+import type { CoreTaskScore, Mds6AxisKey, Mds6Diagnostics } from './types';
+import { extractMds6Scores, MDS6_AXES } from './tracks.ts';
 
 export type CoreCategory = 'commonsense' | 'knowledge' | 'language' | 'symbolic';
 export type CoreMetricKind = 'acc' | 'acc_norm' | 'em';
@@ -155,3 +156,86 @@ export function buildSyntheticSmokeSample(
 
   return { isSyntheticSmoke: true, reference, candidate };
 }
+
+export interface ParsedMds6Report {
+  kind: 'mds6';
+  preset: string;
+  schema: string;
+  seed?: number;
+  vocabSize?: number;
+  seqLen?: number;
+  elapsedMs?: number;
+  allFinite: boolean;
+  compositeScore: number;
+  axesAboveNoiseFloor: string[];
+  axes: Record<
+    Mds6AxisKey,
+    {
+      score: number;
+      aboveNoiseFloor: boolean | null;
+      randomChanceFloor: number | null;
+      ciLow: number | null;
+      ciHigh: number | null;
+      raw: Record<string, unknown>;
+    }
+  >;
+  rawPayload: Mds6Diagnostics;
+}
+
+export function isMds6Payload(rawJson: unknown): boolean {
+  if (!rawJson || typeof rawJson !== 'object' || Array.isArray(rawJson)) return false;
+  const obj = rawJson as Record<string, unknown>;
+  return obj.schema === 'lmhub-diag-v1' || (Boolean(obj.axes) && typeof obj.axes === 'object' && !obj.tasks && !obj.core_tasks);
+}
+
+export function parseMds6Payload(rawJson: unknown, fallbackPreset = 'imported'): ParsedMds6Report {
+  if (!rawJson || typeof rawJson !== 'object' || Array.isArray(rawJson)) {
+    throw new Error('MDS-6 payload must be a JSON object');
+  }
+  const obj = rawJson as Record<string, unknown>;
+  const diag = obj as Mds6Diagnostics;
+  const extracted = extractMds6Scores(diag);
+  if (!extracted || extracted.composite === null) {
+    throw new Error('No recognized MDS-6 axis scores found in lmhub-diag-v1 JSON');
+  }
+
+  const axes = {} as ParsedMds6Report['axes'];
+  for (const { key } of MDS6_AXES) {
+    const score = extracted.axes[key];
+    if (score === null || !Number.isFinite(score)) {
+      throw new Error(`Missing or non-finite MDS-6 axis score: ${key}`);
+    }
+    const axisObj = diag.axes?.[key];
+    const ciLow = axisObj?.paired_stats?.ci_low;
+    const ciHigh = axisObj?.paired_stats?.ci_high;
+    const floor = axisObj?.random_chance_floor;
+    axes[key] = {
+      score,
+      aboveNoiseFloor: typeof axisObj?.above_noise_floor === 'boolean'
+        ? axisObj.above_noise_floor
+        : extracted.aboveList.includes(key)
+          ? true
+          : null,
+      randomChanceFloor: typeof floor === 'number' && Number.isFinite(floor) ? floor : null,
+      ciLow: typeof ciLow === 'number' && Number.isFinite(ciLow) ? ciLow : null,
+      ciHigh: typeof ciHigh === 'number' && Number.isFinite(ciHigh) ? ciHigh : null,
+      raw: (axisObj?.raw && typeof axisObj.raw === 'object' ? axisObj.raw : {}) as Record<string, unknown>,
+    };
+  }
+
+  return {
+    kind: 'mds6',
+    preset: typeof obj.preset === 'string' && obj.preset ? obj.preset : fallbackPreset,
+    schema: typeof obj.schema === 'string' && obj.schema ? obj.schema : 'lmhub-diag-v1',
+    seed: typeof diag.seed === 'number' && Number.isFinite(diag.seed) ? diag.seed : undefined,
+    vocabSize: typeof diag.vocab_size === 'number' && Number.isFinite(diag.vocab_size) ? diag.vocab_size : undefined,
+    seqLen: typeof diag.seq_len === 'number' && Number.isFinite(diag.seq_len) ? diag.seq_len : undefined,
+    elapsedMs: typeof diag.elapsed_ms === 'number' && Number.isFinite(diag.elapsed_ms) ? diag.elapsed_ms : undefined,
+    allFinite: extracted.allFinite,
+    compositeScore: extracted.composite,
+    axesAboveNoiseFloor: extracted.aboveList,
+    axes,
+    rawPayload: diag,
+  };
+}
+

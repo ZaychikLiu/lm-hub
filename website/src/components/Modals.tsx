@@ -6,7 +6,115 @@ import { configLabel, familyLabel, t } from '../lib/i18n';
 import { toneForFamily } from '../lib/palette';
 import { fmtBytes, fmtCount, fmtFlops, fmtNum, fmtPct } from '../lib/math';
 import { HARDWARE } from '../lib/roofline';
+import {
+  evalModeBadgeTone,
+  extractMds6Scores,
+  extractNoiseFloor,
+  extractProbeScore,
+  extractSeedStd,
+  formatFairnessReason,
+  MDS6_AXES,
+  resolveFairnessDisplay,
+} from '../lib/tracks';
 import { ArchDiagram } from './ArchDiagram';
+
+const FairnessMds6Card: React.FC<{ run: IsoFlopRow; lang: Lang }> = ({ run, lang }) => {
+  const fair = resolveFairnessDisplay(run, lang);
+  const nf = extractNoiseFloor(run);
+  const mds = extractMds6Scores(run.mds6);
+  const bpbStd = extractSeedStd(run, 'val_bpb');
+  const stateScore = extractProbeScore(run.state_tracking, run.state_track_acc);
+  const f = run.fairness;
+
+  return (
+    <div className="card" style={{ padding: 12, marginBottom: 14, background: 'var(--surface-tint)' }}>
+      <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+        <strong style={{ fontSize: 13, color: 'var(--ink-strong)' }}>
+          {t(lang, 'fairnessWord')} · {t(lang, 'mds6Word')}
+        </strong>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+          <span className={`status-badge ${fair.tone}`} title={fair.tooltip}>
+            {fair.label}
+          </span>
+          {fair.evalMode && (
+            <span className={`status-badge ${evalModeBadgeTone(fair.evalMode)} mono`}>
+              {fair.evalMode}
+            </span>
+          )}
+          {nf.above !== null && (
+            <span className={`status-badge ${nf.above ? 'ok' : 'warn'}`}>
+              {nf.above ? t(lang, 'aboveNoiseLabel') : t(lang, 'withinNoiseLabel')}
+            </span>
+          )}
+        </div>
+      </div>
+
+      <div className="kv-grid" style={{ marginBottom: f?.disqualification_reasons?.length || mds ? 10 : 0 }}>
+        <div className="kv-item">
+          <span>{lang === 'zh' ? '多种子波动 (3× CRN)' : 'Seed Std (3× CRN)'}</span>
+          <strong className="mono">{bpbStd !== null ? `±${fmtNum(bpbStd, 4)} bpb` : '—'}</strong>
+        </div>
+        <div className="kv-item">
+          <span>{t(lang, 'stateTrackWord')}</span>
+          <strong className="mono">{stateScore !== undefined ? fmtPct(stateScore, 1) : '—'}</strong>
+        </div>
+        <div className="kv-item">
+          <span>{lang === 'zh' ? '三维对齐 / HPO 预算' : 'Triple Align / HPO'}</span>
+          <strong className="mono">
+            {f
+              ? `${f.triple_aligned === false ? '✗' : '✓'} · ${f.hpo_budget_matched === false ? '✗' : f.hpo_budget_matched === true ? '✓' : '—'}`
+              : `${(run.triple_alignment as { triple_aligned?: boolean } | null | undefined)?.triple_aligned ? '✓' : '—'}`}
+          </strong>
+        </div>
+        <div className="kv-item">
+          <span>{lang === 'zh' ? 'FLOPs / Token / 参数误差' : 'FLOPs / Tok / Param Err'}</span>
+          <strong className="mono">
+            {fmtPct(f?.rel_flops_err ?? run.rel_flops_err, 2)} · {fmtPct(f?.rel_tokens_err ?? 0, 2)} · {f?.rel_params_err !== undefined ? fmtPct(f.rel_params_err, 1) : '—'}
+          </strong>
+        </div>
+      </div>
+
+      {f?.disqualification_reasons && f.disqualification_reasons.length > 0 && (
+        <div style={{ marginBottom: mds ? 10 : 0, fontSize: 12, color: 'var(--rose)' }}>
+          <strong>{lang === 'zh' ? '未准入/限制原因：' : 'Ledger flags:'}</strong>{' '}
+          {f.disqualification_reasons.map((r) => formatFairnessReason(r, lang)).join('； ')}
+        </div>
+      )}
+
+      {mds ? (
+        <div>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 12, marginBottom: 6 }}>
+            <span style={{ color: 'var(--muted)' }}>
+              {lang === 'zh' ? 'MDS-6 机理诊断复合分' : 'MDS-6 Composite Score'} ({mds.aboveCount}/{mds.totalAxes} {lang === 'zh' ? '轴过噪' : 'above noise'})
+            </span>
+            <strong className="mono">{mds.composite !== null ? fmtNum(mds.composite, 4) : '—'}</strong>
+          </div>
+          <div className="three-col" style={{ gap: 6 }}>
+            {MDS6_AXES.map((ax) => {
+              const val = mds.axes[ax.key];
+              const pct = val !== null ? Math.max(0, Math.min(100, val * 100)) : 0;
+              return (
+                <div key={ax.key} className="mds6-axis-mini">
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
+                    <span>{lang === 'zh' ? ax.zh : ax.en}</span>
+                    <strong className="mono">{val !== null ? fmtNum(val, 3) : '—'}</strong>
+                  </div>
+                  <div className="mds6-bar-track">
+                    <div className="mds6-bar-fill" style={{ width: `${pct.toFixed(1)}%` }} />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      ) : (
+        <div style={{ fontSize: 11.5, color: 'var(--muted)' }}>
+          {lang === 'zh' ? 'MDS-6 六维机理诊断与多种子 FairnessLedger 细节将在 T0-v2 导出后显示。' : 'Full MDS-6 6-axis breakdown and 3-seed FairnessLedger details populate after T0-v2 export.'}
+        </div>
+      )}
+    </div>
+  );
+};
 
 interface ModelDrawerProps {
   preset: PresetRecord | null;
@@ -104,29 +212,32 @@ export const ModelDrawer: React.FC<ModelDrawerProps> = ({
         </div>
 
         {run && (
-          <div className="card" style={{ padding: 14, marginBottom: 14 }}>
-            <div style={{ fontSize: 12.5, fontWeight: 650, color: 'var(--ink-strong)', marginBottom: 8 }}>
-              {lang === 'zh' ? 'T0 IsoFLOP 实测指标（d=32 校准运行）' : 'T0 Measured IsoFLOP Telemetry (calibrated micro run)'}
+          <>
+            <div className="card" style={{ padding: 14, marginBottom: 14 }}>
+              <div style={{ fontSize: 12.5, fontWeight: 650, color: 'var(--ink-strong)', marginBottom: 8 }}>
+                {lang === 'zh' ? 'T0 IsoFLOP 实测指标（d=32 校准运行）' : 'T0 Measured IsoFLOP Telemetry (calibrated micro run)'}
+              </div>
+              <div className="kv-grid">
+                <div className="kv-item">
+                  <span>{t(lang, 'valBpb')}</span>
+                  <strong>{fmtNum(run.val_bpb, 3)}</strong>
+                </div>
+                <div className="kv-item">
+                  <span>{t(lang, 'mqarAcc')}</span>
+                  <strong>{fmtPct(run.mqar_acc, 1)}</strong>
+                </div>
+                <div className="kv-item">
+                  <span>{t(lang, 'inductionAcc')}</span>
+                  <strong>{fmtPct(run.induction_acc, 1)}</strong>
+                </div>
+                <div className="kv-item">
+                  <span>{t(lang, 'tokPerSec')}</span>
+                  <strong>{Math.round(run.tokens_per_sec).toLocaleString()}</strong>
+                </div>
+              </div>
             </div>
-            <div className="kv-grid">
-              <div className="kv-item">
-                <span>{t(lang, 'valBpb')}</span>
-                <strong>{fmtNum(run.val_bpb, 3)}</strong>
-              </div>
-              <div className="kv-item">
-                <span>{t(lang, 'mqarAcc')}</span>
-                <strong>{fmtPct(run.mqar_acc, 1)}</strong>
-              </div>
-              <div className="kv-item">
-                <span>{t(lang, 'inductionAcc')}</span>
-                <strong>{fmtPct(run.induction_acc, 1)}</strong>
-              </div>
-              <div className="kv-item">
-                <span>{t(lang, 'tokPerSec')}</span>
-                <strong>{Math.round(run.tokens_per_sec).toLocaleString()}</strong>
-              </div>
-            </div>
-          </div>
+            <FairnessMds6Card run={run} lang={lang} />
+          </>
         )}
 
         <div className="card" style={{ padding: 14, marginBottom: 14 }}>
@@ -317,7 +428,9 @@ export const ExperimentModal: React.FC<ExperimentModalProps> = ({
 
         <div className="card" style={{ padding: 14, marginBottom: 14 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12.5, marginBottom: 6, flexWrap: 'wrap', gap: 6 }}>
-            <strong>{t(lang, 'valBpb')} vs {t(lang, 'baselineAnchor')} (T0 Micro-CPU · {run.steps} steps)</strong>
+            <strong>
+              {t(lang, 'valBpb')} {lang === 'zh' ? '对比' : 'vs'} {t(lang, 'baselineAnchor')} ({lang === 'zh' ? `T0 微型 CPU · ${run.steps} 步` : `T0 Micro-CPU · ${run.steps} steps`})
+            </strong>
             <span className="mono">
               ΔFLOPs: {fmtPct(run.rel_flops_err, 2)} · cum {fmtPct(run.cumulative_flops_err, 2)}
             </span>
@@ -372,6 +485,8 @@ export const ExperimentModal: React.FC<ExperimentModalProps> = ({
             )}
           </div>
         )}
+
+        <FairnessMds6Card run={run} lang={lang} />
 
         <div className="card" style={{ padding: 12, marginBottom: 12, background: 'var(--surface-tint)' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
@@ -562,8 +677,8 @@ export const DisclosureModal: React.FC<DisclosureModalProps> = ({
         <div className="kv-grid" style={{ marginBottom: 16 }}>
           {Object.entries(card.artifacts ?? {}).map(([k, v]) => (
             <div key={k} className="kv-item">
-              <span>artifact:{k}</span>
-              <strong className="mono" style={{ fontSize: 12 }}>{v ?? 'none'}</strong>
+              <span>{lang === 'zh' ? `产物:${k}` : `artifact:${k}`}</span>
+              <strong className="mono" style={{ fontSize: 12 }}>{v ?? (lang === 'zh' ? '无' : 'none')}</strong>
             </div>
           ))}
         </div>
@@ -589,7 +704,7 @@ export const DisclosureModal: React.FC<DisclosureModalProps> = ({
 
 interface AutopilotReceiptModalProps {
   open: boolean;
-  atlas: ResearchAtlas;
+  atlas: ResearchAtlas | null;
   benchmark: BenchmarkData;
   lang: Lang;
   onClose: () => void;
@@ -604,7 +719,13 @@ function escapeXml(value: string): string {
     .replaceAll("'", '&apos;');
 }
 
-function buildReceiptSvg(rows: Array<[string, string]>, subtitle: string, footer: string, fingerprint: string): string {
+function buildReceiptSvg(
+  rows: Array<[string, string]>,
+  headerTitle: string,
+  subtitle: string,
+  footer: string,
+  fingerprint: string,
+): string {
   const width = 520;
   const startY = 104;
   const lineH = 27;
@@ -622,7 +743,7 @@ function buildReceiptSvg(rows: Array<[string, string]>, subtitle: string, footer
   return `<?xml version="1.0" encoding="UTF-8"?>
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${width} ${height}" width="${width}" height="${height}">
   <rect width="${width}" height="${height}" rx="14" fill="#fbf9f7" stroke="#dfe6ec" stroke-width="1.5"/>
-  <text x="32" y="40" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="15" font-weight="700" fill="#2c343a">LM HUB // ZERO-COMMITTEE RECEIPT</text>
+  <text x="32" y="40" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="15" font-weight="700" fill="#2c343a">${escapeXml(headerTitle)}</text>
   <text x="32" y="60" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="11.5" fill="#5c6672">${escapeXml(subtitle)}</text>
   <line x1="32" y1="74" x2="${width - 32}" y2="74" stroke="#2c343a" stroke-dasharray="4 3"/>
   ${rowXml}
@@ -642,46 +763,61 @@ export const AutopilotReceiptModal: React.FC<AutopilotReceiptModalProps> = ({
   const [statusMsg, setStatusMsg] = useState('');
   if (!open) return null;
 
-  const presetCount = atlas.preset_count ?? atlas.presets.length;
-  const optCount = atlas.landscape?.optimizer_count ?? benchmark.optimizers?.results?.length ?? 28;
+  const presetCount = atlas?.preset_count ?? atlas?.presets.length ?? 258;
+  const optCount = atlas?.landscape?.optimizer_count ?? benchmark.optimizers?.results?.length ?? 29;
   const hwCount =
     benchmark.hardware_count ??
     benchmark.systems.hardware?.length ??
     benchmark.hardware?.length ??
-    atlas.landscape?.hardware_count ??
-    atlas.hardware_count ??
+    atlas?.landscape?.hardware_count ??
+    atlas?.hardware_count ??
     HARDWARE.length;
   const labCount = benchmark.conjectures?.lab_count ?? 42;
-  const unknownOpsTotal = atlas.presets.reduce(
-    (sum, p) => sum + Object.keys(p.cost_audit?.unknown_ops ?? {}).length,
-    0,
-  );
+  const unknownOpsTotal = atlas
+    ? atlas.presets.reduce((sum, p) => sum + Object.keys(p.cost_audit?.unknown_ops ?? {}).length, 0)
+    : 0;
   const fingerprint =
     benchmark.protocol_fingerprint ??
     benchmark.isoflop?.results?.[0]?.protocol_fingerprint ??
-    'v0.5';
+    'v0.6';
 
-  const rows: Array<[string, string]> = [
-    ['Human Prompt Drivers:', '1'],
-    ['Steering Committees:', '0'],
-    ['Crowdsourced PRs:', '0'],
-    ['Grand Manifestos Written:', '0'],
-    ['Audited Architectures:', String(presetCount)],
-    ['Optimizers / Hardware:', `${optCount} / ${hwCount}`],
-    ['Deterministic Labs:', `${labCount} (100% pass)`],
-    ['Cost-Audit Unknown Ops:', String(unknownOpsTotal)],
-    ['Fabricated T2 / T3 Scores:', '0 (explicitly OPEN)'],
-    ['Human Involvement:', 'L0–L1 (Autopilot-built, human-curated)'],
-  ];
+  const receiptHeader = lang === 'zh' ? 'LM HUB // 零委员会观测台' : 'LM HUB // ZERO-COMMITTEE OBSERVATORY';
+  const rows: Array<[string, string]> = lang === 'zh'
+    ? [
+        ['人类提示驱动者:', '1'],
+        ['指导委员会:', '0'],
+        ['众包 PR:', '0'],
+        ['宏大宣言:', '0'],
+        ['已审计架构数:', String(presetCount)],
+        ['优化器 / 硬件:', `${optCount} / ${hwCount}`],
+        ['确定性验证实验:', `${labCount}（100% 通过）`],
+        ['未知成本算子:', String(unknownOpsTotal)],
+        ['虚报 T2 / T3 分数:', '0（显式保持 OPEN）'],
+        ['人类介入等级:', 'L0–L1（自动构建，人工策展）'],
+      ]
+    : [
+        ['Human Prompt Drivers:', '1'],
+        ['Steering Committees:', '0'],
+        ['Crowdsourced PRs:', '0'],
+        ['Grand Manifestos Written:', '0'],
+        ['Audited Architectures:', String(presetCount)],
+        ['Optimizers / Hardware:', `${optCount} / ${hwCount}`],
+        ['Deterministic Labs:', `${labCount} (100% pass)`],
+        ['Cost-Audit Unknown Ops:', String(unknownOpsTotal)],
+        ['Fabricated T2 / T3 Scores:', '0 (explicitly OPEN)'],
+        ['Human Involvement:', 'L0–L1 (Autopilot-built, human-curated)'],
+      ];
 
-  const footerQuote = 'Built for personal amusement in the post-agent era. No grand theory claimed.';
+  const footerQuote = lang === 'zh'
+    ? '献给后 Agent 时代的一次严谨工程自娱：不虚构规模分数，不写空泛宏大理论。'
+    : 'Built for personal amusement in the post-agent era. No grand theory claimed.';
   const plainText = [
-    'LM HUB // ZERO-COMMITTEE OBSERVATORY RECEIPT',
+    receiptHeader,
     '===========================================',
     ...rows.map(([k, v]) => `${k.padEnd(28)} ${v}`),
     '===========================================',
     footerQuote,
-    `Protocol: #${fingerprint.slice(0, 12)}`,
+    `${lang === 'zh' ? '协议指纹' : 'Protocol'}: #${fingerprint.slice(0, 12)}`,
   ].join('\n');
 
   const handleCopy = async () => {
@@ -696,7 +832,8 @@ export const AutopilotReceiptModal: React.FC<AutopilotReceiptModalProps> = ({
   const handleDownloadSvg = () => {
     const svg = buildReceiptSvg(
       rows,
-      '1 Human · 0 Committees · Compute-Matched LM Observatory',
+      receiptHeader,
+      lang === 'zh' ? '1 位研究者 · 0 个委员会 · 等算力 LM 观测台' : '1 Human · 0 Committees · Compute-Matched LM Observatory',
       footerQuote,
       fingerprint,
     );
@@ -730,7 +867,7 @@ export const AutopilotReceiptModal: React.FC<AutopilotReceiptModalProps> = ({
 
       <div className="receipt-paper mono">
         <div className="receipt-header">
-          <strong>LM HUB // ZERO-COMMITTEE OBSERVATORY</strong>
+          <strong>{receiptHeader}</strong>
           <span>#{fingerprint.slice(0, 12)}</span>
         </div>
         <div className="receipt-divider" />

@@ -10,18 +10,21 @@ are operator-facing and must not be included in public evidence.
 """
 from __future__ import annotations
 
-from contextlib import nullcontext
-from pathlib import Path
+from contextlib import ExitStack, nullcontext
+from pathlib import Path, PurePosixPath
 import base64
 import math
 import os
 import pickle
+import re
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 from collections.abc import Sequence
+
+_CID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}$")
 
 
 # Apply limits inside a fresh interpreter, avoiding preexec_fn after HTTP threads
@@ -57,7 +60,8 @@ class ExecutionSandbox:
 
     def __init__(self, mode: str = "none", *, memory_bytes: int = 2_147_483_648,
                  file_bytes: int = 16_777_216, max_open_files: int = 64,
-                 docker_image: str = "lmhub-gym-worker:local", docker_cpus: float = 1.0):
+                 docker_image: str = "lmhub-gym-worker:local", docker_cpus: float = 1.0,
+                 container_python: str = "python3"):
         if mode not in {"none", "subprocess_rlimit", "bwrap", "docker"}:
             raise ValueError("unsupported sandbox mode")
         for value in (memory_bytes, file_bytes, max_open_files):
@@ -65,12 +69,15 @@ class ExecutionSandbox:
                 raise ValueError("resource limits must be positive integers")
         if isinstance(docker_cpus, bool) or not isinstance(docker_cpus, (int, float)) or not math.isfinite(docker_cpus) or docker_cpus <= 0:
             raise ValueError("docker_cpus must be positive finite")
+        if not isinstance(container_python, str) or not container_python or "\x00" in container_python:
+            raise ValueError("container_python must be a nonempty string without NUL")
         self.mode = mode
         self.memory_bytes = memory_bytes
         self.file_bytes = file_bytes
         self.max_open_files = max_open_files
         self.docker_image = docker_image
         self.docker_cpus = float(docker_cpus)
+        self.container_python = container_python
 
     @staticmethod
     def _timeout(timeout_s: float) -> float:
@@ -80,9 +87,30 @@ class ExecutionSandbox:
             raise ValueError("timeout must be a positive finite number")
         return float(timeout_s)
 
+    @staticmethod
+    def _docker_method_paths(raw_paths: str, cwd: str) -> str:
+        resolved_cwd = Path(cwd).resolve()
+        mapped: list[str] = []
+        for item in raw_paths.split(os.pathsep):
+            if not item:
+                continue
+            if item == "/workspace" or item.startswith("/workspace/"):
+                norm = PurePosixPath(item)
+                if ".." in norm.parts:
+                    raise ValueError("docker method path cannot traverse above /workspace")
+                mapped.append(norm.as_posix())
+                continue
+            resolved_item = Path(item).resolve()
+            try:
+                rel = resolved_item.relative_to(resolved_cwd)
+            except ValueError as exc:
+                raise ValueError("docker LMHUB_METHOD_PATHS must reside inside workdir or /workspace") from exc
+            mapped.append("/workspace" if str(rel) == "." else f"/workspace/{rel.as_posix()}")
+        return ":".join(mapped)
+
     def build_spec(self, cmd: Sequence[str], timeout_s: float = 30,
                    workdir: str | None = None, *, environment=None, readonly_paths=(),
-                   allow_missing_binary: bool = False) -> dict:
+                   allow_missing_binary: bool = False, cidfile: str | Path | None = None) -> dict:
         """Build an internal launch spec; it contains operator-local paths."""
         timeout_s = self._timeout(timeout_s)
         if isinstance(cmd, (str, bytes)) or not isinstance(cmd, Sequence) or not cmd:
@@ -97,16 +125,27 @@ class ExecutionSandbox:
         if environment:
             if set(environment) != {"LMHUB_METHOD_PATHS"}:
                 raise ValueError("unsupported worker environment")
-            env.update(environment)
-        cwd = workdir or tempfile.gettempdir()
+            if self.mode != "docker":
+                env.update(environment)
+        raw_cwd = workdir if workdir is not None else tempfile.gettempdir()
+        cwd = os.fspath(raw_cwd) if isinstance(raw_cwd, os.PathLike) else raw_cwd
+        if not isinstance(cwd, str) or not cwd or "\x00" in cwd:
+            raise ValueError("invalid working directory")
+        if str(Path(cwd).resolve()) == "/":
+            raise ValueError("sandbox cannot expose host root")
         if self.mode == "docker":
-            from .isolation import build_docker_command
+            from .isolation import build_docker_command, filtered_docker_host_env
 
             docker_bin = shutil.which("docker")
             if docker_bin is None:
                 if not allow_missing_binary:
                     raise RuntimeError("sandbox_unavailable")
                 docker_bin = "docker"
+            if command[0] == sys.executable:
+                command[0] = self.container_python
+            container_env: dict[str, str] | None = None
+            if environment and "LMHUB_METHOD_PATHS" in environment:
+                container_env = {"LMHUB_METHOD_PATHS": self._docker_method_paths(environment["LMHUB_METHOD_PATHS"], cwd)}
             command = build_docker_command(
                 command,
                 image=self.docker_image,
@@ -114,8 +153,10 @@ class ExecutionSandbox:
                 readonly_paths=readonly_paths,
                 memory_bytes=self.memory_bytes,
                 cpus=self.docker_cpus,
-                extra_env=environment or None,
+                extra_env=container_env,
                 docker_bin=docker_bin,
+                cidfile=cidfile,
+                entrypoint="",
             )
             command = [
                 sys.executable,
@@ -127,10 +168,11 @@ class ExecutionSandbox:
             ]
             return {
                 "command": command,
-                "env": env,
+                "env": filtered_docker_host_env(),
                 "cwd": cwd,
                 "timeout_s": timeout_s,
                 "mode": self.mode,
+                "docker_bin": docker_bin,
             }
         if self.mode != "none":
             import json
@@ -180,25 +222,48 @@ class ExecutionSandbox:
             except (pickle.PickleError, TypeError, AttributeError):
                 return {"ok": False, "status": "failed", "returncode": None,
                         "error": "unsupported_callable"}
-            command = [sys.executable, "-I", "-c", _CALL_WRAPPER, encoded]
+            py_exe = self.container_python if self.mode == "docker" else sys.executable
+            command = [py_exe, "-I", "-c", _CALL_WRAPPER, encoded]
         try:
-            with (nullcontext(workdir) if workdir else tempfile.TemporaryDirectory(prefix="lmhub-gym-")) as directory:
-                spec = self.build_spec(command, timeout_s, directory, environment=environment, readonly_paths=readonly_paths)
-                proc = subprocess.Popen(spec["command"],
-                                        env=spec["env"], stdin=subprocess.DEVNULL,
-                                        stdout=subprocess.DEVNULL,
-                                        stderr=subprocess.DEVNULL,
-                                        close_fds=False)
+            with ExitStack() as stack:
+                directory = stack.enter_context(
+                    nullcontext(workdir) if workdir else tempfile.TemporaryDirectory(prefix="lmhub-gym-")
+                )
+                cidfile: Path | None = None
+                if self.mode == "docker":
+                    cid_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="lmhub-cid-"))
+                    cidfile = Path(cid_dir) / "container.cid"
+                spec = self.build_spec(
+                    command,
+                    timeout_s,
+                    directory,
+                    environment=environment,
+                    readonly_paths=readonly_paths,
+                    cidfile=cidfile,
+                )
+                proc = subprocess.Popen(
+                    spec["command"],
+                    env=spec["env"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    close_fds=True,
+                )
                 try:
                     code = proc.wait(timeout=timeout_s)
                 except subprocess.TimeoutExpired:
                     self._kill_group(proc)
-                    proc.wait()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
                     return {"ok": False, "status": "timeout", "returncode": None,
                             "error": "timeout"}
                 finally:
                     # Stop descendants even when the direct child exits early.
                     self._kill_group(proc)
+                    if self.mode == "docker" and cidfile is not None and cidfile.is_file():
+                        self._cleanup_docker_container(spec["docker_bin"], cidfile, spec["env"])
                 return {"ok": code == 0,
                         "status": "completed" if code == 0 else "failed",
                         "returncode": code}
@@ -208,8 +273,30 @@ class ExecutionSandbox:
                     else "launch_failed"}
 
     @staticmethod
+    def _cleanup_docker_container(docker_bin: str, cidfile: Path, env: dict[str, str]) -> None:
+        try:
+            cid = cidfile.read_text(encoding="utf-8", errors="ignore").strip()
+            if cid and _CID_RE.fullmatch(cid):
+                subprocess.run(
+                    [docker_bin, "rm", "-f", cid],
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=10,
+                    check=False,
+                    close_fds=True,
+                )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    @staticmethod
     def _kill_group(proc: subprocess.Popen) -> None:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        except (ProcessLookupError, PermissionError):
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass

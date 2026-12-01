@@ -1,4 +1,4 @@
-"""CPU-validatable TorchXLA plans using NextTransformer's data/fsdp mesh axes.
+"""CPU-validatable TorchXLA plans using 2D ('data', 'fsdp') SPMD mesh axes.
 
 Pallas is opt-in kernel integration, not a substitute PyTorch execution device.
 No XLA/JAX package is imported until runtime activation is explicitly requested.
@@ -47,6 +47,8 @@ def validate_tpu_plan(plan: TPUPlan, config=None, protocol=None) -> dict:
         config.validate()
         if config.seq_len != plan.seq_len:
             raise ValueError("config and TPU plan sequence lengths differ")
+        if config.precision_sim != plan.precision:
+            raise ValueError("config precision_sim and TPU plan precision differ")
     if protocol is not None:
         if protocol.seq_len != plan.seq_len or protocol.global_batch_tokens != plan.global_batch_tokens:
             raise ValueError("TPU plan changes frozen protocol token batch or sequence length")
@@ -64,13 +66,14 @@ def validate_tpu_plan(plan: TPUPlan, config=None, protocol=None) -> dict:
 def build_tpu_plan(config=None, protocol=None, **kwargs) -> TPUPlan:
     if config is not None:
         kwargs.setdefault("seq_len", config.seq_len)
+        kwargs.setdefault("precision", config.precision_sim)
     plan = TPUPlan(**kwargs)
     validate_tpu_plan(plan, config, protocol)
     return plan
 
 
 def batch_sharding_spec(ndim: int = 2) -> tuple:
-    if ndim < 1:
+    if isinstance(ndim, bool) or not isinstance(ndim, int) or ndim < 1:
         raise ValueError("a batch tensor must have at least one dimension")
     return (("data", "fsdp"),) + (None,) * (ndim - 1)
 
@@ -78,10 +81,13 @@ def batch_sharding_spec(ndim: int = 2) -> tuple:
 def parameter_sharding_spec(shape, plan: TPUPlan) -> tuple:
     """Replicate vectors; prefer dimension zero then one for matrix FSDP."""
     validate_tpu_plan(plan)
-    spec = [None] * len(shape)
-    if len(shape) >= 2 and plan.fsdp_parallel > 1:
+    dims = tuple(shape)
+    if any(isinstance(d, bool) or not isinstance(d, int) or d < 0 for d in dims):
+        raise ValueError("shape dimensions must be nonnegative integers")
+    spec = [None] * len(dims)
+    if len(dims) >= 2 and plan.fsdp_parallel > 1:
         for dim in (0, 1):
-            if shape[dim] > 0 and shape[dim] % plan.fsdp_parallel == 0:
+            if dims[dim] > 0 and dims[dim] % plan.fsdp_parallel == 0:
                 spec[dim] = "fsdp"
                 break
     return tuple(spec)
@@ -98,7 +104,11 @@ def initialize_tpu(plan: TPUPlan, *, dry_run: bool = False) -> dict:
     except (ImportError, OSError) as exc:
         raise ImportError("TPU execution requires a compatible torch_xla installation") from exc
     # Must precede XLA device/tensor creation and runtime device enumeration.
-    xr.use_spmd()
+    is_spmd = getattr(xr, "is_spmd", None)
+    if not (callable(is_spmd) and is_spmd()):
+        xr.use_spmd()
+    if callable(is_spmd) and not is_spmd():
+        raise RuntimeError("TorchXLA SPMD mode could not be enabled after runtime initialization")
     if xr.device_type() != "TPU":
         raise RuntimeError("tpu_xla requested but TorchXLA runtime is not TPU")
     count = xr.global_runtime_device_count()
@@ -118,14 +128,20 @@ def initialize_tpu(plan: TPUPlan, *, dry_run: bool = False) -> dict:
 
 
 def shard_tensor(tensor, runtime: dict, *, is_batch: bool = False):
-    """Move a tensor and immediately annotate GSPMD; no silent CPU fallback."""
+    """Move a tensor (updating nn.Parameter in-place) and immediately annotate GSPMD."""
     if runtime.get("dry_run"):
         raise ValueError("shard_tensor requires an activated TPU runtime")
     plan = runtime["plan"]
     spec = batch_sharding_spec(tensor.ndim) if is_batch else parameter_sharding_spec(tensor.shape, plan)
     if is_batch and tensor.shape[0] % plan.num_devices:
         raise ValueError("batch dimension must divide across the TPU mesh")
-    moved = tensor.to(runtime["device"])
+    import torch
+    if isinstance(tensor, torch.nn.Parameter):
+        if tensor.device != runtime["device"]:
+            tensor.data = tensor.data.to(runtime["device"])
+        runtime["sharding"].mark_sharding(tensor, runtime["mesh"], spec)
+        return tensor
+    moved = tensor if tensor.device == runtime["device"] else tensor.to(runtime["device"])
     runtime["sharding"].mark_sharding(moved, runtime["mesh"], spec)
     return moved
 

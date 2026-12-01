@@ -145,10 +145,48 @@ def _load_plugin(name: str, plugin_dir: str) -> SimpleNamespace:
     return hooks
 
 
+def _tupleize_option(value: Any) -> Any:
+    if isinstance(value, (list, tuple)):
+        return tuple(_tupleize_option(v) for v in value)
+    if isinstance(value, dict):
+        return tuple(sorted((k, _tupleize_option(v)) for k, v in value.items()))
+    return value
+
+
+def _normalize_plugin_options(raw: Any) -> tuple:
+    if raw is None:
+        return ()
+    if isinstance(raw, dict):
+        return tuple(sorted((str(k), _tupleize_option(v)) for k, v in raw.items()))
+    if isinstance(raw, (list, tuple)):
+        items = []
+        for entry in raw:
+            if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                raise ValueError(f"Invalid plugin_options entry: {entry!r}")
+            items.append((entry[0], _tupleize_option(entry[1])))
+        return tuple(items)
+    raise ValueError(f"plugin_options must be a sequence of pairs or a mapping, got {type(raw).__name__}")
+
+
 @dataclass(frozen=True)
 class PluginConfig(LMConfig):
     """Retain non-core options in the config fingerprint, never in global state."""
     plugin_options: tuple = ()
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "PluginConfig":
+        d = dict(data)
+        if "layer_mixers" in d and isinstance(d["layer_mixers"], list):
+            d["layer_mixers"] = tuple(d["layer_mixers"])
+        if "ngram_orders" in d and isinstance(d["ngram_orders"], list):
+            d["ngram_orders"] = tuple(d["ngram_orders"])
+        if "plugin_options" in d:
+            d["plugin_options"] = _normalize_plugin_options(d["plugin_options"])
+        valid = {f.name for f in cls.__dataclass_fields__.values()}
+        unknown = set(d.keys()) - valid
+        if unknown:
+            raise ValueError(f"Unknown PluginConfig fields: {sorted(unknown)}")
+        return cls(**d)
 
 
 class _HookConfig:
@@ -186,12 +224,19 @@ def _configure(config, name, options):
     updates.update(name=name, family=hooks.spec["family"])
     config = config.with_updates(**updates)
     # Store only non-default options: built-in default configurations remain plain LMConfig.
-    custom = tuple(sorted((k, v) for k, v in values.items() if k not in aliases and v != hooks.spec["options"].get(k)))
+    custom = tuple(sorted((k, _tupleize_option(v)) for k, v in values.items() if k not in aliases and v != hooks.spec["options"].get(k)))
     if custom:
         data = config.to_dict()
         data.pop("plugin_options", None)
         data["layer_mixers"] = tuple(data["layer_mixers"])
+        data["ngram_orders"] = tuple(data["ngram_orders"])
         config = PluginConfig(**data, plugin_options=custom)
+    elif isinstance(config, PluginConfig):
+        data = config.to_dict()
+        data.pop("plugin_options", None)
+        data["layer_mixers"] = tuple(data["layer_mixers"])
+        data["ngram_orders"] = tuple(data["ngram_orders"])
+        config = LMConfig(**data)
     config.validate()
     if config.n_layers % hooks.spec.get("layer_multiple", 1):
         raise ValueError(f"Plugin {name}: incompatible layer count")

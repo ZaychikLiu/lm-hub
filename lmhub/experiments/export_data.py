@@ -1,7 +1,7 @@
 """Portable, compact architecture and systems research exports."""
 from __future__ import annotations
 
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import multiprocessing
 import getpass
 import json
@@ -212,7 +212,22 @@ _CONFIG_FIELDS = ("d_model", "n_layers", "n_heads", "n_kv_heads", "head_dim", "d
                   "twilight_top_p", "powlu_degree", "attn_temp_mode", "attn_temp_scale",
                   "attn_temp_floor", "hybrid_global_rope_base", "attn_logit_softcap",
                   "use_layer_scalar", "lm_z_loss_coef", "mtp_mode",
-                  "precond_squash_x", "kv_equal", "swiglu_clamp", "use_mtp_heads")
+                  "precond_squash_x", "kv_equal", "swiglu_clamp", "use_mtp_heads",
+                  "window_size", "sparse_block_size", "sparse_topk",
+                  "sparsity_ratio", "swa_scale_to_seq",
+                  "use_pko", "pko_long_layer_mod", "qk_norm_param_free", "q_scale",
+                  "conv_on_attn_kv", "conv_on_attn_out", "conv_on_mlp_out",
+                  "use_ngram_memory", "ngram_orders", "ngram_rows", "ngram_dim",
+                  "ngram_heads", "ngram_inject", "ngram_sign", "ngram_gain",
+                  "attnres_depth_heads", "attnres_granularity", "attnres_blocks",
+                  "gated_norm_rank", "hydra_causal_capacity_moe", "canon_abcd")
+
+
+def _thin_curve(points: list[Any], max_points: int = 12) -> list[Any]:
+    if len(points) <= max_points:
+        return points
+    indices = sorted({0, *(round(i * (len(points) - 1) / (max_points - 1)) for i in range(1, max_points - 1)), len(points) - 1})
+    return [points[idx] for idx in indices]
 
 
 def _compact_benchmark(value: Any, *, root: bool = True) -> Any:
@@ -222,7 +237,9 @@ def _compact_benchmark(value: Any, *, root: bool = True) -> Any:
         for key, item in value.items():
             if key in {"health_curve", "uncalibrated_config", "effective_rank_by_parameter"} or (key == "protocol" and not root):
                 continue
-            if key == "config" and isinstance(item, dict):
+            if key in {"learning_curve", "history"} and isinstance(item, list):
+                item = _thin_curve(item, max_points=12)
+            elif key == "config" and isinstance(item, dict):
                 key = "config_summary"
                 item = {field: item[field] for field in _CONFIG_FIELDS if field in item}
             elif key == "cost_audit":
@@ -240,9 +257,14 @@ def _compact_benchmark(value: Any, *, root: bool = True) -> Any:
 
 def _audit_atlas_preset(name: str) -> dict[str, Any]:
     """Build one canonical row in a single-threaded worker."""
+    from .runner import preset_track
+
     metadata = PRESET_META[name]
     config = get_preset(name)
-    cost = audit_model_cost(config, optimizer_step_tokens=4096)
+    try:
+        cost = audit_model_cost(config, optimizer_step_tokens=4096)
+    except Exception as exc:
+        raise RuntimeError(f"Atlas cost audit failed for preset {name!r}: {type(exc).__name__}: {exc}") from None
     cost["params_effective"] = math.sqrt(cost["params_total"] * cost["params_active"])
     cost["cost_basis"] = ("algorithmic_top_k" if config.ffn in {"moe", "latent_moe"}
                           or config.loop_mode == "foil" else "executed_reference")
@@ -252,13 +274,18 @@ def _audit_atlas_preset(name: str) -> dict[str, Any]:
     if cost["unknown_ops"]:
         raise ValueError(f"Incomplete cost audit for {name}: {cost['unknown_ops']}")
     cost.pop("elapsed_seconds", None)
-    return {"name": name, **metadata, "config_summary": {key: getattr(config, key) for key in _CONFIG_FIELDS},
-                    **{key: cost[key] for key in _COST_FIELDS if key in cost},
-                    **{key: getattr(config, key) for key in ("loop_repeats", "loop_share_global_kv",
-                       "moe_expert_dim", "moe_latent_dim", "moe_loop_router_mode")},
-                    "config_fingerprint": config.fingerprint, "cost_audit": {key: cost[key] for key in _COST_FIELDS if key in cost}
-                    | {"unknown_ops": {}},
-                    "cost_audit_complete": not bool(cost["unknown_ops"])}
+    return {
+        "name": name,
+        "track": preset_track(name, config),
+        **metadata,
+        "config_summary": {key: getattr(config, key) for key in _CONFIG_FIELDS},
+        **{key: cost[key] for key in _COST_FIELDS if key in cost},
+        **{key: getattr(config, key) for key in ("loop_repeats", "loop_share_global_kv",
+           "moe_expert_dim", "moe_latent_dim", "moe_loop_router_mode")},
+        "config_fingerprint": config.fingerprint,
+        "cost_audit": {key: cost[key] for key in _COST_FIELDS if key in cost} | {"unknown_ops": {}},
+        "cost_audit_complete": not bool(cost["unknown_ops"]),
+    }
 
 
 def _atlas_worker_init() -> None:
@@ -278,10 +305,16 @@ def _build_research_atlas(workers: int = 1) -> dict[str, Any]:
         if workers == 1:
             presets = [_audit_atlas_preset(name) for name in PRESET_META]
         else:
-            with ProcessPoolExecutor(max_workers=workers,
-                    mp_context=multiprocessing.get_context("spawn"),
-                    initializer=_atlas_worker_init) as pool:
-                presets = list(pool.map(_audit_atlas_preset, PRESET_META))
+            from .runner import _preset_cal_priority, _single_thread_pool_env
+
+            ordered = sorted(PRESET_META, key=_preset_cal_priority)
+            with _single_thread_pool_env(), ProcessPoolExecutor(
+                max_workers=workers,
+                mp_context=multiprocessing.get_context("spawn"),
+                initializer=_atlas_worker_init,
+            ) as pool:
+                mapped = {row["name"]: row for row in pool.map(_audit_atlas_preset, ordered)}
+            presets = [mapped[name] for name in PRESET_META]
     finally:
         torch.set_num_threads(previous_threads)
     return _sanitize({
@@ -353,21 +386,34 @@ def run_vertical_tracks(*, fast: bool = False, seed: int = 42) -> dict[str, Any]
 def export_observatory_data(output_dir: str | Path = "website/src/data", fast: bool = False,
                             workers: int = 1) -> tuple[Path, Path]:
     """Export benchmark, ablations, conjectures, vertical tracks and the research atlas."""
-    from .runner import run_full_benchmark
+    from .runner import CRN_DEFAULT_SEEDS, run_full_benchmark
     from .ablations import run_all_ablation_suites
     from .conjectures import run_all_conjectures
 
     if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
         raise ValueError("workers must be a positive integer")
-    benchmark = run_full_benchmark(fast=fast)
+    seeds = (42,) if fast else CRN_DEFAULT_SEEDS
+    bench_kwargs = {"workers": workers} if workers > 1 else {}
+    benchmark = run_full_benchmark(fast=fast, **bench_kwargs)
     benchmark = {name: benchmark[name] for name in ("isoflop", "scaling", "mup", "parity", "optimizers", "systems")}
     for section in ("isoflop", "scaling", "mup"):
-        benchmark[section] = {**benchmark[section], "tier": "T0",
-                              "tier_label": "T0 Micro-CPU Reference"}
-    benchmark["ablations"] = run_all_ablation_suites(fast=fast)
-    benchmark["conjectures"] = run_all_conjectures(fast=fast)
-    benchmark["vertical_tracks"] = run_vertical_tracks(fast=fast)
-    atlas = _build_research_atlas(workers=workers)
+        benchmark[section] = {
+            **benchmark[section],
+            "tier": benchmark[section].get("tier", "T0"),
+            "tier_label": benchmark[section].get("tier_label", "T0 Micro-CPU Reference"),
+        }
+    ablation_kwargs = {"crn_seeds": seeds, "workers": workers} if (workers > 1 or not fast) else {}
+    benchmark["ablations"] = run_all_ablation_suites(fast=fast, **ablation_kwargs)
+    conj_kwargs = {"workers": workers} if workers > 1 else {}
+    benchmark["conjectures"] = run_all_conjectures(fast=fast, **conj_kwargs)
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=1) as io_pool:
+            vert_fut = io_pool.submit(run_vertical_tracks, fast=fast)
+            atlas = _build_research_atlas(workers=workers)
+            benchmark["vertical_tracks"] = vert_fut.result()
+    else:
+        benchmark["vertical_tracks"] = run_vertical_tracks(fast=fast)
+        atlas = _build_research_atlas(workers=workers)
     # Serialize everything before writing: malformed metadata must not truncate an export.
     documents = [json.dumps(_sanitize(data), ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
                  for data in (_compact_benchmark(benchmark), atlas)]

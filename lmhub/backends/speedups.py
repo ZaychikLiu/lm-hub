@@ -58,12 +58,23 @@ class AsyncBatchPrefetcher:
         *,
         depth: int = 2,
         pin_memory: bool = False,
+        device: torch.device | int | str | None = None,
     ):
         if isinstance(depth, bool) or not isinstance(depth, int) or depth < 1:
             raise ValueError("depth must be a positive integer")
         self.stream = stream
         self.depth = depth
-        self.pin_memory = bool(pin_memory and torch.cuda.is_available())
+        self._cuda_device: int | None = None
+        if device is not None:
+            dev = torch.device(device)
+            self.pin_memory = bool(pin_memory and dev.type == "cuda" and torch.cuda.is_available())
+            if self.pin_memory:
+                self._cuda_device = 0 if dev.index is None else int(dev.index)
+        else:
+            # Never initialize a spurious cuda:0 context when CUDA has not yet been bound.
+            self.pin_memory = bool(pin_memory and torch.cuda.is_available() and torch.cuda.is_initialized())
+            if self.pin_memory:
+                self._cuda_device = int(torch.cuda.current_device())
 
     def batch(self) -> tuple[Any, ...]:
         batch = self.stream.batch()
@@ -74,16 +85,37 @@ class AsyncBatchPrefetcher:
         if isinstance(microbatches, bool) or not isinstance(microbatches, int) or microbatches < 1:
             raise ValueError("microbatches must be a positive integer")
         if microbatches == 1:
+            if self.pin_memory and self._cuda_device is not None:
+                torch.cuda.set_device(self._cuda_device)
             return [self.batch()]
         out_queue: queue.Queue[tuple[int, Any]] = queue.Queue(maxsize=min(self.depth, microbatches))
+        stop_event = threading.Event()
+
+        def _put_cancelable(entry: tuple[int, Any]) -> bool:
+            while not stop_event.is_set():
+                try:
+                    out_queue.put(entry, timeout=0.05)
+                    return True
+                except queue.Full:
+                    continue
+            return False
 
         def _producer() -> None:
+            if self.pin_memory and self._cuda_device is not None:
+                try:
+                    torch.cuda.set_device(self._cuda_device)
+                except Exception as exc:  # pragma: no cover - CUDA-only guard
+                    _put_cancelable((-1, exc))
+                    return
             for idx in range(microbatches):
+                if stop_event.is_set():
+                    return
                 try:
                     item = self.batch()
-                    out_queue.put((idx, item))
                 except BaseException as exc:  # pragma: no cover - propagated cleanly
-                    out_queue.put((-1, exc))
+                    _put_cancelable((-1, exc))
+                    return
+                if not _put_cancelable((idx, item)):
                     return
 
         worker = threading.Thread(target=_producer, daemon=True)
@@ -97,7 +129,14 @@ class AsyncBatchPrefetcher:
                 assert idx == expected_idx
                 results.append(payload)
         finally:
-            worker.join()
+            stop_event.set()
+            while worker.is_alive():
+                while True:
+                    try:
+                        out_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                worker.join(timeout=0.05)
         return results
 
     def iter_batches(self, count: int) -> Iterator[tuple[Any, ...]]:
@@ -128,7 +167,8 @@ def apply_speedups(
             torch.backends.cuda.matmul.allow_tf32 = True
             tf32_enabled = True
         if hasattr(torch, "compile") and os.environ.get("LMHUB_DISABLE_COMPILE") != "1":
-            model = torch.compile(model)
+            if not hasattr(model, "_orig_mod"):
+                model = torch.compile(model)
             compiled = True
     report = {
         "schema": "lmhub-speedups-report-v1",

@@ -262,25 +262,56 @@ def upcycle_layers(model: nn.Module, repeat_factor: int = 2) -> nn.Module:
 
     Supports plain residual, unlooped models; depth-dependent residual and shared
     cross-layer KV schemes require explicit conversion and are rejected.
+    Preserves ``moe_shared_pool`` sharing across upcycled MoE blocks.
     """
     from ..models.lm import ModularLM
     from ..models.macro.looped import LoopController
+    from ..models.macro.memory import PLEStemMemory
+    from ..models.macro.moe import MoEFFN
 
-    if not isinstance(model, ModularLM) or not isinstance(repeat_factor, int) or repeat_factor < 1:
+    if not isinstance(model, ModularLM) or isinstance(repeat_factor, bool) or not isinstance(repeat_factor, int) or repeat_factor < 1:
         raise ValueError("Expected ModularLM and positive integer repeat_factor")
     config = model.config
-    if (config.loop_mode != "none" or config.residual not in {"prenorm", "postnorm", "perinorm"}
-            or any(m in {"yoco", "yoco_pp"} for m in config.resolved_layer_mixers())):
+    has_shared_kv = (
+        getattr(config, "kv_share_mode", "none") != "none"
+        or getattr(config, "kv_share_tail_layers", 0) > 0
+        or bool(getattr(config, "kv_equal", False))
+        or bool(getattr(config, "kv_equal_global_only", False))
+        or bool(getattr(config, "kv_mirror", False))
+        or any(m in {"yoco", "yoco_pp", "hysparse2", "kv_mirror"} for m in config.resolved_layer_mixers())
+    )
+    if config.loop_mode != "none" or config.residual not in {"prenorm", "postnorm", "perinorm"} or has_shared_kv:
         raise ValueError("Upcycling supports unlooped plain residual models without shared KV")
     result = copy.deepcopy(model)
     mixers = tuple(m for m in config.resolved_layer_mixers() for _ in range(repeat_factor))
     pes = config.resolved_layer_pes()
     if len(set(pes)) != 1:
         raise ValueError("Upcycling mixed positional encodings requires an explicit layer mapping")
-    result.config = config.with_updates(n_layers=config.n_layers * repeat_factor,
-                                        layer_mixers=mixers, hybrid_global_every=0, pe=pes[0])
+    result.config = config.with_updates(
+        n_layers=config.n_layers * repeat_factor,
+        layer_mixers=mixers,
+        hybrid_global_every=0,
+        pe=pes[0],
+        moe_dense_prefix_layers=config.moe_dense_prefix_layers * repeat_factor,
+    )
     result.config.validate()
-    result.blocks = nn.ModuleList([copy.deepcopy(block) for block in model.blocks for _ in range(repeat_factor)])
+    if isinstance(getattr(result, "memory", None), PLEStemMemory):
+        result.memory.projections = nn.ModuleList(
+            copy.deepcopy(proj) for proj in model.memory.projections for _ in range(repeat_factor)
+        )
+    shared_pool_src = None
+    shared_pool_dst = None
+    if config.moe_shared_pool:
+        first_moe = next((b.ffn for b in model.blocks if isinstance(b.ffn, MoEFFN)), None)
+        if first_moe is not None:
+            shared_pool_src = first_moe.experts
+            shared_pool_dst = copy.deepcopy(shared_pool_src)
+    blocks = []
+    for block in model.blocks:
+        for _ in range(repeat_factor):
+            memo = {id(shared_pool_src): shared_pool_dst} if shared_pool_src is not None else {}
+            blocks.append(copy.deepcopy(block, memo))
+    result.blocks = nn.ModuleList(blocks)
     for index, block in enumerate(result.blocks):
         for module in block.modules():
             if hasattr(module, "config"):

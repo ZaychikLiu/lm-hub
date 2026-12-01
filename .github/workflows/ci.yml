@@ -23,7 +23,7 @@ env:
 jobs:
   checks_and_tests:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -41,8 +41,8 @@ jobs:
         run: python3 -m lmhub export-run --check
       - name: Verify generated docs & charts freshness
         run: python3 docs/scripts/generate.py --check
-      - name: Run Python test suite
-        run: python3 -m pytest -q -n auto --dist worksteal
+      - name: Run fast PR test suite (<3m)
+        run: python3 -m pytest -q -m "not slow" -n auto --dist worksteal
 
   website_and_docs:
     runs-on: ubuntu-latest

@@ -1,7 +1,7 @@
 """Deterministic local shard streaming, boundary-aware packing and split isolation."""
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 import hashlib
 import itertools
 import math
@@ -12,6 +12,10 @@ import random
 from torch.utils.data import IterableDataset
 
 from .tokenizer import ByteTokenizer
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError(f"Non-finite JSON constant in shard: {value}")
 
 
 class ShardDataset(IterableDataset):
@@ -44,9 +48,10 @@ class ShardDataset(IterableDataset):
         dtypes = {"uint16": "<u2", "uint32": "<u4", "<u2": "<u2", "<u4": "<u4"}
         if binary_dtype not in dtypes:
             raise ValueError("binary_dtype must be uint16 or uint32 (little-endian)")
-        if not isinstance(chunk_size, int) or chunk_size < 1:
+        if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size < 1:
             raise ValueError("chunk_size must be a positive integer")
-        if not isinstance(world_size, int) or not isinstance(rank, int) or not 0 <= rank < world_size:
+        if (isinstance(world_size, bool) or isinstance(rank, bool)
+                or not isinstance(world_size, int) or not isinstance(rank, int) or not 0 <= rank < world_size):
             raise ValueError("Require world_size > 0 and 0 <= rank < world_size")
         self.tokenizer = tokenizer if tokenizer is not None else ByteTokenizer()
         self.binary_dtype, self.chunk_size = dtypes[binary_dtype], chunk_size
@@ -61,7 +66,7 @@ class ShardDataset(IterableDataset):
             tokens = record[self.tokens_key]
             if not isinstance(tokens, list) or any(isinstance(t, bool) or not isinstance(t, Integral) or t < 0 for t in tokens):
                 raise ValueError("Pre-tokenized records must contain a list of nonnegative integers")
-            return list(tokens)
+            return [int(t) for t in tokens]
         text = record.get(self.text_key)
         if not isinstance(text, str):
             raise ValueError(f"Record requires string {self.text_key!r} or list {self.tokens_key!r}")
@@ -93,7 +98,7 @@ class ShardDataset(IterableDataset):
         return {"version": 1, "cursor": self._cursor, **self._stream_identity()}
 
     def load_state_dict(self, state):
-        if state.get("version") != 1 or any(state.get(k) != v for k, v in self._stream_identity().items()):
+        if not isinstance(state, Mapping) or state.get("version") != 1 or any(state.get(k) != v for k, v in self._stream_identity().items()):
             raise ValueError("Incompatible shard stream state")
         cursor = state.get("cursor")
         if isinstance(cursor, bool) or not isinstance(cursor, int) or cursor < 0:
@@ -144,51 +149,64 @@ class ShardDataset(IterableDataset):
                     import pyarrow.parquet as pq
                 except ImportError as exc:
                     raise ImportError("Parquet shards require optional package 'pyarrow' (pip install pyarrow)") from exc
-                parquet = pq.ParquetFile(path)
-                columns = [k for k in (self.text_key, self.tokens_key) if k in parquet.schema.names]
-                if not columns:
-                    raise ValueError("Parquet shard has no text or token column")
-                for batch in parquet.iter_batches(batch_size=self.chunk_size, columns=columns):
-                    for record in batch.to_pylist():
-                        yield self._record(record)
+                with pq.ParquetFile(path) as parquet:
+                    col_names = getattr(parquet, "schema_arrow", parquet.schema).names
+                    columns = [k for k in (self.text_key, self.tokens_key) if k in col_names]
+                    if not columns:
+                        raise ValueError("Parquet shard has no text or token column")
+                    for batch in parquet.iter_batches(batch_size=self.chunk_size, columns=columns):
+                        for record in batch.to_pylist():
+                            yield self._record(record)
             else:
                 with path.open(encoding="utf-8") as stream:
                     for line in stream:
                         if suffix == ".txt":
                             yield self.tokenizer.encode(line)
                         elif line.strip():
-                            yield self._record(json.loads(line))
+                            yield self._record(json.loads(line, parse_constant=_reject_json_constant))
 
 
 def pack_sequences_varlen(sequences: list[list[int]], max_seq_len: int, eos_id: int,
-                          doc_mask_ratio: float = 0.0) -> dict:
+                          doc_mask_ratio: float = 0.0,
+                          append_eos: bool | Sequence[bool] = True) -> dict:
     """Flatten aligned causal pairs with independent segments of at most max_seq_len.
 
-    Each document gets a terminal EOS if absent. Chunking preserves every
-    next-token transition (including the last token -> EOS), without predicting
-    the next document's first token. ``cu_seqlens`` is int32 for varlen kernels;
-    callers MUST pass it to a boundary-aware model/kernel to isolate attention.
-    There is no padding or cross-document loss. Empty documents have no pairs.
-    ``doc_mask_ratio`` independently inserts a block boundary before each interior
-    input token with this probability, restricting causal attention to its block.
-    Targets are preserved. Sampling uses the torch CPU RNG; zero consumes no RNG
-    and retains the original packing. Callers must honor ``cu_seqlens``.
+    Each document gets a terminal EOS if absent when ``append_eos`` is True for
+    that sequence (set False for prefix continuations of split documents).
+    Chunking preserves every next-token transition (including the last token ->
+    EOS), without predicting the next document's first token. ``cu_seqlens`` is
+    int32 for varlen kernels; callers MUST pass it to a boundary-aware
+    model/kernel to isolate attention. There is no padding or cross-document
+    loss. Empty documents have no pairs. ``doc_mask_ratio`` independently inserts
+    a block boundary before each interior input token with this probability,
+    restricting causal attention to its block. Targets are preserved. Sampling
+    uses the torch CPU RNG; zero consumes no RNG and retains the original
+    packing. Callers must honor ``cu_seqlens``.
     """
     import torch
     if not isinstance(max_seq_len, int) or isinstance(max_seq_len, bool) or max_seq_len < 1:
         raise ValueError("max_seq_len must be a positive integer")
     if isinstance(eos_id, bool) or not isinstance(eos_id, Integral) or eos_id < 0:
         raise ValueError("eos_id must be a nonnegative integer")
-    if not 0.0 <= doc_mask_ratio <= 1.0:
+    if isinstance(doc_mask_ratio, bool) or not isinstance(doc_mask_ratio, (int, float)) or not math.isfinite(doc_mask_ratio) or not 0.0 <= doc_mask_ratio <= 1.0:
         raise ValueError("doc_mask_ratio must be in [0, 1]")
+    seq_list = list(sequences)
+    if isinstance(append_eos, bool):
+        append_flags = [append_eos] * len(seq_list)
+    elif isinstance(append_eos, Sequence) and not isinstance(append_eos, (str, bytes)):
+        if len(append_eos) != len(seq_list) or any(not isinstance(flag, bool) for flag in append_eos):
+            raise ValueError("append_eos sequence must match sequences length and contain only bools")
+        append_flags = list(append_eos)
+    else:
+        raise ValueError("append_eos must be a bool or sequence of bools")
     inputs, targets, cumulative = [], [], [0]
-    for sequence in sequences:
+    for sequence, add_eos in zip(seq_list, append_flags):
         if any(isinstance(t, bool) or not isinstance(t, Integral) or t < 0 for t in sequence):
             raise ValueError("Sequences must contain nonnegative integer token IDs")
-        tokens = list(sequence)
+        tokens = [int(t) for t in sequence]
         if not tokens:
             continue
-        if tokens[-1] != eos_id:
+        if add_eos and tokens[-1] != eos_id:
             tokens.append(int(eos_id))
         for start in range(0, len(tokens) - 1, max_seq_len):
             end = min(start + max_seq_len, len(tokens) - 1)
@@ -304,8 +322,8 @@ class WeightedMixtureDataset(IterableDataset):
                 source = ShardDataset([source])
             elif isinstance(source, (list, tuple)) and source and all(isinstance(x, (str, Path)) for x in source):
                 source = ShardDataset(source)
-            elif not isinstance(source, Iterable):
-                raise ValueError(f"Domain {name!r} source must be iterable or shard paths")
+            elif isinstance(source, (Iterator, bytes, Mapping)) or not isinstance(source, Iterable):
+                raise ValueError(f"Domain {name!r} source must be a re-iterable Iterable or shard paths")
             self._sources[name] = source
             self._weights[name] = float(weight)
 
@@ -315,7 +333,12 @@ class WeightedMixtureDataset(IterableDataset):
         self.epochs_by_domain: dict[str, int] = {n: 0 for n in self._domain_names}
         self._buffers: dict[str, list[int]] = {n: [] for n in self._domain_names}
         self._raw_cursors: dict[str, int] = {n: 0 for n in self._domain_names}
-        self._iterators: dict[str, Any] = {n: iter(self._sources[n]) for n in self._domain_names}
+        self._iterators: dict[str, Any] = {}
+        for n in self._domain_names:
+            it = iter(self._sources[n])
+            if it is self._sources[n]:
+                raise ValueError(f"Domain {n!r} source must be re-iterable, not a single-use Iterator")
+            self._iterators[n] = it
 
     @staticmethod
     def _coerce_tokens(record: Any) -> list[int]:
@@ -339,7 +362,7 @@ class WeightedMixtureDataset(IterableDataset):
             try:
                 record = next(iterators[domain])
             except StopIteration:
-                if not got_tokens_this_pass and not buf:
+                if not got_tokens_this_pass:
                     empty_passes += 1
                     if empty_passes > 1:
                         raise ValueError(f"Domain {domain!r} yielded no tokens")
@@ -385,28 +408,62 @@ class WeightedMixtureDataset(IterableDataset):
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
         if (
-            state.get("version") != 1
+            not isinstance(state, Mapping)
+            or state.get("version") != 1
             or state.get("seq_len") != self.seq_len
             or state.get("seed") != self.seed
             or state.get("weights") != self._weights
         ):
             raise ValueError("Incompatible mixture dataset state")
-        self._rng.setstate(state["rng_state"])
-        self.tokens_by_domain = {n: int(state["tokens_by_domain"][n]) for n in self._domain_names}
-        self.epochs_by_domain = {n: int(state["epochs_by_domain"][n]) for n in self._domain_names}
-        self._buffers = {n: list(state["buffers"][n]) for n in self._domain_names}
-        self._raw_cursors = {n: int(state["raw_cursors"][n]) for n in self._domain_names}
+        expected_domains = set(self._domain_names)
+        for field in ("tokens_by_domain", "epochs_by_domain", "buffers", "raw_cursors", "domain_states"):
+            mapping = state.get(field)
+            if not isinstance(mapping, Mapping) or set(mapping) != expected_domains:
+                raise ValueError(f"Invalid or incomplete {field!r} in mixture dataset state")
+
+        def _nonneg_int(val: Any, label: str) -> int:
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise ValueError(f"Invalid {label} in mixture dataset state")
+            return val
+
+        new_tokens = {n: _nonneg_int(state["tokens_by_domain"][n], "tokens_by_domain") for n in self._domain_names}
+        new_epochs = {n: _nonneg_int(state["epochs_by_domain"][n], "epochs_by_domain") for n in self._domain_names}
+        new_cursors = {n: _nonneg_int(state["raw_cursors"][n], "raw_cursors") for n in self._domain_names}
+        new_buffers: dict[str, list[int]] = {}
+        for n in self._domain_names:
+            raw_buf = state["buffers"][n]
+            if not isinstance(raw_buf, list) or any(isinstance(t, bool) or not isinstance(t, Integral) or t < 0 for t in raw_buf):
+                raise ValueError("Invalid domain token buffer in mixture dataset state")
+            new_buffers[n] = [int(t) for t in raw_buf]
+
+        probe_rng = random.Random()
+        try:
+            probe_rng.setstate(state["rng_state"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Invalid RNG state in mixture dataset state") from exc
+
+        new_iterators: dict[str, Any] = {}
         for name in self._domain_names:
             ds = self._sources[name]
-            ds_state = state["domain_states"].get(name)
+            ds_state = state["domain_states"][name]
             if hasattr(ds, "load_state_dict"):
                 ds.load_state_dict(ds_state)
-                self._iterators[name] = iter(ds)
+                new_iterators[name] = iter(ds)
             else:
                 it = iter(ds)
-                for _ in range(self._raw_cursors[name]):
-                    next(it)
-                self._iterators[name] = it
+                try:
+                    for _ in range(new_cursors[name]):
+                        next(it)
+                except StopIteration as exc:
+                    raise ValueError(f"Cursor for domain {name!r} exceeds available records") from exc
+                new_iterators[name] = it
+
+        self._rng.setstate(state["rng_state"])
+        self.tokens_by_domain = new_tokens
+        self.epochs_by_domain = new_epochs
+        self._buffers = new_buffers
+        self._raw_cursors = new_cursors
+        self._iterators = new_iterators
 
     def __iter__(self):
         from torch.utils.data import get_worker_info

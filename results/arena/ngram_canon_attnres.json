@@ -1,0 +1,51 @@
+{
+  "artifacts": {
+    "audit": "results/methods/index.json",
+    "code": "lmhub/methods/ngram_canon_attnres/",
+    "config": "results/methods/index.json",
+    "result": "website/src/data/benchmark_data.json"
+  },
+  "candidatesTrained": 1,
+  "cpuHours": null,
+  "designCaveat": "T0-v2 micro-CPU synthetic measurement (not cluster pretraining parity). Human involvement is conservatively disclosed as L3.",
+  "formalAttempts": 3,
+  "frameworks": [
+    "LM Hub"
+  ],
+  "gpuHours": null,
+  "humanInvolvement": "L3",
+  "humanInvolvementLevels": {
+    "L0": "No intervention",
+    "L1": "Task specification",
+    "L2": "Guided iteration",
+    "L3": "Direct implementation or unrecorded historical involvement"
+  },
+  "id": "ngram_canon_attnres",
+  "internetUsed": false,
+  "llms": [],
+  "methodId": "ngram_canon_attnres",
+  "modelHash": "33ca03d497d3cd2b",
+  "noveltySummary": "Signed bigram hash memory injected into b0 alongside Full AttnRes, Canon A-D, embed/write/readout/VE taps, and logit softcap 15.",
+  "protocolHash": "ffc080f4172eaa1c4679abee7524dbe4cbc700ac1ca3b0cbf8561bc1430c1490",
+  "record_fingerprint": "b30c7c4148aa2b94aadd89ddb8fe585a84fd4681f7fff5d593a140276cbce4a0",
+  "researchers": [],
+  "runIds": [
+    "t0_v2_ngram_canon_attnres"
+  ],
+  "schema": "lmhub-arena-card-v2",
+  "selectionSignal": "t0_v2_isoflop_crn",
+  "status": "t0-verified",
+  "tier": "T0-v2",
+  "title": "Ngram Canon Attnres",
+  "track": "dense",
+  "verification": "t0-measured",
+  "verificationMetrics": {
+    "dev_bpb": 2.1296763574349855,
+    "fairness_badge": "ADMITTED",
+    "flops_per_token": 529600.6041666667,
+    "induction_acc": 0.14583333333333334,
+    "mds6_composite": 0.27453446916053087,
+    "mqar_acc": 0.16145833333333334,
+    "params_total": 52376
+  }
+}

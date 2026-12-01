@@ -14,7 +14,7 @@ interface ModelAtlasViewProps {
   onPinPreset?: (name: string) => void;
   pluginsInput: Record<string, PluginRecord> | PluginRecord[];
   runs: IsoFlopRow[];
-  t3: T3ScalingManifest;
+  t3?: T3ScalingManifest | null;
   activeFamily: string;
   initialSection?: string | null;
   initialRuleId?: string | null;
@@ -25,6 +25,25 @@ interface ModelAtlasViewProps {
   onCompareRun: (presetName: string) => void;
   onResetFamily: () => void;
 }
+
+const FALLBACK_T3_CELLS: Array<{ id: string; family: string; status: string; arch_binding?: { preset?: string } }> = [
+  { id: 'dense_L16', family: 'dense', status: 'open', arch_binding: { preset: 'dense_gqa' } },
+  { id: 'dense_L20', family: 'dense', status: 'open', arch_binding: { preset: 'dense_gqa' } },
+  { id: 'dense_L28', family: 'dense', status: 'open', arch_binding: { preset: 'dense_gqa' } },
+  { id: 'dense_L32', family: 'dense', status: 'open', arch_binding: { preset: 'dense_gqa' } },
+  { id: 'moe_L16', family: 'moe', status: 'open', arch_binding: { preset: 't3_moe_relu2' } },
+  { id: 'moe_L20', family: 'moe', status: 'open', arch_binding: { preset: 't3_moe_relu2' } },
+  { id: 'moe_L28', family: 'moe', status: 'open', arch_binding: { preset: 't3_moe_relu2' } },
+  { id: 'moe_L32', family: 'moe', status: 'open', arch_binding: { preset: 't3_moe_relu2' } },
+  { id: 'kda-dsa_L16', family: 'kda-dsa', status: 'open', arch_binding: { preset: 't3_hybrid_kda_dsa_moe' } },
+  { id: 'kda-dsa_L20', family: 'kda-dsa', status: 'open', arch_binding: { preset: 't3_hybrid_kda_dsa_moe' } },
+  { id: 'kda-dsa_L28', family: 'kda-dsa', status: 'open', arch_binding: { preset: 't3_hybrid_kda_dsa_moe' } },
+  { id: 'kda-dsa_L32', family: 'kda-dsa', status: 'open', arch_binding: { preset: 't3_hybrid_kda_dsa_moe' } },
+  { id: 'looped_L16', family: 'looped', status: 'open', arch_binding: { preset: 't3_looped_moe' } },
+  { id: 'looped_L20', family: 'looped', status: 'open', arch_binding: { preset: 't3_looped_moe' } },
+  { id: 'looped_L28', family: 'looped', status: 'open', arch_binding: { preset: 't3_looped_moe' } },
+  { id: 'looped_L32', family: 'looped', status: 'open', arch_binding: { preset: 't3_looped_moe' } },
+];
 
 const FACETS = ['mixer', 'pe', 'norm', 'ffn', 'loop_mode', 'residual', 'memory_aug'] as const;
 const PAGE_SIZE = 9;
@@ -93,7 +112,8 @@ export const ModelAtlasView: React.FC<ModelAtlasViewProps> = ({
     catch { setCopyStatus(lang === 'zh' ? '复制失败' : 'Copy failed'); }
   };
   const [page, setPage] = useState(0);
-  const [selectedT3Cell, setSelectedT3Cell] = useState(initialCellId ?? t3.cells[0]?.id ?? 'dense_L16');
+  const availableT3Cells = t3?.cells?.length ? t3.cells : FALLBACK_T3_CELLS;
+  const [selectedT3Cell, setSelectedT3Cell] = useState(initialCellId ?? availableT3Cells[0]?.id ?? 'dense_L16');
   const [copiedCmd, setCopiedCmd] = useState(false);
 
   useEffect(() => {
@@ -165,7 +185,7 @@ export const ModelAtlasView: React.FC<ModelAtlasViewProps> = ({
     return Array.from(out).sort((a, b) => a - b);
   }, [pageCount, safePage]);
 
-  const cell = t3.cells.find((item) => item.id === selectedT3Cell);
+  const cell = availableT3Cells.find((item) => item.id === selectedT3Cell);
   const cellPreset = cell?.arch_binding?.preset ?? ({ dense: 'dense_gqa', moe: 't3_moe_relu2', 'kda-dsa': 't3_hybrid_kda_dsa_moe', looped: 't3_looped_moe' } as Record<string, string>)[cell?.family ?? 'dense'] ?? 'dense_gqa';
   const cliSnippet = `# ${lang === 'zh' ? '合成数据冒烟示例；并非 T3 训练，正式运行需校准并配置数据分片。' : 'Synthetic smoke example, not T3 training. Calibrate and configure data shards for a formal run.'}\npython3 -m lmhub train --preset ${cellPreset} --steps 60 --output runs/${selectedT3Cell}\npython3 -m lmhub audit-run runs/${selectedT3Cell} --output audit.json\npython3 -m lmhub export-run --run-dir runs/${selectedT3Cell} --run-id ${selectedT3Cell} --title "${selectedT3Cell}" --method-id ${cellPreset} --audit-path audit.json`;
 
@@ -463,7 +483,7 @@ export const ModelAtlasView: React.FC<ModelAtlasViewProps> = ({
                 onChange={(e) => setSelectedT3Cell(e.target.value)}
                 style={{ marginLeft: 8, padding: '5px 10px', borderRadius: 10, border: '1px solid var(--line)', background: 'var(--surface)', color: 'var(--ink-strong)' }}
               >
-                {t3.cells.map((c) => (
+                {availableT3Cells.map((c) => (
                   <option key={c.id} value={c.id}>{c.id} ({c.status})</option>
                 ))}
               </select>

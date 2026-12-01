@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ConfigSummary, Lang, PresetRecord } from '../lib/types';
 import { configLabel, t } from '../lib/i18n';
 import { LINEAR_MIXERS, SPARSE_MIXERS, estimateArchitectureCost, fmtBytes, fmtCount, fmtFlops, fmtNum, fmtPct } from '../lib/math';
@@ -83,7 +83,13 @@ export function FiveAxisComposer({ presets, composerPreset, lang }: { presets: P
   const [cfg, setRawCfg] = useState<Partial<ConfigSummary> & { seq_len: number; loop_repeats: number; moe_balance?: string }>(() =>
     composerPreset ? createPresetConfig(composerPreset, DEFAULT_CFG) : DEFAULT_CFG,
   );
-  const setCfg = (next: typeof cfg) => setRawCfg(normalizeComposerConfig(next));
+  const userEditedRef = useRef(false);
+  const didInitDefaultRef = useRef(Boolean(composerPreset));
+  const lastExternalPresetRef = useRef<string | null>(composerPreset?.name ?? null);
+  const setCfg = (next: typeof cfg, markEdited = true) => {
+    if (markEdited) userEditedRef.current = true;
+    setRawCfg(normalizeComposerConfig(next));
+  };
   const [optimizer, setOptimizer] = useState<string>('adamw');
   const [copyStatus, setCopyStatus] = useState('');
   const [selectedPresetName, setSelectedPresetName] = useState<string>(
@@ -141,19 +147,23 @@ export function FiveAxisComposer({ presets, composerPreset, lang }: { presets: P
     [widthLayerValue, presets],
   );
 
-  const handlePresetLoad = (name: string) => {
+  const handlePresetLoad = (name: string, markEdited = true) => {
     setSelectedPresetName(name);
     const found = presets.find((p) => p.name === name);
     if (found) {
-      setCfg(createPresetConfig(found, DEFAULT_CFG));
+      setCfg(createPresetConfig(found, DEFAULT_CFG), markEdited);
     }
   };
 
   const handleWidthLayersChange = (val: string) => {
     const [d = 768, L = 12] = val.split('|').map(Number);
+    const prevD = Math.max(1, cfg.d_model ?? 768);
+    const ratio = d / prevD;
     const heads = [16, 12, 8, 4, 2, 1].find((n) => d % n === 0 && d / n >= 8) ?? 1;
     const kvHeads = Math.max(1, Math.floor(heads / 2));
     const hd = Math.max(8, Math.floor(d / heads));
+    const scaleDim = (v: number | undefined, fallback: number, min = 8) =>
+      typeof v === 'number' && Number.isFinite(v) ? Math.max(min, Math.round(v * ratio)) : fallback;
     setCfg({
       ...cfg,
       d_model: d,
@@ -162,6 +172,11 @@ export function FiveAxisComposer({ presets, composerPreset, lang }: { presets: P
       n_kv_heads: kvHeads,
       head_dim: hd,
       d_ff: Math.round((d * 8) / 3),
+      kv_lora_rank: scaleDim(cfg.kv_lora_rank, Math.max(16, Math.floor(d / 4))),
+      q_lora_rank: scaleDim(cfg.q_lora_rank, Math.max(16, Math.floor(d / 4))),
+      rope_head_dim: Math.min(hd, scaleDim(cfg.rope_head_dim, Math.min(32, hd), 8)),
+      moe_expert_dim: scaleDim(cfg.moe_expert_dim, Math.round((d * 8) / 3)),
+      moe_latent_dim: scaleDim(cfg.moe_latent_dim, Math.max(16, Math.floor(d / 2))),
     });
   };
 
@@ -175,12 +190,29 @@ export function FiveAxisComposer({ presets, composerPreset, lang }: { presets: P
     }
   };
 
-  useEffect(() => { const initial = composerPreset ?? presets[0]; if (initial) handlePresetLoad(initial.name); }, [composerPreset, presets]);
+  useEffect(() => {
+    if (composerPreset && composerPreset.name !== lastExternalPresetRef.current) {
+      lastExternalPresetRef.current = composerPreset.name;
+      didInitDefaultRef.current = true;
+      userEditedRef.current = false;
+      setSelectedPresetName(composerPreset.name);
+      setRawCfg(createPresetConfig(composerPreset, DEFAULT_CFG));
+      return;
+    }
+    if (!composerPreset && !didInitDefaultRef.current && !userEditedRef.current && presets.length > 0) {
+      const initial = presets[0];
+      if (initial) {
+        didInitDefaultRef.current = true;
+        setSelectedPresetName(initial.name);
+        setRawCfg(createPresetConfig(initial, DEFAULT_CFG));
+      }
+    }
+  }, [composerPreset, presets]);
 
-  // Compact HBM & T3 token feasibility estimates
-  const weightBytes = cfg.bitnet_ternary ? estimate.paramsTotal * 0.25 : estimate.paramsTotal * 2;
+  // Compact HBM & T3 token feasibility estimates (weightBytes applies 0.25B only to ternary hidden matrices)
+  const weightBytes = estimate.weightBytes;
   const cacheAtSeq = estimate.kvOrStateBytesPerToken * cfg.seq_len + estimate.fixedStateBytes;
-  const t3TokenHorizon = estimate.flopsPerToken > 0 ? 1e20 / (3 * estimate.flopsPerToken) : 0;
+  const t3TokenHorizon = estimate.flopsPerToken > 0 ? 1e20 / estimate.flopsPerToken : 0;
 
   return (
     <div className="card">
@@ -493,7 +525,7 @@ export function FiveAxisComposer({ presets, composerPreset, lang }: { presets: P
               <strong>{fmtCount(estimate.paramsTotal)} · {fmtCount(estimate.paramsActive)}</strong>
             </div>
             <div className="kv-item">
-              <span>Dense-Equiv / Eff Depth</span>
+              <span>{lang === 'zh' ? '等效稠密参数 / 有效深度' : 'Dense-Equiv / Eff Depth'}</span>
               <strong>{fmtCount(estimate.paramsDenseEquiv)} · L={estimate.effectiveDepth}</strong>
             </div>
             <div className="kv-item">
@@ -505,7 +537,7 @@ export function FiveAxisComposer({ presets, composerPreset, lang }: { presets: P
               <strong>{fmtBytes(estimate.kvOrStateBytesPerToken)} · {fmtBytes(estimate.fixedStateBytes)}</strong>
             </div>
             <div className="kv-item">
-              <span>Decode Weight Traffic · AI</span>
+              <span>{lang === 'zh' ? '解码访存流量 · 算术强度' : 'Decode Weight Traffic · AI'}</span>
               <strong>{fmtBytes(estimate.decodeWeightReadBytes)} · {fmtNum(estimate.decodeArithmeticIntensity, 1)} FLOP/B</strong>
             </div>
             <div className="kv-item">

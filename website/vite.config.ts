@@ -19,6 +19,15 @@ export default defineConfig({
           if (id.includes('src/data/research_atlas.json')) {
             return 'atlas-data';
           }
+          if (id.includes('src/data/t3_scaling.json')) {
+            return 't3-data';
+          }
+          if (id.includes('src/data/t2_50b.json')) {
+            return 't2-data';
+          }
+          if (id.includes('src/data/arena_cards.json')) {
+            return 'arena-data';
+          }
           return undefined;
         },
       },

@@ -48,14 +48,18 @@ class BudgetLedger:
                 raise ValueError("campaign limits do not match existing ledger")
 
     @contextmanager
-    def _transaction(self):
+    def _transaction(self, *, write: bool = True):
         with self._lock:
-            self._db.execute("BEGIN IMMEDIATE")
+            self._db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             try:
                 yield self._db
                 self._db.execute("COMMIT")
             except BaseException:
-                self._db.execute("ROLLBACK")
+                try:
+                    if self._db.in_transaction:
+                        self._db.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
                 raise
 
     @staticmethod
@@ -111,12 +115,12 @@ class BudgetLedger:
             return self._record(db.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone())
 
     def get_budget(self):
-        with self._transaction() as db:
+        with self._transaction(write=False) as db:
             return self._budget(db)
 
     def get_run(self, run_id):
-        with self._lock:
-            row = self._db.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+        with self._transaction(write=False) as db:
+            row = db.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
             if row is None:
                 raise KeyError("unknown run")
             return self._record(row)

@@ -3,12 +3,12 @@
     "audit": "results/methods/index.json",
     "code": "lmhub/methods/attnres_canon_abcd/",
     "config": "results/methods/index.json",
-    "result": null
+    "result": "website/src/data/benchmark_data.json"
   },
-  "candidatesTrained": 0,
+  "candidatesTrained": 1,
   "cpuHours": null,
-  "designCaveat": "Cost verification only. No training run or development score is claimed for this configuration. Human involvement is conservatively disclosed as L3; historical authorship and resource time are unrecorded.",
-  "formalAttempts": 0,
+  "designCaveat": "T0-v2 micro-CPU synthetic measurement (not cluster pretraining parity). Human involvement is conservatively disclosed as L3.",
+  "formalAttempts": 3,
   "frameworks": [
     "LM Hub"
   ],
@@ -24,21 +24,28 @@
   "internetUsed": false,
   "llms": [],
   "methodId": "attnres_canon_abcd",
-  "modelHash": "b40ff9b8ee0f9533",
-  "noveltySummary": "Native executable mechanism with independently traced forward/backward and optimizer cost.",
-  "protocolHash": "1d12b3498f79b7ce8b3a4ecc81de8de6accf6293c47edc197228d16262d0fb32",
-  "record_fingerprint": "99cf4969827b4d9f5753c0bf98dd23aa80ef91c06716c35b1094338bfe592802",
+  "modelHash": "4ae5750c7130440e",
+  "noveltySummary": "Grouped block attention over depth with causal Canon A/B/C/D filters.",
+  "protocolHash": "a085c258d96d70761606c6230fff19005c8e527983686c01600dbcd0c6094599",
+  "record_fingerprint": "e06bfde308376ea08d6d0b3ae4aa1d7f79b205fe91588c65bee65d9d3880eeda",
   "researchers": [],
-  "runIds": [],
-  "schema": "lmhub-arena-card-v1",
-  "selectionSignal": "none",
-  "status": "cost-audited",
-  "tier": "T0",
+  "runIds": [
+    "t0_v2_attnres_canon_abcd"
+  ],
+  "schema": "lmhub-arena-card-v2",
+  "selectionSignal": "t0_v2_isoflop_crn",
+  "status": "t0-verified",
+  "tier": "T0-v2",
   "title": "Attnres Canon Abcd",
-  "verification": "cost-only",
+  "track": "dense",
+  "verification": "t0-measured",
   "verificationMetrics": {
-    "dev_bpb": null,
+    "dev_bpb": 2.05309512007309,
+    "fairness_badge": "ADMITTED",
     "flops_per_token": 526113.6666666667,
+    "induction_acc": 0.14583333333333334,
+    "mds6_composite": 0.2818678142619363,
+    "mqar_acc": 0.15104166666666666,
     "params_total": 45896
   }
 }

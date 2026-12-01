@@ -226,7 +226,7 @@ def compare_cp_strategies(
 
     # 3. Ulysses
     ul_feasible = (not is_linear) and (n_heads % cp_degree == 0)
-    kv_rep = float(max(1, cp_degree // eff_kv_heads)) if cp_degree > eff_kv_heads else 1.0
+    kv_rep = float(math.ceil(cp_degree / eff_kv_heads)) if cp_degree > eff_kv_heads else 1.0
     ul_comm_bytes = 4.0 * (q_shard_bytes + kv_shard_bytes * kv_rep) * (cp_degree - 1) / cp_degree
     ul_bw = bw_for_degree(cp_degree)
     ul_comm_ms = ul_comm_bytes / ul_bw * 1000.0
@@ -254,9 +254,9 @@ def compare_cp_strategies(
 
     # 4. USP 2D (Ulysses inner x Ring outer)
     usp_feasible = (not is_linear) and (n_heads % u_deg == 0)
-    usp_kv_rep = float(max(1, u_deg // eff_kv_heads)) if u_deg > eff_kv_heads else 1.0
+    usp_kv_rep = float(math.ceil(u_deg / eff_kv_heads)) if u_deg > eff_kv_heads else 1.0
     usp_ul_bytes = 4.0 * (q_shard_bytes + kv_shard_bytes * usp_kv_rep) * (u_deg - 1) / u_deg if u_deg > 1 else 0.0
-    usp_ring_bytes = 4.0 * (kv_shard_bytes * u_deg) * (r_deg - 1) / u_deg if r_deg > 1 else 0.0
+    usp_ring_bytes = 4.0 * (kv_shard_bytes * usp_kv_rep) * (r_deg - 1) if r_deg > 1 else 0.0
     usp_ul_ms = usp_ul_bytes / bw_for_degree(u_deg) * 1000.0 if u_deg > 1 else 0.0
     usp_ring_ms = usp_ring_bytes / bw_for_degree(cp_degree) * 1000.0 if r_deg > 1 else 0.0
     usp_imbalance = 1.0 if (zigzag or is_linear) else (2.0 * r_deg - 1.0) / r_deg
@@ -266,6 +266,8 @@ def compare_cp_strategies(
         usp_warnings.append("USP-2D targets softmax attention; linear mixers prefer LASP-2 state exchange")
     if n_heads % u_deg != 0:
         usp_warnings.append(f"n_heads ({n_heads}) is not divisible by ulysses_deg ({u_deg})")
+    if u_deg > eff_kv_heads:
+        usp_warnings.append(f"ulysses_deg ({u_deg}) > effective KV heads ({eff_kv_heads}); requires {usp_kv_rep:.0f}x KV replication")
     strategies["usp_2d"] = {
         "compute_ms": usp_comp_ms,
         "comm_ms": usp_ul_ms + usp_ring_ms,

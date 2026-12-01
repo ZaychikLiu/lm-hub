@@ -153,7 +153,7 @@ def run_doctor(
     """Run environment checks, config trap linting, and public-hygiene verification."""
     import torch
     from lmhub.backends.kernels import detect_kernel_capabilities
-    from lmhub.checks.public import check_public_repo
+    from lmhub.checks.public import SANITIZER_ALLOWLIST, check_public_repo
     from lmhub.models.registry import get_preset, list_presets
 
     selected = sum(bool(x) for x in (preset is not None, config_path is not None, check_all))
@@ -189,10 +189,34 @@ def run_doctor(
     elif preset is not None:
         diagnostics = diagnose_config(get_preset(preset))
 
-    repo_root = Path(root) if root is not None else Path(__file__).resolve().parents[2]
-    if not (repo_root / "lmhub").is_dir():
-        repo_root = Path(".")
-    public_report = check_public_repo(repo_root)
+    def _is_source_repo_root(candidate: Path) -> bool:
+        resolved = candidate.resolve()
+        if any(part in {"site-packages", "dist-packages"} for part in resolved.parts):
+            return False
+        return (resolved / "lmhub").is_dir() and ((resolved / "pyproject.toml").is_file() or (resolved / ".git").exists())
+
+    if root is not None:
+        public_report = check_public_repo(Path(root))
+    else:
+        package_parent = Path(__file__).resolve().parents[2]
+        cwd = Path.cwd().resolve()
+        if _is_source_repo_root(package_parent):
+            public_report = check_public_repo(package_parent)
+        elif _is_source_repo_root(cwd):
+            public_report = check_public_repo(cwd)
+        else:
+            pkg_dir = Path(__file__).resolve().parents[1]
+            raw_report = check_public_repo(pkg_dir)
+            filtered = [
+                item for item in raw_report["findings"]
+                if f"lmhub/{item['file']}" not in SANITIZER_ALLOWLIST
+            ]
+            public_report = {
+                "schema": raw_report["schema"],
+                "passed": not filtered,
+                "scanned_files": raw_report["scanned_files"],
+                "findings": filtered,
+            }
     public_summary = {
         "passed": public_report["passed"],
         "scanned_files": public_report["scanned_files"],

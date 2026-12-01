@@ -8,6 +8,13 @@ import type {
 } from '../lib/types';
 import { configLabel, t } from '../lib/i18n';
 import { fmtBytes, fmtCount, fmtNum, fmtPct, fmtSigned } from '../lib/math';
+import {
+  evalModeBadgeTone,
+  extractCi95,
+  extractNoiseFloor,
+  extractProbeScore,
+  resolveEvalMode,
+} from '../lib/tracks';
 
 function SourceProvenance({ source, lang }: { source: string; lang: Lang }) {
   return <div><strong>{t(lang, 'provenanceWord')}:</strong> {source.split(/(https?:\/\/[^\s;]+)/g).map((part, index) =>
@@ -162,7 +169,7 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
   const [labCategory, setLabCategory] = useState<string>('all');
   const [labSearch, setLabSearch] = useState(initialLabId ?? '');
   const [labPage, setLabPage] = useState(0);
-  const [armSort, setArmSort] = useState<'default' | 'val_bpb' | 'mqar_acc'>('default');
+  const [armSort, setArmSort] = useState<'default' | 'val_bpb' | 'mqar_acc' | 'induction_acc' | 'state_track_acc'>('default');
   const [hoverArm, setHoverArm] = useState<string | null>(null);
 
   useEffect(() => { if (initialSuiteId) setSelectedSuiteId(initialSuiteId); }, [initialSuiteId]);
@@ -170,9 +177,6 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
     if (!initialLabId) return;
     setLabSearch(initialLabId); setLabCategory('all'); setLabPage(0);
   }, [initialLabId]);
-  useEffect(() => {
-    if (initialLabId) document.getElementById(`lab-${initialLabId}`)?.scrollIntoView?.({ block: 'start' });
-  }, [initialLabId, labSearch]);
 
   const [barWrapRef, barWidth] = useElementWidth<HTMLDivElement>(740);
 
@@ -204,23 +208,42 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
   const rawArms = activeSuite?.results ?? [];
   const arms = useMemo(() => {
     if (armSort === 'default') return rawArms;
-    return [...rawArms].sort((a, b) =>
-      armSort === 'val_bpb' ? a.val_bpb - b.val_bpb : b.mqar_acc - a.mqar_acc,
-    );
+    return [...rawArms].sort((a, b) => {
+      if (armSort === 'val_bpb') return a.val_bpb - b.val_bpb;
+      if (armSort === 'mqar_acc') return b.mqar_acc - a.mqar_acc;
+      if (armSort === 'induction_acc') {
+        const va = extractProbeScore(a.copy_induction, a.induction_acc) ?? -1;
+        const vb = extractProbeScore(b.copy_induction, b.induction_acc) ?? -1;
+        return vb - va;
+      }
+      const sa = extractProbeScore(a.state_tracking, a.state_track_acc) ?? -1;
+      const sb = extractProbeScore(b.state_tracking, b.state_track_acc) ?? -1;
+      return sb - sa;
+    });
   }, [rawArms, armSort]);
 
-  const minDelta = Math.min(0, ...arms.map((a) => a.delta_val_bpb ?? 0));
-  const maxDelta = Math.max(0, ...arms.map((a) => a.delta_val_bpb ?? 0));
+  const armBounds = arms.flatMap((a) => {
+    const ci = extractCi95(a, 'delta_val_bpb');
+    const nf = extractNoiseFloor(a).floor;
+    return [a.delta_val_bpb ?? 0, ...(ci ? [ci.low, ci.high] : []), ...(nf !== null ? [-nf, nf] : [])];
+  });
+  const suiteNf = activeSuite ? extractNoiseFloor(activeSuite).floor : null;
+  if (suiteNf !== null) armBounds.push(-suiteNf, suiteNf);
+  const minDelta = Math.min(0, ...armBounds);
+  const maxDelta = Math.max(0, ...armBounds);
   const maxSpan = Math.max(0.005, maxDelta - minDelta);
 
   const svgW = Math.max(320, barWidth);
   const narrow = svgW < 540;
-  const rowH = 30;
+  const rowH = 32;
   const svgH = Math.max(120, 44 + arms.length * rowH);
   const padL = narrow ? 118 : 176;
-  const padR = narrow ? 62 : 78;
+  const padR = narrow ? 62 : 84;
   const plotW = Math.max(60, svgW - padL - padR);
   const zeroX = padL + (Math.abs(minDelta) / maxSpan) * plotW;
+  const mapDeltaX = (v: number) => zeroX + (v / maxSpan) * plotW;
+  const suiteNoiseBand = suiteNf ?? arms.map((a) => extractNoiseFloor(a).floor).find((v): v is number => v !== null && v > 0) ?? null;
+  const suiteEvalMode = activeSuite ? resolveEvalMode(activeSuite) : null;
 
   const contrasts = useMemo<Array<Record<string, unknown>>>(() => {
     const raw = activeSuite?.single_factor_contrasts;
@@ -278,6 +301,12 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
             <button type="button" className={`seg-btn ${armSort === 'mqar_acc' ? 'active' : ''}`} onClick={() => setArmSort('mqar_acc')}>
               {t(lang, 'mqarAcc')}
             </button>
+            <button type="button" className={`seg-btn ${armSort === 'induction_acc' ? 'active' : ''}`} onClick={() => setArmSort('induction_acc')}>
+              {t(lang, 'inductionAcc')}
+            </button>
+            <button type="button" className={`seg-btn ${armSort === 'state_track_acc' ? 'active' : ''}`} onClick={() => setArmSort('state_track_acc')}>
+              {t(lang, 'stateTrackWord')}
+            </button>
           </div>
         </div>
 
@@ -306,6 +335,15 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
                 <div style={{ fontSize: 13.5, color: 'var(--ink-soft)' }}>{activeSuite.description}</div>
               </div>
               <div style={{ fontSize: 12.5, color: 'var(--muted)' }}>
+                {suiteEvalMode && (
+                  <div style={{ marginBottom: 4, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                    <span>{t(lang, 'evalModeWord')}:</span>
+                    <span className={`status-badge ${evalModeBadgeTone(suiteEvalMode)} mono`}>
+                      {suiteEvalMode}
+                    </span>
+                    <span style={{ fontSize: 11.5 }}>{configLabel(suiteEvalMode, lang)}</span>
+                  </div>
+                )}
                 <div>
                   {t(lang, 'anchorWord')}: <strong className="mono">{activeSuite.anchor_arm}</strong>
                 </div>
@@ -324,6 +362,34 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
                 style={{ width: '100%', height: 'auto', display: 'block', marginBottom: 14 }}
                 onMouseLeave={() => setHoverArm(null)}
               >
+                {suiteNoiseBand !== null && suiteNoiseBand > 0 && (
+                  <g aria-hidden="true">
+                    <rect
+                      x={Math.max(padL, mapDeltaX(-suiteNoiseBand))}
+                      y={18}
+                      width={Math.max(2, Math.min(svgW - padR, mapDeltaX(suiteNoiseBand)) - Math.max(padL, mapDeltaX(-suiteNoiseBand)))}
+                      height={svgH - 30}
+                      fill="var(--amber)"
+                      opacity={0.12}
+                    />
+                    <line
+                      x1={Math.max(padL, mapDeltaX(-suiteNoiseBand))}
+                      y1={18}
+                      x2={Math.max(padL, mapDeltaX(-suiteNoiseBand))}
+                      y2={svgH - 12}
+                      stroke="var(--amber)"
+                      strokeDasharray="3 3"
+                    />
+                    <line
+                      x1={Math.min(svgW - padR, mapDeltaX(suiteNoiseBand))}
+                      y1={18}
+                      x2={Math.min(svgW - padR, mapDeltaX(suiteNoiseBand))}
+                      y2={svgH - 12}
+                      stroke="var(--amber)"
+                      strokeDasharray="3 3"
+                    />
+                  </g>
+                )}
                 <line x1={zeroX} y1={18} x2={zeroX} y2={svgH - 12} stroke="var(--line-strong)" />
                 {zeroX > padL + 70 && (
                   <text x={zeroX - 6} y={13} textAnchor="end" fontSize={11.5} fill="var(--sage)">
@@ -343,6 +409,9 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
                   const bx = d < 0 ? zeroX - barW : zeroX;
                   const isAnchor = arm.arm === activeSuite.anchor_arm;
                   const barColor = isAnchor ? 'var(--muted)' : d <= 0 ? 'var(--sage)' : 'var(--rose)';
+                  const ci = extractCi95(arm, 'delta_val_bpb');
+                  const ciX1 = ci ? Math.max(padL, mapDeltaX(ci.low)) : null;
+                  const ciX2 = ci ? Math.min(svgW - padR, mapDeltaX(ci.high)) : null;
                   return (
                     <g key={arm.arm} onMouseEnter={() => setHoverArm(arm.arm)} style={{ cursor: 'pointer' }}>
                       <text
@@ -364,6 +433,13 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
                         fill={barColor}
                         opacity={hoverArm && hoverArm !== arm.arm ? 0.45 : 0.88}
                       />
+                      {ciX1 !== null && ciX2 !== null && (
+                        <g aria-label="95% CI">
+                          <line x1={ciX1} y1={y + 10} x2={ciX2} y2={y + 10} stroke="var(--ink-strong)" strokeWidth={1.6} />
+                          <line x1={ciX1} y1={y + 6} x2={ciX1} y2={y + 14} stroke="var(--ink-strong)" strokeWidth={1.6} />
+                          <line x1={ciX2} y1={y + 6} x2={ciX2} y2={y + 14} stroke="var(--ink-strong)" strokeWidth={1.6} />
+                        </g>
+                      )}
                       <text
                         x={svgW - 6}
                         y={y + 14}
@@ -379,19 +455,51 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
                 })}
               </svg>
 
-              {hoveredArmObj && (
-                <div className="plot-tooltip">
-                  <div className="mono" style={{ fontWeight: 650, color: 'var(--ink-strong)' }}>{hoveredArmObj.arm}</div>
-                  <div className="plot-tooltip-row">
-                    <span>{t(lang, 'valBpb')}</span>
-                    <strong className="mono">{fmtNum(hoveredArmObj.val_bpb, 4)} ({fmtSigned(hoveredArmObj.delta_val_bpb, 4)})</strong>
+              {hoveredArmObj && (() => {
+                const hoverCi = extractCi95(hoveredArmObj, 'delta_val_bpb');
+                const hoverNf = extractNoiseFloor(hoveredArmObj);
+                const hoverInd = extractProbeScore(hoveredArmObj.copy_induction, hoveredArmObj.induction_acc);
+                const hoverState = extractProbeScore(hoveredArmObj.state_tracking, hoveredArmObj.state_track_acc);
+                return (
+                  <div className="plot-tooltip">
+                    <div className="mono" style={{ fontWeight: 650, color: 'var(--ink-strong)' }}>{hoveredArmObj.arm}</div>
+                    <div className="plot-tooltip-row">
+                      <span>{t(lang, 'valBpb')}</span>
+                      <strong className="mono">
+                        {fmtNum(hoveredArmObj.val_bpb, 4)} ({fmtSigned(hoveredArmObj.delta_val_bpb, 4)})
+                      </strong>
+                    </div>
+                    {hoverCi && (
+                      <div className="plot-tooltip-row">
+                        <span>95% CI</span>
+                        <strong className="mono">[{fmtSigned(hoverCi.low, 4)}, {fmtSigned(hoverCi.high, 4)}]</strong>
+                      </div>
+                    )}
+                    <div className="plot-tooltip-row">
+                      <span>{t(lang, 'mqarAcc')}</span>
+                      <strong className="mono">{fmtPct(hoveredArmObj.mqar_acc, 1)}</strong>
+                    </div>
+                    {hoverInd !== undefined && (
+                      <div className="plot-tooltip-row">
+                        <span>{t(lang, 'inductionAcc')}</span>
+                        <strong className="mono">{fmtPct(hoverInd, 1)}</strong>
+                      </div>
+                    )}
+                    {hoverState !== undefined && (
+                      <div className="plot-tooltip-row">
+                        <span>{t(lang, 'stateTrackWord')}</span>
+                        <strong className="mono">{fmtPct(hoverState, 1)}</strong>
+                      </div>
+                    )}
+                    {hoverNf.above !== null && (
+                      <div className="plot-tooltip-row">
+                        <span>{lang === 'zh' ? '噪声检验' : 'Noise Floor'}</span>
+                        <strong>{hoverNf.above ? t(lang, 'aboveNoiseLabel') : t(lang, 'withinNoiseLabel')}</strong>
+                      </div>
+                    )}
                   </div>
-                  <div className="plot-tooltip-row">
-                    <span>{t(lang, 'mqarAcc')}</span>
-                    <strong className="mono">{fmtPct(hoveredArmObj.mqar_acc, 1)}</strong>
-                  </div>
-                </div>
-              )}
+                );
+              })()}
             </div>
 
             {contrasts.length > 0 && (
@@ -407,7 +515,7 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
                     <div key={idx} className="kv-item">
                       <span>{String(c.factor ?? `${lang === 'zh' ? '因子' : 'Factor'} ${idx + 1}`)}</span>
                       <div style={{ fontSize: 12, color: 'var(--muted)', marginBottom: 3 }}>
-                        {String(c.arm ?? '')} vs {String(c.reference_arm ?? '')}
+                        {String(c.arm ?? '')} {lang === 'zh' ? '对比' : 'vs'} {String(c.reference_arm ?? '')}
                       </div>
                       <strong className="mono" style={{ fontSize: 13 }}>
                         {typeof c.delta_val_bpb === 'number'
@@ -426,33 +534,64 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
                   <tr>
                     <th>{t(lang, 'armWord')}</th>
                     <th className="num">{t(lang, 'valBpb')}</th>
-                    <th className="num">{t(lang, 'deltaBpb')}</th>
+                    <th className="num">{t(lang, 'deltaBpb')} (95% CI)</th>
                     <th className="num">{t(lang, 'mqarAcc')}</th>
+                    <th className="num hide-mobile">{t(lang, 'inductionAcc')}</th>
+                    <th className="num hide-mobile">{t(lang, 'stateTrackWord')}</th>
                     <th className="num hide-mobile">{t(lang, 'paramsActive')}</th>
                     <th className="num hide-mobile">{t(lang, 'kvPerTok')}</th>
                     <th>{t(lang, 'statusWord')}</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {arms.map((arm) => (
-                    <tr key={arm.arm}>
-                      <td style={{ fontWeight: arm.arm === activeSuite.anchor_arm ? 700 : 500 }}>
-                        {arm.arm}
-                      </td>
-                      <td className="num mono">{fmtNum(arm.val_bpb, 4)}</td>
-                      <td className={`num mono ${arm.delta_val_bpb <= 0 ? 'delta-good' : 'delta-bad'}`}>
-                        {fmtSigned(arm.delta_val_bpb, 4)}
-                      </td>
-                      <td className="num mono">{fmtPct(arm.mqar_acc, 1)}</td>
-                      <td className="num hide-mobile">{fmtCount(arm.params_active)}</td>
-                      <td className="num hide-mobile">{fmtBytes(arm.kv_or_state_bytes_per_token)}</td>
-                      <td>
-                        <span className={`status-badge ${arm.admitted ? 'ok' : 'warn'}`}>
-                          {arm.comparison_status ?? (arm.admitted ? t(lang, 'admittedLabel') : t(lang, 'checkLabel'))}
-                        </span>
-                      </td>
-                    </tr>
-                  ))}
+                  {arms.map((arm) => {
+                    const ci = extractCi95(arm, 'delta_val_bpb');
+                    const nf = extractNoiseFloor(arm);
+                    const indVal = extractProbeScore(arm.copy_induction, arm.induction_acc);
+                    const stateVal = extractProbeScore(arm.state_tracking, arm.state_track_acc);
+                    const armEval = resolveEvalMode(arm, suiteEvalMode ?? undefined);
+                    return (
+                      <tr key={arm.arm}>
+                        <td style={{ fontWeight: arm.arm === activeSuite.anchor_arm ? 700 : 500 }}>
+                          {arm.arm}
+                        </td>
+                        <td className="num mono">{fmtNum(arm.val_bpb, 4)}</td>
+                        <td className={`num mono ${arm.delta_val_bpb <= 0 ? 'delta-good' : 'delta-bad'}`}>
+                          <div>{fmtSigned(arm.delta_val_bpb, 4)}</div>
+                          {ci && (
+                            <div style={{ fontSize: 10.5, color: 'var(--muted)' }}>
+                              [{fmtSigned(ci.low, 4)}, {fmtSigned(ci.high, 4)}]
+                            </div>
+                          )}
+                        </td>
+                        <td className="num mono">{fmtPct(arm.mqar_acc, 1)}</td>
+                        <td className="num mono hide-mobile">{indVal !== undefined ? fmtPct(indVal, 1) : '—'}</td>
+                        <td className="num mono hide-mobile">{stateVal !== undefined ? fmtPct(stateVal, 1) : '—'}</td>
+                        <td className="num hide-mobile">{fmtCount(arm.params_active)}</td>
+                        <td className="num hide-mobile">{fmtBytes(arm.kv_or_state_bytes_per_token)}</td>
+                        <td>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+                            <span className={`status-badge ${arm.admitted ? 'ok' : 'warn'}`}>
+                              {arm.comparison_status ?? (arm.admitted ? t(lang, 'admittedLabel') : t(lang, 'checkLabel'))}
+                            </span>
+                            {nf.above !== null && (
+                              <span
+                                className={`status-badge ${nf.above ? 'ok' : 'warn'}`}
+                                title={nf.floor !== null ? `${lang === 'zh' ? '噪声基底' : 'noise_floor'}=${fmtNum(nf.floor, 4)}` : undefined}
+                              >
+                                {nf.above ? t(lang, 'aboveNoiseLabel') : t(lang, 'withinNoiseLabel')}
+                              </span>
+                            )}
+                            {armEval && armEval !== suiteEvalMode && (
+                              <span className={`status-badge ${evalModeBadgeTone(armEval)} mono`}>
+                                {armEval}
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -613,7 +752,7 @@ export const AblationsView: React.FC<AblationsViewProps> = ({
         <summary>
           <span>{t(lang, 'tracksHeading')}</span>
           <span style={{ fontSize: 12.5, fontWeight: 400, color: 'var(--muted)' }}>
-            RLVR ({verticalTracks.rlvr_compare.length}) · DLM · {verticalTracks.multimodal_demo ? 'Multimodal · ' : ''}Gym
+            RLVR ({verticalTracks.rlvr_compare.length}) · DLM · {verticalTracks.multimodal_demo ? (lang === 'zh' ? '多模态 · ' : 'Multimodal · ') : ''}{lang === 'zh' ? '签名 Gym' : 'Gym'}
           </span>
         </summary>
         <div className="disclosure-body">

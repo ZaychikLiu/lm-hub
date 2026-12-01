@@ -31,7 +31,10 @@ export function KvWallChart({ systems, lang }: { systems: SystemsData; lang: Lan
       {Object.entries(block.crossovers).map(([name, raw]) => {
         const value = raw && typeof raw === 'object' ? Number('equal_seq_len' in raw && raw.equal_seq_len != null ? raw.equal_seq_len : 'first_smaller_seq_len' in raw ? raw.first_smaller_seq_len : NaN) : NaN;
         if (!Number.isFinite(value) || value < minSeq || value > maxSeq || (isolated && !name.includes(isolated))) return null;
-        return <g key={name}><line x1={x(value)} x2={x(value)} y1={45} y2={230} stroke="var(--muted)" strokeDasharray="2 5" opacity={.4} /><circle cx={x(value)} cy={230} r={4} fill="var(--muted)" tabIndex={0} aria-label={`${name} equal memory at ${Math.round(value)} tokens`} onMouseEnter={() => setHover(`${name}: equal memory at ${Math.round(value)} tokens`)} onFocus={() => setHover(`${name}: equal memory at ${Math.round(value)} tokens`)}><title>{`${name}: crossover at ${Math.round(value)} tokens`}</title></circle></g>;
+        const msg = lang === 'zh'
+          ? `${name}：在 ${Math.round(value)} 词元处内存交叉`
+          : `${name}: equal memory at ${Math.round(value)} tokens`;
+        return <g key={name}><line x1={x(value)} x2={x(value)} y1={45} y2={230} stroke="var(--muted)" strokeDasharray="2 5" opacity={.4} /><circle cx={x(value)} cy={230} r={4} fill="var(--muted)" tabIndex={0} aria-label={msg} onMouseEnter={() => setHover(msg)} onFocus={() => setHover(msg)}><title>{msg}</title></circle></g>;
       })}
       {keys.map((key, index) => {
         const points = block.curves[key] ?? [];
@@ -39,7 +42,7 @@ export function KvWallChart({ systems, lang }: { systems: SystemsData; lang: Lan
         const pts = points.map((point, i) => ({ size: gb(point), seq: typeof point === 'number' ? block.seq_lens[i] ?? minSeq : point.seq_len }));
         return <g key={key} opacity={isolated && isolated !== key ? .12 : 1}>
           <path d={pts.map((point, i) => `${i ? 'L' : 'M'} ${x(point.seq)} ${y(point.size)}`).join(' ')} stroke={color} fill="none" strokeWidth={isolated === key ? 3 : 2} />
-          {(!isolated || isolated === key) && pts.map((point) => { const label = `${key} · context ${point.seq.toLocaleString()} · ${fmtNum(point.size, 3)} GB`; return <circle key={point.seq} cx={x(point.seq)} cy={y(point.size)} r={4} fill={color} tabIndex={0} aria-label={label} onMouseEnter={() => { setHover(label); setCrosshair(point); }} onFocus={() => { setHover(label); setCrosshair(point); }}><title>{label}</title></circle>; })}
+          {(!isolated || isolated === key) && pts.map((point) => { const label = lang === 'zh' ? `${key} · 上下文 ${point.seq.toLocaleString()} · ${fmtNum(point.size, 3)} GB` : `${key} · context ${point.seq.toLocaleString()} · ${fmtNum(point.size, 3)} GB`; return <circle key={point.seq} cx={x(point.seq)} cy={y(point.size)} r={4} fill={color} tabIndex={0} aria-label={label} onMouseEnter={() => { setHover(label); setCrosshair(point); }} onFocus={() => { setHover(label); setCrosshair(point); }}><title>{label}</title></circle>; })}
         </g>;
       })}
       {crosshair && <g pointerEvents="none"><line x1={x(crosshair.seq)} x2={x(crosshair.seq)} y1={30} y2={230} stroke="var(--ink-strong)" strokeDasharray="3 3" /><line x1={65} x2={505} y1={y(crosshair.size)} y2={y(crosshair.size)} stroke="var(--ink-strong)" strokeDasharray="3 3" /><text x={75} y={20} fill="var(--ink-strong)" fontSize={11}>{crosshair.seq.toLocaleString()} {tr('tokens', '词元')} · {fmtNum(crosshair.size, 3)} GB</text></g>}

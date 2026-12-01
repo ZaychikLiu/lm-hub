@@ -6,7 +6,7 @@ Shell, Accelerate, and Slurm entry points wired directly to `python3 -m lmhub tr
 - `train_fsdp2.sh`: PyTorch FSDP2 sharded training (`--backend fsdp2`).
 - `accelerate.yaml`: Multi-GPU / multi-node Accelerate config template.
 - `slurm.sbatch`: Slurm cluster `srun` + `accelerate launch` job script.
-- `watchdog.sh`: Automatic segment-restart wrapper respecting graceful preemption exit codes and halting on non-finite numerical failures (exit code `3`).
+- `watchdog.sh`: Automatic segment-restart wrapper halting cleanly on completion (exit `0`), wall-budget pause (exit `3`), invalid arguments (exit `2`), and non-finite numerical failures (`FloatingPointError` / exit `4`), while restarting transient failures up to `MAX_RESTARTS`.
 - `train_tpu.sh`: TPU / XLA SPMD launch helper wired to `--backend tpu_xla`.
 - `scaling/`: Multi-node `T2-50B` & `T3` launchers (`node.sh`, `benchmark.sh`, `s3_sync.sh`) paired with `lmhub megatron-export`.
 

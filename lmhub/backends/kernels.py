@@ -166,6 +166,15 @@ def dispatch_attention(
         if q.device.type != "cuda" or not _has_spec("flash_attn"):
             raise RuntimeError("flash_attn backend requires CUDA and the optional flash_attn package")
         flash_mod = importlib.import_module("flash_attn")
+        t_q, t_k = q.shape[-2], k.shape[-2]
+        if t_q == 0 or t_k == 0:
+            return q.new_zeros((q.shape[0], q.shape[1], t_q, v.shape[-1]))
+        if causal and t_q > t_k:
+            prefix = t_q - t_k
+            out_tail = flash_mod.flash_attn_func(
+                q[:, :, prefix:, :].transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), causal=True
+            ).transpose(1, 2)
+            return torch.cat((q.new_zeros((q.shape[0], q.shape[1], prefix, v.shape[-1])), out_tail), dim=-2)
         out = flash_mod.flash_attn_func(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), causal=causal)
         return out.transpose(1, 2)
     if backend == "sdpa" or (q.device.type == "cuda" and backend == "auto"):
@@ -173,7 +182,12 @@ def dispatch_attention(
         t_q, t_k = q.shape[-2], k.shape[-2]
         if t_q == 0 or t_k == 0:
             return q.new_zeros((q.shape[0], q.shape[1], t_q, v.shape[-1]))
-        if causal and t_q != t_k:
+        if causal and t_q > t_k:
+            # Rows [0, t_q - t_k) have no valid causal keys; zero-pad them so SDPA never sees all-False rows.
+            prefix = t_q - t_k
+            out_tail = F.scaled_dot_product_attention(q[:, :, prefix:, :], k, v, is_causal=True)
+            return torch.cat((q.new_zeros((q.shape[0], q.shape[1], prefix, v.shape[-1])), out_tail), dim=-2)
+        if causal and t_q < t_k:
             mask = torch.tril(torch.ones((t_q, t_k), dtype=torch.bool, device=q.device), diagonal=t_k - t_q)
             return F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=False)
         return F.scaled_dot_product_attention(q, k, v, is_causal=causal)

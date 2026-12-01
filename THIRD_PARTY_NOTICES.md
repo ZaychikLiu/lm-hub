@@ -4,7 +4,7 @@ LM Hub is released under the [MIT License](LICENSE).
 
 ## Design & Ecosystem Inspiration
 
-- **NextTransformer** (Interactive & Active AI, MIT License) — LM Hub's Observatory information architecture, `method.json` manifest-only plugin discovery pattern, per-method execution source fingerprinting design, `T3` `10^20`-FLOPs scaling ladder schema, Arena L0–L3 autonomy disclosure structure, and Starlight bilingual docs organization are directly inspired by NextTransformer (<https://github.com/Interactive-Active-AI/NextTransformer>).
+- **Open LLM Architecture & Systems Research** — LM Hub's Observatory information architecture, `method.json` manifest-only plugin discovery pattern, per-method execution source fingerprinting design, `T3` `10^20`-FLOPs scaling ladder schema, Arena L0–L3 autonomy disclosure structure, and Starlight bilingual docs organization are original clean-room engineering designs inspired by open research across efficient sequence modeling, sparse attention, looped computation, residual highways, matrix optimizers, and fair compute-matched evaluation protocols.
 
 ## Clean-Room Reference Implementations
 

@@ -13,7 +13,7 @@ import torch.nn.functional as F
 
 from ..config import LMConfig
 from ..norms import RMSNorm
-from .modifiers import CausalShortConv1d, DynamicShortConv1d, TiedKVShortConv, OutputGate, _safe_float
+from .modifiers import CausalShortConv1d, DynamicShortConv1d, TiedKVShortConv, OutputGate, ReplaySSMCache, _safe_float
 from ..pe import RotaryEmbedding, apply_qkvo_rotary, inverse_rotary
 
 
@@ -46,6 +46,54 @@ LINEAR_MIXER_TYPES: tuple[str, ...] = (
     "rwkv6", "precond_gdn", "precond_kda", "momentum_deltanet", "gka",
     "raven", "gated_oja",
 )
+
+_UNSUPPORTED_INITIAL_STATE_MIXERS = frozenset({
+    "mom", "rodimus", "ham", "cyfa", "gsa2", "kla", "eda", "deltaformer", "mlstm",
+    "deltaproduct", "path", "gsa", "elu_linear", "elu_norm", "elu_qknorm",
+    "log_linear", "mesanet", "titans", "mamba3", "rwkv6", "abc", "lightnet",
+    "ttt_mlp", "lact",
+})
+
+
+def _apply_conv1d_step(conv_layer: nn.Conv1d, x: Tensor, prev_buf: Tensor | None, ksize: int) -> tuple[Tensor, Tensor]:
+    b, t, d = x.shape
+    buf_len = max(0, ksize - 1)
+    if prev_buf is not None:
+        if prev_buf.shape != (b, buf_len, d):
+            raise ValueError(f"Expected conv buffer {(b, buf_len, d)}, got {prev_buf.shape}")
+        cat = torch.cat((prev_buf.to(device=x.device, dtype=x.dtype), x), dim=1)
+    else:
+        cat = x
+    prev_len = cat.shape[1] - t
+    y = F.silu(conv_layer(cat.transpose(1, 2))[..., :cat.shape[1]].transpose(1, 2))[:, prev_len:]
+    if buf_len == 0:
+        new_buf = cat[:, :0].detach()
+    elif cat.shape[1] >= buf_len:
+        new_buf = cat[:, -buf_len:].detach()
+    else:
+        new_buf = F.pad(cat, (0, 0, buf_len - cat.shape[1], 0)).detach()
+    return y, new_buf
+
+
+def _apply_conv_module_step(conv_mod: nn.Module, x: Tensor, prev_buf: Tensor | None, ksize: int) -> tuple[Tensor, Tensor]:
+    if isinstance(conv_mod, CausalShortConv1d):
+        return _apply_conv1d_step(conv_mod.conv, x, prev_buf, ksize)
+    b, t, d = x.shape
+    buf_len = max(0, ksize - 1)
+    if prev_buf is not None:
+        if prev_buf.shape != (b, buf_len, d):
+            raise ValueError(f"Expected conv buffer {(b, buf_len, d)}, got {prev_buf.shape}")
+        cat = torch.cat((prev_buf.to(device=x.device, dtype=x.dtype), x), dim=1)
+    else:
+        cat = x
+    y = conv_mod(cat)[:, -t:]
+    if buf_len == 0:
+        new_buf = cat[:, :0].detach()
+    elif cat.shape[1] >= buf_len:
+        new_buf = cat[:, -buf_len:].detach()
+    else:
+        new_buf = F.pad(cat, (0, 0, buf_len - cat.shape[1], 0)).detach()
+    return y, new_buf
 
 
 class LinearAttentionMixer(nn.Module):
@@ -209,6 +257,11 @@ class LinearAttentionMixer(nn.Module):
             for name, enabled in (("q", config.conv_on_q), ("k", config.conv_on_k), ("v", config.conv_on_v))
             if config.use_short_conv and enabled and has_proj[name] and not (tied and name in {"k", "v"})
         })
+        self.replay_cache = (
+            ReplaySSMCache(checkpoint_interval=max(1, config.chunk_size))
+            if getattr(config, "replay_ssm", False)
+            else None
+        )
         self.last_telemetry: dict[str, float] = {}
 
     def set_step(self, step: int) -> None:
@@ -496,17 +549,21 @@ class LinearAttentionMixer(nn.Module):
                 outputs.append(g[:, :, i] * state)
         return torch.stack(outputs, dim=2), state
 
-    def _mamba1(self, x, mode, v, log_a, initial_state=None):
+    def _mamba1(self, x, mode, v, log_a, initial_state=None, mamba1_conv_buf=None):
         """Selective diagonal SSM (Mamba-1)."""
         b, h, t, d = v.shape
         n_state = self.mamba1_d_state
         (state,) = self._unpack_state(initial_state, ((b, h, d, n_state),), v.device)
+        new_conv_buf = None
         if t == 0:
-            return v.new_empty(b, h, 0, d), state
+            return v.new_empty(b, h, 0, d), state, new_conv_buf
         x_ssm = v
         if t > 0 and self.mamba1_conv is not None:
             flat = x_ssm.transpose(1, 2).reshape(b, t, h * d).to(self.mamba1_conv.conv.weight.dtype)
-            x_ssm = self.mamba1_conv(flat).reshape(b, t, h, d).transpose(1, 2).float()
+            conv_out, new_conv_buf = _apply_conv1d_step(
+                self.mamba1_conv.conv, flat, mamba1_conv_buf, self.config.conv_kernel_size
+            )
+            x_ssm = conv_out.reshape(b, t, h, d).transpose(1, 2).float()
         dt = -log_a
         a_diag = -self.mamba1_A_log.float().exp()[None, :, None, :]
         b_proj = self._project(self.mamba1_B_proj, x).float().reshape(b, t, h, n_state).transpose(1, 2)
@@ -524,7 +581,7 @@ class LinearAttentionMixer(nn.Module):
                 state = decay * state + inp
                 y = (state * c_proj[:, :, i].unsqueeze(-2)).sum(dim=-1) + d_skip * xi
                 outputs.append(y * z_gate[:, :, i])
-        return torch.stack(outputs, dim=2), state
+        return torch.stack(outputs, dim=2), state, new_conv_buf
 
     def _rwkv6(self, x, mode, v0=None, v_aug=None, initial_state=None):
         """RWKV-6 Finch: token-shifted projections, dynamic LoRA decay, and u-bonus."""
@@ -600,8 +657,9 @@ class LinearAttentionMixer(nn.Module):
                 s = r / (1.0 + r.abs())
                 m_pre = (-log_squash_x * s).exp()
                 k_pre = ki * m_pre
+                state = log_a[:, :, i].exp().unsqueeze(-1) * state
                 err = vi - torch.einsum("bhd,bhdv->bhv", ki, state)
-                state = log_a[:, :, i].exp().unsqueeze(-1) * state + k_pre.unsqueeze(-1) * (beta[:, :, i] * err).unsqueeze(-2)
+                state = state + k_pre.unsqueeze(-1) * (beta[:, :, i] * err).unsqueeze(-2)
                 outputs.append(torch.einsum("bhd,bhdv->bhv", qi, state))
         return torch.stack(outputs, dim=2), (state, atk)
 
@@ -614,7 +672,8 @@ class LinearAttentionMixer(nn.Module):
             return v.new_empty(b, h, 0, v_dim), (state, mom)
         p = F.normalize(self._project(self.momentum_p_proj, x).float().reshape(b, t, h, d).transpose(1, 2), dim=-1)
         mu = (-F.softplus(self._project(self.momentum_mu_proj, x).float().reshape(b, t, h, 1).transpose(1, 2))).clamp_min(-2.0).exp()
-        eta = self._project(self.momentum_eta_proj, x).float().reshape(b, t, h, 1).transpose(1, 2).sigmoid() * 1.5
+        eta_raw = self._project(self.momentum_eta_proj, x).float().reshape(b, t, h, 1).transpose(1, 2).sigmoid() * 1.5
+        eta = torch.minimum(eta_raw, float(self.config.beta_max) / beta.clamp_min(1e-6))
         alpha = log_a.exp()
         outputs = []
         block = self.config.chunk_size if mode == "chunkwise" else 1
@@ -679,6 +738,8 @@ class LinearAttentionMixer(nn.Module):
         """
         b, h, t, d = v.shape
         kind = self.mixer_type
+        if initial_state is not None and kind in _UNSUPPORTED_INITIAL_STATE_MIXERS:
+            raise NotImplementedError(f"{kind} does not support initial_state continuation")
         if kind in {"abc", "raven"}:
             return self._slot_gsa(x, mode, q, k, v, initial_state)
         if kind in {"based", "rebased"}:
@@ -688,7 +749,8 @@ class LinearAttentionMixer(nn.Module):
         if kind == "hgrn":
             return self._hgrn(x, mode, v, log_a, initial_state)
         if kind == "mamba1":
-            return self._mamba1(x, mode, v, log_a, initial_state)
+            out, st, _ = self._mamba1(x, mode, v, log_a, initial_state)
+            return out, st
         if kind == "rwkv6":
             out, st, _, _, _ = self._rwkv6(x, mode, initial_state=initial_state)
             return out, st
@@ -961,22 +1023,30 @@ class LinearAttentionMixer(nn.Module):
                 outputs.append(y)
         return (torch.stack(outputs, 2) if outputs else v.new_empty(b, h, 0, d)), state
 
-    def _prepare(self, x: Tensor, v0=None, v_aug=None):
+    def _prepare_with_state(self, x: Tensor, v0=None, v_aug=None, conv_state: dict | None = None, offset: int = 0):
         b, t, _ = x.shape
+        new_conv_state: dict[str, Tensor] = {}
+        ksize = self.config.conv_kernel_size
         def project(name):
             layer = getattr(self, name + "_proj")
             if layer is None:
                 return None
             z = self._project(layer, x)
             if t > 0 and name in self.convs:
-                z = self.convs[name](z)
+                prev_buf = None if conv_state is None else conv_state.get(name)
+                z, new_conv_state[name] = _apply_conv_module_step(self.convs[name], z, prev_buf, ksize)
             return z.reshape(b, t, self.n_heads, self.head_dim).transpose(1, 2).float()
         q, k, v = (project(name) for name in ("q", "k", "v"))
         if t > 0 and self.tied_kv_conv is not None and k is not None:
             def flat(z):
                 return z.transpose(1, 2).reshape(b, t, self.n_heads * self.head_dim).to(self._param_dtype(self.k_proj))
-            k, v = self.tied_kv_conv(flat(k), flat(v))
-            k, v = (z.reshape(b, t, self.n_heads, self.head_dim).transpose(1, 2).float() for z in (k, v))
+            k_flat, new_conv_state["k"] = _apply_conv1d_step(
+                self.tied_kv_conv.conv, flat(k), None if conv_state is None else conv_state.get("k"), ksize
+            )
+            v_flat, new_conv_state["v"] = _apply_conv1d_step(
+                self.tied_kv_conv.conv, flat(v), None if conv_state is None else conv_state.get("v"), ksize
+            )
+            k, v = (z.reshape(b, t, self.n_heads, self.head_dim).transpose(1, 2).float() for z in (k_flat, v_flat))
         kind = self.mixer_type
         if kind in {"elu_linear", "elu_norm", "elu_qknorm"}:
             if kind == "elu_qknorm":
@@ -1006,7 +1076,7 @@ class LinearAttentionMixer(nn.Module):
             if self.mixer_type == "gated_oja":
                 beta = beta_sig
             elif self.mixer_type == "momentum_deltanet":
-                beta = beta_sig * 1.5
+                beta = beta_sig * min(1.5, float(self.config.beta_max))
             else:
                 beta = beta_sig * self.config.beta_max
         kind = self.mixer_type
@@ -1088,7 +1158,7 @@ class LinearAttentionMixer(nn.Module):
         if kind == "ttt_linear":
             beta = torch.full_like(beta, self.config.ttt_lr)
         if self.qkvo_rope is not None:
-            cos, sin = self.qkvo_rope(t, device=x.device, dtype=torch.float32)
+            cos, sin = self.qkvo_rope(t, device=x.device, dtype=torch.float32, offset=offset)
             if q is not None and k is not None:
                 q, k, v = apply_qkvo_rotary(q, k, v, cos, sin)
             else:
@@ -1103,9 +1173,15 @@ class LinearAttentionMixer(nn.Module):
             else:
                 from ..pe import apply_rotary_emb
                 j = apply_rotary_emb(j, cos, sin)
-        return q, k, v, log_a, beta, j
+        return (q, k, v, log_a, beta, j), new_conv_state
+
+    def _prepare(self, x: Tensor, v0=None, v_aug=None):
+        prepared, _ = self._prepare_with_state(x, v0=v0, v_aug=v_aug)
+        return prepared
 
     def _recurrent(self, q, k, v, log_a, beta, j, initial_state=None):
+        if self.mixer_type == "titans" and initial_state is not None:
+            raise NotImplementedError("titans requires momentum state and does not support initial_state continuation")
         b, h, t, d = q.shape
         state = q.new_zeros(b, h, d, v.shape[-1]) if initial_state is None else initial_state.float()
         momentum = torch.zeros_like(state)
@@ -1204,22 +1280,55 @@ class LinearAttentionMixer(nn.Module):
         return (torch.cat(outputs, dim=2) if outputs else v.new_empty(b, h, 0, v.shape[-1])), state
 
     def _forward_mode(self, x, mode, *, shared_kv=None, v0=None, v_aug=None, initial_state=None):
+        if initial_state is not None and self.mixer_type in _UNSUPPORTED_INITIAL_STATE_MIXERS:
+            raise NotImplementedError(f"{self.mixer_type} does not support initial_state continuation")
+        needs_conv = bool(self.convs or self.tied_kv_conv or getattr(self, "mamba1_conv", None) is not None)
+        needs_offset = self.qkvo_rope is not None
+        conv_state = None
+        offset = 0
+        rec_initial = initial_state
+        if isinstance(initial_state, dict):
+            if "state" not in initial_state:
+                raise ValueError("Structured initial_state dict must contain 'state'")
+            rec_initial = initial_state["state"]
+            conv_state = initial_state.get("conv")
+            offset = int(initial_state.get("offset", 0))
+        if initial_state is not None:
+            if needs_conv and conv_state is None:
+                raise NotImplementedError(
+                    "Incremental decode with short_conv/mamba1_conv requires conv buffers in initial_state dict"
+                )
+            if needs_offset and (not isinstance(initial_state, dict) or "offset" not in initial_state):
+                raise NotImplementedError(
+                    "Incremental decode with qkvo_rope requires offset in initial_state dict"
+                )
         # Autocast must not silently downcast the matrix-state accumulations.
         rwkv6_g = None
+        new_conv_state: dict[str, Tensor] = {}
         with torch.autocast(device_type=x.device.type, enabled=False):
             if self.mixer_type == "rwkv6":
                 result, state, decay_gate, v, rwkv6_g = self._rwkv6(
-                    x, mode, v0=v0, v_aug=v_aug, initial_state=initial_state
+                    x, mode, v0=v0, v_aug=v_aug, initial_state=rec_initial
                 )
                 beta_mean = x.new_zeros(())
                 mean_decay_gate = decay_gate.mean()
             else:
-                prepared = self._prepare(x, v0=v0, v_aug=v_aug)
-                if self.mixer_type in self._SPECIAL:
-                    result, state = self._special(x, mode, *prepared, initial_state=initial_state)
+                prepared, new_conv_state = self._prepare_with_state(
+                    x, v0=v0, v_aug=v_aug, conv_state=conv_state, offset=offset
+                )
+                if self.mixer_type == "mamba1":
+                    _, _, v_p, log_a_p, _, _ = prepared
+                    m1_buf = None if conv_state is None else conv_state.get("mamba1")
+                    result, state, new_m1_buf = self._mamba1(
+                        x, mode, v_p, log_a_p, initial_state=rec_initial, mamba1_conv_buf=m1_buf
+                    )
+                    if new_m1_buf is not None:
+                        new_conv_state["mamba1"] = new_m1_buf
+                elif self.mixer_type in self._SPECIAL:
+                    result, state = self._special(x, mode, *prepared, initial_state=rec_initial)
                 else:
                     fn = self._chunkwise if mode == "chunkwise" else self._recurrent
-                    result, state = fn(*prepared, initial_state=initial_state)
+                    result, state = fn(*prepared, initial_state=rec_initial)
                 _, _, v, log_a, beta, _ = prepared
                 beta_mean = beta.mean()
                 mean_decay_gate = log_a.exp().mean()
@@ -1229,8 +1338,13 @@ class LinearAttentionMixer(nn.Module):
                 "mean_decay_gate": _safe_float(mean_decay_gate),
                 "beta_mean": _safe_float(beta_mean),
             }
+            if self.replay_cache is not None and not type(x).__name__.endswith("FakeTensor"):
+                self.replay_cache = ReplaySSMCache(checkpoint_interval=max(1, self.config.chunk_size))
+                for t_idx in range(x.shape[1]):
+                    self.replay_cache.push(x[:, t_idx].detach())
+                self.last_telemetry["replay_checkpoints"] = float(len(self.replay_cache.checkpoints))
         if self.qkvo_rope is not None:
-            cos, sin = self.qkvo_rope(x.shape[1], device=x.device, dtype=torch.float32)
+            cos, sin = self.qkvo_rope(x.shape[1], device=x.device, dtype=torch.float32, offset=offset)
             result = inverse_rotary(result, cos, sin)
         if self.mixer_type == "mamba2":
             z = self._project(self.mamba_z_proj, x).float()
@@ -1250,9 +1364,10 @@ class LinearAttentionMixer(nn.Module):
         result = result.transpose(1, 2).reshape(x.shape[0], x.shape[1], self.n_heads * self.head_dim)
         result = result.to(self._param_dtype(self.out_proj))
         packed_state = self._pack_state(state)
+        final_states = {"state": state, "conv": new_conv_state, "offset": offset + x.shape[1]} if (needs_conv or needs_offset) else state
         extras = {
             "final_state": packed_state,
-            "final_states": state,
+            "final_states": final_states,
             "v": v.to(x.dtype),
             "telemetry": self.last_telemetry,
         }

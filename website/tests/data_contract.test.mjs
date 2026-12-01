@@ -21,7 +21,7 @@ test('benchmark_data, research_atlas, t3_scaling, and arena_cards satisfy strict
   const t3 = parseT3Scaling(readJson('t3_scaling.json'));
   const arena = parseArenaCards(readJson('arena_cards.json'));
 
-  assert.equal(benchmark.isoflop.tier, 'T0');
+  assert.equal(benchmark.isoflop.tier, 'T0-v2');
   assert.ok(benchmark.isoflop.results.length > 0);
   assert.ok(benchmark.isoflop.results.every((r) => r.admitted));
 
@@ -82,14 +82,14 @@ test('nested measured fields reject non-finite values', () => {
 });
 
 
-test('catalog matches v0.4 baseline or v0.5 target architectures, 28 optimizers, and labs', () => {
+test('catalog matches v0.5/v0.6 exported architectures, optimizers, and labs', () => {
   const atlas = parseResearchAtlas(readJson('research_atlas.json'));
   const benchmark = parseBenchmarkData(readJson('benchmark_data.json'));
-  const isV05Export = atlas.preset_count >= 244;
-  assert.equal(atlas.preset_count, isV05Export ? 244 : 212);
-  assert.equal(atlas.landscape.optimizer_count, isV05Export ? 28 : 24);
+  const isV06Export = atlas.preset_count >= 258;
+  assert.ok(atlas.preset_count === 244 || atlas.preset_count === 258, `unexpected preset_count ${atlas.preset_count}`);
+  assert.equal(atlas.landscape.optimizer_count, isV06Export ? 29 : 28);
   assert.equal(atlas.landscape.conjecture_lab_count, benchmark.conjectures.lab_count);
-  assert.equal(benchmark.conjectures.lab_count, isV05Export ? 42 : 36);
+  assert.ok(benchmark.conjectures.lab_count >= 42);
   for (const name of ['k3', 'nanogpt_speedrun', 'situ_glu_gqa', 'mudd_gqa', 'half_trunc_rope_gqa', 'isru_softcap_gqa', 'tsallis_fy_gqa', 'paired_head_gqa', 'stable_gdn2_dclamp', 'stable_gdn2_jproj', 'moe_no_renorm']) {
     const preset = atlas.presets.find((p) => p.name === name);
     assert.ok(preset, name);
@@ -163,16 +163,61 @@ test('new config fields and optional v0.5 payloads are validated rather than sil
     grads_finite: true,
     note: 'smoke check',
   };
+  raw.isoflop.results[0] = {
+    ...raw.isoflop.results[0],
+    track: 'moe_240_tpp',
+    eval_mode: 'unweighted_bpb_probe',
+    above_noise_floor: true,
+    noise_floor: 0.004,
+    seed_std: { val_bpb: 0.0021, mqar_acc: 0.015 },
+    ci_95: { val_bpb: [2.41, 2.42] },
+    copy_induction: 0.62,
+    state_tracking: 0.58,
+    fairness: {
+      schema: 'lmhub-fairness-ledger-v1',
+      admitted: true,
+      badge: 'ADMITTED',
+      eval_mode: 'unweighted_bpb_probe',
+      triple_aligned: true,
+      health_passed: true,
+      statistically_significant: true,
+      above_noise_floor: true,
+      hpo_budget_matched: true,
+      rel_flops_err: 0.004,
+      cumulative_flops_err: 0.008,
+      disqualification_reasons: [],
+    },
+    mds6: {
+      schema: 'lmhub-diag-v1',
+      composite_score: 0.72,
+      all_finite: true,
+      axes_above_noise_floor: ['recall_needle', 'state_tracking', 'copy_induction', 'long_context_slope'],
+      axis_scores: {
+        recall_needle: 0.81,
+        state_tracking: 0.64,
+        copy_induction: 0.75,
+        long_context_slope: 0.70,
+        tokenizer_audit_bpb: 0.66,
+        spike_forensics: 0.76,
+      },
+    },
+  };
   const parsed = parseBenchmarkData(raw);
   assert.equal(parsed.t2_50b.status, 'open');
   assert.equal(parsed.kernel_capabilities.torch, true);
   assert.equal(parsed.vertical_tracks.kernel_capabilities.linear_triton, false);
   assert.equal(parsed.vertical_tracks.multimodal_demo.grads_finite, true);
+  assert.equal(parsed.isoflop.results[0].fairness?.badge, 'ADMITTED');
+  assert.equal(parsed.isoflop.results[0].mds6?.composite_score, 0.72);
+
+  const badT0v2 = structuredClone(raw);
+  badT0v2.isoflop.results[0].mds6 = { composite_score: NaN };
+  assert.throws(() => parseBenchmarkData(badT0v2));
 });
 
-test('frontend 28 optimizer choices and exported catalog agree with backend registrations', async () => {
+test('frontend 29 optimizer choices and exported catalog agree with backend registrations', async () => {
   const { COMPOSER_OPTIMIZERS } = await import('../src/lib/composerConfig.ts');
-  assert.equal(COMPOSER_OPTIMIZERS.length, 28);
+  assert.equal(COMPOSER_OPTIMIZERS.length, 29);
   const result = spawnSync('python3', ['-B', '-c', `
 import ast, json
 from lmhub.models.registry import PRESETS
@@ -188,10 +233,9 @@ print(json.dumps({'optimizers': optimizers, 'default_presets': presets, 'labs': 
   assert.equal(result.status, 0, result.stderr);
   const backend = JSON.parse(result.stdout);
   assert.deepEqual([...COMPOSER_OPTIMIZERS], backend.optimizers);
-  const isV05Backend = backend.presets.length >= 244;
-  assert.equal(backend.presets.length, isV05Backend ? 244 : 212);
-  assert.equal(backend.default_presets.length, isV05Backend ? 65 : 55);
-  assert.equal(backend.labs, isV05Backend ? 42 : 36);
+  assert.ok(backend.presets.length >= 258, `expected >= 258 backend presets, got ${backend.presets.length}`);
+  assert.ok(backend.default_presets.length >= 65, `expected >= 65 default presets, got ${backend.default_presets.length}`);
+  assert.ok(backend.labs >= 42, `expected >= 42 conjecture labs, got ${backend.labs}`);
   const atlasJson = readJson('research_atlas.json');
   if (atlasJson.preset_count === backend.presets.length) {
     assert.deepEqual(atlasJson.presets.map((p) => p.name).sort(), backend.presets.sort());

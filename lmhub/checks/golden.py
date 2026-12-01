@@ -1,8 +1,11 @@
 """Exact CPU forward/backward regression hashes, scoped to the runtime version."""
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
+from pathlib import Path
+from typing import Sequence
 import torch
 
 from lmhub.models.registry import PRESETS, build_model, get_preset
@@ -71,3 +74,35 @@ def check_golden(expected: dict, *, presets=None) -> dict:
     runtime_match = actual["torch_version"] == expected.get("torch_version")
     return {"schema": "lmhub-golden-check-v1", "passed": not mismatches and runtime_match,
             "runtime_match": runtime_match, "mismatches": mismatches, "actual": actual}
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--presets", nargs="+", help="Optional preset names (space or comma separated)")
+    parser.add_argument("--seed", type=int, default=2026)
+    parser.add_argument("--check", type=Path, help="Verify against an expected golden snapshot JSON")
+    parser.add_argument("--output", type=Path, help="Optional path to write JSON output")
+    args = parser.parse_args(argv)
+
+    presets = None
+    if args.presets:
+        presets = [name.strip() for item in args.presets for name in item.split(",") if name.strip()]
+
+    if args.check is not None:
+        expected = json.loads(args.check.read_text(encoding="utf-8"))
+        result = check_golden(expected, presets=presets)
+        exit_code = 0 if result["passed"] else 1
+    else:
+        result = golden_snapshot(presets, seed=args.seed)
+        exit_code = 0
+
+    encoded = json.dumps(result, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    if args.output is not None:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(encoded, encoding="utf-8")
+    print(encoded, end="")
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -7,9 +7,52 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from ..config import LMConfig
-from ..norms import RMSNorm
+from ..norms import RMSNorm, ParamFreeRMSNorm
+from ..macro.moe import ResidualShortConv1d
 from ..pe import RotaryEmbedding, RoPE2D, GRAPERotaryEmbedding, DroPE, InklingRelPosBias, apply_rotary_emb, build_alibi_bias
 from .modifiers import OutputGate, CausalShortConv1d, DiffAttnV2, apply_learnable_sink, apply_xsa, _safe_float
+
+
+def effective_swa_window(cfg: LMConfig, seq_len_s: int) -> int:
+    """Resolve sliding-window span, scaling nominal >= seq_len windows at sub-context."""
+    w = int(cfg.window_size)
+    if getattr(cfg, "swa_scale_to_seq", False) and cfg.seq_len <= w:
+        scaled = max(2, round(cfg.seq_len * min(0.5, w / 2048.0)))
+        if cfg.seq_len >= 3:
+            scaled = min(scaled, cfg.seq_len - 1)
+        w = min(w, scaled)
+    return max(1, min(w, seq_len_s))
+
+
+class DynamicKVShortConv(nn.Module):
+    """Static causal depthwise ShortConv plus head-shared input-conditioned dynamic lag taps in FP32."""
+
+    def __init__(self, kv_width: int, n_kv_heads: int, cond_width: int, kernel_size: int = 4) -> None:
+        super().__init__()
+        if min(kv_width, n_kv_heads, cond_width, kernel_size) < 1 or kv_width % n_kv_heads:
+            raise ValueError("DynamicKVShortConv dimensions must be positive and divisible by n_kv_heads")
+        self.kv_width = kv_width
+        self.n_kv_heads = n_kv_heads
+        self.head_dim = kv_width // n_kv_heads
+        self.kernel_size = kernel_size
+        self.static_conv = ResidualShortConv1d(kv_width, kernel_size)
+        self.dyn_proj = nn.Linear(cond_width, n_kv_heads * kernel_size, bias=False)
+        nn.init.zeros_(self.dyn_proj.weight)
+        self.dyn_proj.weight._lmhub_role = "router"
+
+    def forward(self, z: Tensor, cond: Tensor | None = None) -> Tensor:
+        b, t, _ = z.shape
+        static_out = self.static_conv(z)
+        cond_in = z if cond is None else cond
+        taps = self.dyn_proj(cond_in).reshape(b, t, self.n_kv_heads, self.kernel_size)
+        with torch.autocast(device_type=z.device.type, enabled=False):
+            z_heads = z.float().reshape(b, t, self.n_kv_heads, self.head_dim)
+            history = F.pad(z_heads, (0, 0, 0, 0, self.kernel_size - 1, 0))
+            dyn_out = torch.zeros_like(z_heads, dtype=torch.float32)
+            for lag in range(self.kernel_size):
+                start = self.kernel_size - 1 - lag
+                dyn_out = dyn_out + taps[:, :, :, lag:lag + 1].float() * history[:, start:start + t]
+        return static_out + dyn_out.reshape(b, t, self.kv_width).to(z.dtype)
 
 
 def flashbias_absorb(q: Tensor, k: Tensor, u: Tensor, v: Tensor, scale: float):
@@ -110,7 +153,9 @@ def _effective_rope_base(config: LMConfig, layer_idx: int, mixer_type: str) -> f
     return float(config.rope_base)
 
 
-_NON_STD_KV_MIXERS = frozenset({"lfm2_conv", "mla", "tpa", "hymba"})
+_NON_STD_KV_MIXERS = frozenset({
+    "lfm2_conv", "mla", "tpa", "hymba", "yoco", "yoco_pp", "hysparse2", "kv_mirror",
+})
 
 
 def _is_kv_producer(config: LMConfig, idx: int) -> bool:
@@ -124,15 +169,18 @@ def _is_kv_producer(config: LMConfig, idx: int) -> bool:
 
 def _kv_share_producer_idx(config: LMConfig, layer_idx: int) -> int | None:
     kv_share_mode = getattr(config, "kv_share_mode", "none")
-    if kv_share_mode == "cla" and layer_idx % 2 == 1 and layer_idx > 0:
+    tail_layers = max(0, int(getattr(config, "kv_share_tail_layers", 0) or 0))
+    n = config.n_layers
+    tail_cutoff = max(1, n - tail_layers) if tail_layers > 0 else n
+    in_tail = (tail_layers == 0) or (layer_idx >= tail_cutoff)
+    if kv_share_mode == "cla" and layer_idx % 2 == 1 and layer_idx > 0 and in_tail:
         return layer_idx - 1
-    if kv_share_mode == "ced" and layer_idx >= max(1, config.n_layers // 2):
-        return max(1, config.n_layers // 2) - 1
-    tail_layers = getattr(config, "kv_share_tail_layers", 0)
-    if tail_layers > 0:
-        tail_start = max(1, config.n_layers - tail_layers)
-        if layer_idx >= tail_start:
-            return tail_start - 1
+    if kv_share_mode == "ced":
+        ced_cutoff = max(1, n - tail_layers) if tail_layers > 0 else max(1, n // 2)
+        if layer_idx >= ced_cutoff:
+            return ced_cutoff - 1
+    if kv_share_mode == "none" and tail_layers > 0 and layer_idx >= tail_cutoff:
+        return tail_cutoff - 1
     return None
 
 
@@ -246,13 +294,24 @@ class StandardAttentionMixer(nn.Module):
         producer_idx = _kv_share_producer_idx(config, layer_idx)
         self.is_shared_kv_consumer = (
             mixer_type in {"gqa", "mha", "mqa", "swa", "chunk_attn", "fox"}
+            and not getattr(config, "kv_mirror", False)
             and producer_idx is not None
             and _is_kv_producer(config, producer_idx)
         )
+        self.uses_kv_mirror = (mixer_type == "kv_mirror") or (
+            bool(getattr(config, "kv_mirror", False))
+            and not self.is_shared_kv_consumer
+            and mixer_type not in _NON_STD_KV_MIXERS
+        )
+        self.conv_on_attn_kv = bool(getattr(config, "conv_on_attn_kv", False))
+        self.conv_on_attn_out = bool(getattr(config, "conv_on_attn_out", False))
+        self.q_scale = float(getattr(config, "q_scale", 1.0))
+        norm_cls = ParamFreeRMSNorm if getattr(config, "qk_norm_param_free", False) else RMSNorm
         if self.is_shared_kv_consumer:
             self.k_proj = None
             self.v_proj = None
             self.k_conv = nn.Identity()
+            self.v_conv = nn.Identity()
             self.k_norm = nn.Identity()
             self.v_norm = nn.Identity()
         else:
@@ -266,9 +325,20 @@ class StandardAttentionMixer(nn.Module):
             self.k_proj = None if mixer_type == "gva" or kv_equal else nn.Linear(config.d_model, self.n_kv_heads * self.head_dim, bias=False)
             if mixer_type == "gva":
                 self.v_to_k = nn.Parameter(torch.eye(self.head_dim).repeat(self.n_heads, 1, 1))
-            self.k_norm = RMSNorm(self.head_dim, config.norm_eps) if config.qk_norm or config.key_norm_only or mixer_type == "gva" else nn.Identity()
-            self.v_norm = RMSNorm(self.head_dim, config.norm_eps) if config.v_norm else nn.Identity()
-        self.q_norm = RMSNorm(self.head_dim, config.norm_eps) if config.qk_norm and not config.key_norm_only else nn.Identity()
+            if self.conv_on_attn_kv and config.use_short_conv and mixer_type != "mova":
+                kv_width = self.n_kv_heads * self.head_dim
+                if getattr(config, "use_dynamic_short_conv", False):
+                    self.k_conv = DynamicKVShortConv(kv_width, self.n_kv_heads, config.d_model, config.conv_kernel_size) if config.conv_on_k else nn.Identity()
+                    self.v_conv = DynamicKVShortConv(kv_width, self.n_kv_heads, config.d_model, config.conv_kernel_size) if config.conv_on_v else nn.Identity()
+                else:
+                    self.k_conv = ResidualShortConv1d(kv_width, config.conv_kernel_size) if config.conv_on_k else nn.Identity()
+                    self.v_conv = ResidualShortConv1d(kv_width, config.conv_kernel_size) if config.conv_on_v else nn.Identity()
+            else:
+                self.k_conv = nn.Identity()
+                self.v_conv = nn.Identity()
+            self.k_norm = norm_cls(self.head_dim, config.norm_eps) if config.qk_norm or config.key_norm_only or mixer_type == "gva" else nn.Identity()
+            self.v_norm = norm_cls(self.head_dim, config.norm_eps) if config.v_norm else nn.Identity()
+        self.q_norm = norm_cls(self.head_dim, config.norm_eps) if config.qk_norm and not config.key_norm_only else nn.Identity()
         self.r_proj = nn.Linear(config.d_model, self.n_heads * self.head_dim, bias=False) if mixer_type == "parallax" else None
         if getattr(config, "talking_heads", False):
             self.talking_pre = nn.Parameter(torch.eye(self.n_heads))
@@ -286,13 +356,19 @@ class StandardAttentionMixer(nn.Module):
         self.rotary = _rope(config, self.head_dim, pe_type,
                             rope_base=_effective_rope_base(config, layer_idx, mixer_type))
         self.out_proj = nn.Linear(self.n_heads * self.head_dim, config.d_model, bias=False)
+        self.attn_out_conv = ResidualShortConv1d(config.d_model, config.conv_kernel_size) if self.conv_on_attn_out else None
         self.output_gate = OutputGate(config.d_model, self.n_heads, self.head_dim, config.output_gate)
+        if getattr(config, "attn_head_gate_zero_init", False) and self.output_gate.proj is not None:
+            nn.init.zeros_(self.output_gate.proj.weight)
+            if self.output_gate.proj.bias is not None:
+                nn.init.zeros_(self.output_gate.proj.bias)
         self.value_mix_logit = nn.Parameter(torch.zeros(())) if config.residual == "value_residual" else None
         self.sink_bias = nn.Parameter(torch.zeros(self.n_heads)) if config.learnable_sink else None
         self.forget_proj = nn.Linear(config.d_model, self.n_heads) if mixer_type == "fox" else None
         self.q2_proj = nn.Linear(config.d_model, self.n_heads * self.head_dim, bias=False) if config.use_softdelta else None
         self.delta_logit = nn.Parameter(torch.zeros(self.n_heads)) if config.use_softdelta else None
         self.value_embed = nn.Embedding(config.vocab_size, self.n_kv_heads * self.head_dim) if _has_value_embed(config, layer_idx) else None
+        self.ve_canon = ResidualShortConv1d(self.n_kv_heads * self.head_dim, config.conv_kernel_size) if getattr(config, "canon_ve", False) and self.value_embed is not None else None
         self.inkling = InklingRelPosBias(config.d_model, self.n_heads,
             d_rel=getattr(config, "inkling_d_rel", 16), rel_extent=getattr(config, "inkling_rel_extent", 128),
             scale_by_sqrt_d=getattr(config, "inkling_scale_by_sqrt_d", False)) if mixer_type == "inkling_rel" else None
@@ -322,15 +398,37 @@ class StandardAttentionMixer(nn.Module):
         if isinstance(self.rotary, DroPE):
             self.rotary.set_step(step)
 
+    def _is_pko_active(self) -> bool:
+        if not getattr(self.config, "use_pko", False):
+            return False
+        mod = max(1, int(getattr(self.config, "pko_long_layer_mod", 4)))
+        return (self.layer_idx % mod == mod - 1) or (self.layer_idx == self.config.n_layers - 1)
+
+    def _finalize_qkv(self, q: Tensor, k: Tensor, v: Tensor, *, has_shared_kv: bool = False) -> tuple[Tensor, Tensor, Tensor]:
+        q, k = _apply_position(self.rotary, q, k, has_shared_kv)
+        if self.q_scale != 1.0:
+            q = q * self.q_scale
+        q = _apply_attn_temp(q, k.shape[-2], self.config, self.pe_type, self.ssmax_scale)
+        if (getattr(self.config, "key_offset", False) or self._is_pko_active()) and not has_shared_kv:
+            rotary_dim = getattr(self.rotary, "rotary_dim", self.head_dim) if self.rotary is not None else self.head_dim
+            split = rotary_dim if 0 < rotary_dim < self.head_dim else (self.head_dim // 2)
+            k_tail_shifted = F.pad(k[..., :-1, split:], (0, 0, 1, 0))
+            k = torch.cat((k[..., :split], k_tail_shifted), dim=-1)
+        return q, k, v
+
     def _project(self, x: Tensor, shared_kv=None):
         q = self.q_norm(_heads(self.q_proj(x), self.query_heads))
         source = x
-        if self.mixer_type == "kv_mirror" and isinstance(shared_kv, dict):
+        if self.uses_kv_mirror and isinstance(shared_kv, dict) and "kv_mirror_h" in shared_kv:
             source = shared_kv["kv_mirror_h"]
             shared_kv = None
-        if self.mixer_type == "orthros" and shared_kv is None:
-            # Temporal encoder cache: only the preceding hidden state is visible.
-            source = torch.cat((torch.zeros_like(x[:, :1]), x[:, :-1]), 1)
+        if self.mixer_type == "orthros":
+            if shared_kv is not None:
+                if shared_kv[0].shape[-2] != x.shape[1]:
+                    raise NotImplementedError("orthros does not support t != s incremental decode")
+            else:
+                # Temporal encoder cache: only the preceding hidden state is visible.
+                source = torch.cat((torch.zeros_like(x[:, :1]), x[:, :-1]), 1)
         if self.mixer_type == "gva":
             # K = KeyNorm(V) W^T; move W to the query to avoid a K projection.
             q = torch.einsum("bhti,hij->bhtj", q, self.v_to_k.repeat_interleave(self.query_heads // self.n_heads, 0))
@@ -344,18 +442,24 @@ class StandardAttentionMixer(nn.Module):
                     route = logits.masked_fill(~torch.zeros_like(logits, dtype=torch.bool).scatter(-1, top, True), -torch.inf).softmax(-1)
                 values = torch.stack([expert(source) for expert in self.value_experts], -2)
                 v = self.v_norm(_heads((values.float() * route[..., None]).sum(-2).to(x.dtype), self.n_kv_heads))
+                k = self.k_norm(v if self.k_proj is None else _heads(self.k_proj(source), self.n_kv_heads))
             else:
-                v = self.v_norm(_heads(self.v_proj(source), self.n_kv_heads))
-            k = self.k_norm(v if self.k_proj is None else _heads(self.k_proj(source), self.n_kv_heads))
+                v_raw = self.v_proj(source)
+                v_conv = self.v_conv(v_raw, cond=source) if isinstance(self.v_conv, DynamicKVShortConv) else self.v_conv(v_raw)
+                v = self.v_norm(_heads(v_conv, self.n_kv_heads))
+                if self.k_proj is None:
+                    if isinstance(self.k_conv, nn.Identity):
+                        k = self.k_norm(v)
+                    else:
+                        k_conv = self.k_conv(v_raw, cond=source) if isinstance(self.k_conv, DynamicKVShortConv) else self.k_conv(v_raw)
+                        k = self.k_norm(_heads(k_conv, self.n_kv_heads))
+                else:
+                    k_raw = self.k_proj(source)
+                    k_conv = self.k_conv(k_raw, cond=source) if isinstance(self.k_conv, DynamicKVShortConv) else self.k_conv(k_raw)
+                    k = self.k_norm(_heads(k_conv, self.n_kv_heads))
         else:
             k, v = shared_kv
-        q, k = _apply_position(self.rotary, q, k, shared_kv is not None)
-        q = _apply_attn_temp(q, k.shape[-2], self.config, self.pe_type, self.ssmax_scale)
-        if getattr(self.config, "key_offset", False) and shared_kv is None:
-            split = self.head_dim // 2
-            k_tail_shifted = F.pad(k[..., :-1, split:], (0, 0, 1, 0))
-            k = torch.cat((k[..., :split], k_tail_shifted), dim=-1)
-        return q, k, v
+        return self._finalize_qkv(q, k, v, has_shared_kv=shared_kv is not None)
 
     def _summary_attention(self, x, q, k, v, scores, causal):
         """Dense reference for compressed history and independent local softmax.
@@ -367,9 +471,10 @@ class StandardAttentionMixer(nn.Module):
         b, h, t, d = q.shape
         s = k.shape[-2]
         if t != s:
-            raise ValueError("Summary references require aligned full sequences")
+            raise NotImplementedError("Summary references require aligned full sequences")
         pos = torch.arange(t, device=x.device)
-        local = causal & (pos[None, :] > pos[:, None] - max(1, self.config.window_size))
+        w = effective_swa_window(self.config, s)
+        local = causal & (pos[None, :] > pos[:, None] - w)
         local_probs = scores.masked_fill(~local, -torch.inf).softmax(-1)
         local_out = local_probs @ v
         with torch.no_grad():
@@ -395,11 +500,12 @@ class StandardAttentionMixer(nn.Module):
             ends = (torch.arange(count, device=x.device) + 1) * block - 1
             valid = ends[None, :] <= pos[:, None]
             if self.mixer_type == "maglev":
-                valid = valid & (ends[None, :] <= pos[:, None] - max(1, self.config.window_size))
+                valid = valid & (ends[None, :] <= pos[:, None] - w)
             logits = q @ sk.transpose(-1, -2) / math.sqrt(d)
             logits = logits.masked_fill(~valid, -torch.inf)
             if self.mixer_type == "csa2":
-                indices = logits.topk(min(max(1, self.config.sparse_topk), count), -1).indices
+                from .sparse import effective_sparse_topk
+                indices = logits.topk(effective_sparse_topk(self.config, count), -1).indices
                 chosen = torch.zeros_like(logits, dtype=torch.bool).scatter(-1, indices, True)
                 valid = valid & chosen
             present = valid.any(-1, keepdim=True)
@@ -427,9 +533,10 @@ class StandardAttentionMixer(nn.Module):
             distance = token[:, None] - token[None, :]
             mask = distance >= 0
             if self.mixer_type == "swa":
-                mask = mask & (distance < cfg.window_size)
+                w = max(1, min(int(cfg.window_size), t))
+                mask = mask & (distance < w)
             elif self.mixer_type == "chunk_attn":
-                w = max(1, cfg.window_size)
+                w = max(1, min(int(cfg.window_size), t))
                 mask = mask & ((token[:, None] // w) == (token[None, :] // w))
             scores = _apply_softcap(scores, cfg).masked_fill(~mask, -torch.inf)
             probs = scores.softmax(-1)
@@ -448,12 +555,17 @@ class StandardAttentionMixer(nn.Module):
     def _attend(self, x: Tensor, q: Tensor, k: Tensor, v: Tensor, r: Tensor | None = None):
         cfg = self.config
         t, s = q.shape[-2], k.shape[-2]
+        if t > s:
+            raise ValueError("Query length cannot exceed key/value length")
         k, v = _expand_heads(k, self.n_heads), _expand_heads(v, self.n_heads)
+        if t != s and (getattr(cfg, "key_offset", False) or self._is_pko_active()):
+            raise NotImplementedError("key_offset and PKO do not support un-cached t != s incremental decode")
         if getattr(cfg, "paired_heads", False):
             if self.n_heads % 2:
                 raise ValueError("Paired-head attention requires an even number of heads")
-            if t == s:
-                return self._attend_paired(x, q, k, v)
+            if t != s:
+                raise NotImplementedError("Paired-head attention does not support t != s incremental decode")
+            return self._attend_paired(x, q, k, v)
         standard = (self.mixer_type in {"mha", "gqa", "mqa"} and t == s
                     and self.pe_type != "alibi" and self.inkling is None
                     and not cfg.learnable_sink and not cfg.use_xsa
@@ -476,22 +588,23 @@ class StandardAttentionMixer(nn.Module):
             col = torch.arange(s, device=x.device)
             mask = col[None, :] <= row[:, None]
             if self.mixer_type == "swa":
-                mask = mask & (col[None, :] > row[:, None] - cfg.window_size)
+                w = effective_swa_window(cfg, s)
+                mask = mask & (col[None, :] > row[:, None] - w)
             elif self.mixer_type == "chunk_attn":
-                w = max(1, cfg.window_size)
+                w = max(1, min(int(cfg.window_size), s))
                 mask = mask & ((col[None, :] // w) == (row[:, None] // w))
             if self.forget_proj is not None:
                 log_f = F.logsigmoid(F.linear(x.float(), self.forget_proj.weight.float(), self.forget_proj.bias.float())).transpose(1, 2)
                 prefix = log_f.cumsum(-1, dtype=torch.float32)
                 if t != s:
-                    raise ValueError("Forgetting attention requires a full sequence")
+                    raise NotImplementedError("Forgetting attention requires a full sequence")
                 scores = scores + prefix.unsqueeze(-1) - prefix.unsqueeze(-2)
             bias = self.inkling(x.to(_param_dtype(self.inkling.query)), s) if self.inkling is not None else None
             if bias is not None:
                 scores = scores + bias
             if self.wall_gate is not None:
                 if t != s:
-                    raise ValueError("Wall attention requires full-sequence gates")
+                    raise NotImplementedError("Wall attention requires full-sequence gates")
                 g = _heads(F.linear(x.float(), self.wall_gate.weight.float(), self.wall_gate.bias.float()), self.n_heads)
                 prefix = F.logsigmoid(g).cumsum(-2, dtype=torch.float32)
                 # Clamp future differences before exp; those entries are masked.
@@ -557,7 +670,7 @@ class StandardAttentionMixer(nn.Module):
                 out = F.dropout(weights, cfg.dropout, self.training) @ v.float()
             if self.mixer_type == "fix":
                 if t != s:
-                    raise ValueError("FiX requires full-sequence gates")
+                    raise NotImplementedError("FiX requires full-sequence gates")
                 gates = _heads(F.linear(x.float(), self.fine_forget.weight.float(), self.fine_forget.bias.float()), self.n_heads)
                 prefix = F.logsigmoid(gates).cumsum(-2, dtype=torch.float32)
                 decay = (prefix.unsqueeze(-2) - prefix.unsqueeze(-3)).clamp(max=0).exp()
@@ -590,20 +703,31 @@ class StandardAttentionMixer(nn.Module):
 
     def forward(self, x: Tensor, *, shared_kv=None, v0=None, v_aug=None, token_ids=None, exec_mode: str | None = None):
         if self.mixer_type == "lfm2_conv":
+            if shared_kv is not None:
+                raise NotImplementedError("lfm2_conv does not support shared_kv / incremental decode")
             a, b, c = self.conv_in(x).chunk(3, -1)
             out = self.conv_out(a.sigmoid() * self.short_conv(b.sigmoid() * c))
             return out, x.new_zeros(()), {"kv": None, "v": None, "telemetry": {}}
         q, k, v = self._project(x, shared_kv)
+        t, s = q.shape[-2], k.shape[-2]
+        if t != s and (self.conv_on_attn_out or self.conv_on_attn_kv):
+            raise NotImplementedError("ShortConv attention does not support un-cached t != s incremental decode")
         base_kv = (k, v)
         r = None
         if self.r_proj is not None:
             r = _heads(self.r_proj(x), self.n_heads)
             if type(self.rotary).__name__ != "PoPEEmbedding":
                 r, _ = _apply_position(self.rotary, r, k, shared=True)
-        if self.value_embed is not None and token_ids is not None:
-            if token_ids.shape != (x.shape[0], v.shape[-2]):
-                raise ValueError("Value embedding IDs must cover the entire KV sequence")
-            v = v + _expand_heads(_heads(self.value_embed(token_ids), self.n_kv_heads), v.shape[1])
+        if self.value_embed is not None:
+            if t != s:
+                raise NotImplementedError("value_embed does not support t != s incremental decode")
+            if token_ids is not None:
+                if token_ids.shape != (x.shape[0], v.shape[-2]):
+                    raise ValueError("Value embedding IDs must cover the entire KV sequence")
+                ve = self.value_embed(token_ids)
+                if self.ve_canon is not None:
+                    ve = self.ve_canon(ve)
+                v = v + _expand_heads(_heads(ve, self.n_kv_heads), v.shape[1])
         # Expand values before residual mixing, allowing shared GQA/MQA caches.
         v = _expand_heads(v, self.n_heads)
         if v0 is not None:
@@ -614,8 +738,10 @@ class StandardAttentionMixer(nn.Module):
         attn_out = self._attend(x, q, k, v, r=r) if r is not None else self._attend(x, q, k, v)
         out = self.output_gate(x, attn_out)
         out = self.out_proj(out.transpose(1, 2).reshape(x.shape[0], x.shape[1], -1))
+        if self.attn_out_conv is not None:
+            out = self.attn_out_conv(out)
         extras = {"kv": base_kv, "v": v, "telemetry": self.last_telemetry}
-        if self.mixer_type == "kv_mirror":
+        if self.uses_kv_mirror:
             extras["kv_mirror_h"] = x
         return out, x.new_zeros(()), extras
 
@@ -649,11 +775,18 @@ class MLAMixer(nn.Module):
             self.ssmax_scale._lmhub_role = "gate_1d"
         else:
             self.register_parameter("ssmax_scale", None)
-        self.q_norm = RMSNorm(d, config.norm_eps) if config.mla_qk_norm else nn.Identity()
-        self.k_norm = RMSNorm(d, config.norm_eps) if config.mla_qk_norm else nn.Identity()
+        self.q_scale = float(getattr(config, "q_scale", 1.0))
+        norm_cls = ParamFreeRMSNorm if getattr(config, "qk_norm_param_free", False) else RMSNorm
+        self.q_norm = norm_cls(d, config.norm_eps) if config.mla_qk_norm else nn.Identity()
+        self.k_norm = norm_cls(d, config.norm_eps) if config.mla_qk_norm else nn.Identity()
         self.out_proj = nn.Linear(h * vd, config.d_model, bias=False)
         self.output_gate = OutputGate(config.d_model, h, vd, config.output_gate)
+        if getattr(config, "attn_head_gate_zero_init", False) and self.output_gate.proj is not None:
+            nn.init.zeros_(self.output_gate.proj.weight)
+            if self.output_gate.proj.bias is not None:
+                nn.init.zeros_(self.output_gate.proj.bias)
         self.value_embed = nn.Embedding(config.vocab_size, config.n_kv_heads * vd) if _has_value_embed(config, layer_idx) else None
+        self.ve_canon = ResidualShortConv1d(config.n_kv_heads * vd, config.conv_kernel_size) if getattr(config, "canon_ve", False) and self.value_embed is not None else None
         self.last_telemetry = {}
 
     def set_step(self, step: int) -> None:
@@ -676,9 +809,17 @@ class MLAMixer(nn.Module):
         if self.rope_dim > 0:
             qr, kr = _apply_position(self.rotary, qr, kr, shared_kv is not None)
         s = ckv.shape[1]
+        if t > s:
+            raise ValueError("Query length cannot exceed key/value length")
+        if self.value_embed is not None and t != s:
+            raise NotImplementedError("MLA value_embed does not support t != s incremental decode")
         q = _apply_attn_temp(q, s, cfg, self.pe_type, self.ssmax_scale)
         if qr is not None:
             qr = _apply_attn_temp(qr, s, cfg, self.pe_type, self.ssmax_scale)
+        if self.q_scale != 1.0:
+            q = q * self.q_scale
+            if qr is not None:
+                qr = qr * self.q_scale
         absorbed = cfg.mla_absorb_decode and t == 1 and not cfg.mla_qk_norm and v0 is None and v_aug is None and not (self.value_embed is not None and token_ids is not None)
         with torch.autocast(device_type=x.device.type, enabled=False):
             if absorbed:
@@ -712,7 +853,10 @@ class MLAMixer(nn.Module):
                 if self.value_embed is not None and token_ids is not None:
                     if token_ids.shape != (b, s):
                         raise ValueError("Value embedding IDs must cover the entire KV sequence")
-                    v = v + _expand_heads(_heads(self.value_embed(token_ids), cfg.n_kv_heads), self.n_heads)
+                    ve = self.value_embed(token_ids)
+                    if self.ve_canon is not None:
+                        ve = self.ve_canon(ve)
+                    v = v + _expand_heads(_heads(ve, cfg.n_kv_heads), self.n_heads)
                 if v0 is not None:
                     v = (v + _value_like(v0, v)) * 0.5
                 if v_aug is not None:
@@ -743,7 +887,9 @@ class YOCOCrossAttentionMixer(StandardAttentionMixer):
     """
     def __init__(self, config: LMConfig, layer_idx: int, pe_type: str):
         kind = config.resolved_layer_mixers()[layer_idx] if layer_idx < config.n_layers else config.mixer
-        super().__init__(config, layer_idx, "gqa", pe_type)
+        local_cfg = config.with_updates(kv_share_mode="none", kv_share_tail_layers=0, kv_mirror=False)
+        super().__init__(local_cfg, layer_idx, "gqa", pe_type)
+        self.config = config
         self.mixer_type = "yoco_pp" if kind == "yoco_pp" else "yoco"
         self.kv_residual_weight = nn.Parameter(torch.zeros(2)) if self.mixer_type == "yoco_pp" else None
 
@@ -754,7 +900,7 @@ class YOCOCrossAttentionMixer(StandardAttentionMixer):
             local_k = _expand_heads(local_k, k.shape[1])
             local_v = _expand_heads(local_v, v.shape[1])
             if local_k.shape[-2] != k.shape[-2]:
-                raise ValueError("YOCO++ residual KV requires aligned cached sequence")
+                raise NotImplementedError("YOCO++ residual KV requires aligned cached sequence")
             shared_kv = (k + self.kv_residual_weight[0].tanh() * local_k,
                          v + self.kv_residual_weight[1].tanh() * local_v)
         return super().forward(x, shared_kv=shared_kv, v0=v0, v_aug=v_aug, token_ids=token_ids, exec_mode=exec_mode)
@@ -768,8 +914,18 @@ class HySparse2Mixer(nn.Module):
     """
     def __init__(self, config: LMConfig, layer_idx: int, pe_type: str):
         super().__init__()
-        self.full = StandardAttentionMixer(config, layer_idx, "gqa", pe_type)
-        self.local = StandardAttentionMixer(config, layer_idx, "swa", pe_type)
+        local_cfg = config.with_updates(kv_share_mode="none", kv_share_tail_layers=0, kv_mirror=False)
+        self.full = StandardAttentionMixer(local_cfg, layer_idx, "gqa", pe_type)
+        self.local = StandardAttentionMixer(local_cfg, layer_idx, "swa", pe_type)
+        resolved = config.resolved_layer_mixers()
+        first_hysparse2 = resolved.index("hysparse2") if "hysparse2" in resolved else layer_idx
+        if layer_idx > first_hysparse2 and not (config.loop_mode == "circle" and not config.loop_share_global_kv):
+            self.full.k_proj = None
+            self.full.v_proj = None
+            self.full.k_conv = nn.Identity()
+            self.full.k_norm = nn.Identity()
+            self.full.v_norm = nn.Identity()
+            self.full.is_shared_kv_consumer = True
         self.mix_logit = nn.Parameter(torch.zeros(()))
 
     def set_step(self, step: int) -> None:
@@ -777,10 +933,14 @@ class HySparse2Mixer(nn.Module):
         self.local.set_step(step)
 
     def forward(self, x: Tensor, *, shared_kv=None, v0=None, v_aug=None, token_ids=None, exec_mode=None):
+        swa_kv = None
         if isinstance(shared_kv, dict):
+            swa_kv = shared_kv.get("swa_kv")
             shared_kv = shared_kv["full_kv"]
+        if shared_kv is not None and shared_kv[0].shape[-2] != x.shape[1] and swa_kv is None:
+            raise NotImplementedError("HySparse2Mixer incremental decode requires cached swa_kv for the local branch")
         full, aux, extra = self.full(x, shared_kv=shared_kv, v0=v0, v_aug=v_aug, token_ids=token_ids, exec_mode=exec_mode)
-        local, local_aux, local_extra = self.local(x, v0=v0, v_aug=v_aug, token_ids=token_ids, exec_mode=exec_mode)
+        local, local_aux, local_extra = self.local(x, shared_kv=swa_kv, v0=v0, v_aug=v_aug, token_ids=token_ids, exec_mode=exec_mode)
         mix = self.mix_logit.sigmoid()
         return mix * full + (1 - mix) * local, aux + local_aux, {
             **extra, "full_kv": extra["kv"], "swa_kv": local_extra["kv"]}
@@ -849,6 +1009,8 @@ class TPAMixer(nn.Module):
         if v_aug is not None:
             v = v + _value_like(v_aug, v)
         t, s = q.shape[-2], k.shape[-2]
+        if t > s:
+            raise ValueError("Query length cannot exceed key/value length")
         with torch.autocast(device_type=x.device.type, enabled=False):
             scores = q.float() @ k.float().transpose(-1, -2) / math.sqrt(self.head_dim)
             if self.pe_type == "alibi":

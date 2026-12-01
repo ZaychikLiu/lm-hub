@@ -56,10 +56,16 @@ class HymbaMixer(nn.Module):
     def set_step(self, step: int) -> None:
         self.attention.set_step(step)
 
-    def forward(self, x, *, shared_kv=None, v0=None, v_aug=None, token_ids=None, exec_mode=None):
+    def forward(self, x, *, shared_kv=None, v0=None, v_aug=None, token_ids=None, exec_mode=None, initial_state=None):
+        if initial_state is not None:
+            raise NotImplementedError("HymbaMixer does not support initial_state continuation")
         count = 0 if self.meta_tokens is None else self.meta_tokens.shape[0]
         prefix = x[:, :0] if self.meta_tokens is None else self.meta_tokens.to(x.dtype).unsqueeze(0).expand(x.shape[0], -1, -1)
         extended = torch.cat((prefix, x), dim=1)
+        if shared_kv is not None:
+            k_cached = shared_kv[0] if isinstance(shared_kv, (tuple, list)) else None
+            if k_cached is not None and k_cached.shape[-2] != extended.shape[1]:
+                raise NotImplementedError("HymbaMixer does not support t != s incremental decode")
         def extend_value(value):
             if value is None:
                 return None

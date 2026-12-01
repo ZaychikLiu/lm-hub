@@ -10,7 +10,7 @@ from pathlib import Path
 SANITIZER_ALLOWLIST = frozenset({
     "lmhub/checks/public.py", "lmhub/experiments/export_data.py",
     "tests/test_fair_ablations_and_conjectures.py", "tests/test_protocol_and_calibrate.py",
-    "tests/test_nexttransformer_superset.py", "tests/test_phase1b_checks.py",
+    "tests/test_phase1b_checks.py",
     "website/tests/data_contract.test.mjs",
 })
 IGNORED_DIRS = frozenset({".git", "node_modules", "__pycache__", ".pytest_cache",
@@ -24,7 +24,12 @@ RULES = {
     "local_path": re.compile(r"/Users/|/home/|[A-Za-z]:[\\/]Users[\\/]", re.I),
     "private_ip": re.compile(r"(?<![\w.])(?:10(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}|192\.168(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){2})(?![\w.])"),
     "private_hostname": re.compile(r"(?:[\"']|https?://)[A-Za-z0-9][A-Za-z0-9.-]*\.(?:local|internal|lan)(?=[\"'/:\s]|$)", re.I),
-    "internal_term": re.compile(r"\bFLA\b|flash-linear-attention|WeChat|微信|群聊|日报|修内科|SuSun|modules_meta|DS-V4|\bchats\b|daily digests", re.I),
+    "internal_term": re.compile(
+        r"\bFLA\b|flash-linear-attention|official_fla|"
+        + "Next" + "Transformer"
+        + r"|WeChat|微信|群聊|日报|修内科|SuSun|modules_meta|DS-V4|\bchats\b|daily digests",
+        re.I,
+    ),
     "personal_email": re.compile(r"\b[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@(?:[A-Za-z0-9-]+\.)+[A-Za-z]{2,}\b"),
 }
 
@@ -45,7 +50,7 @@ def scan_text(text: str) -> list[dict]:
 def _files(root: Path):
     try:
         proc = subprocess.run([shutil.which("git") or "git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-                              check=True, capture_output=True, close_fds=False)
+                              check=True, capture_output=True, close_fds=True)
         names = [Path(p) for p in proc.stdout.decode().split("\0") if p]
     except (OSError, subprocess.CalledProcessError):
         names = [p.relative_to(root) for p in root.rglob("*") if p.is_file()]

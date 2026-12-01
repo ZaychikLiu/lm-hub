@@ -9,6 +9,25 @@ import math
 from numbers import Integral
 
 
+def _build_byte_level_decoder() -> dict[str, int]:
+    bs = (
+        list(range(ord("!"), ord("~") + 1))
+        + list(range(ord("¡"), ord("¬") + 1))
+        + list(range(ord("®"), ord("ÿ") + 1))
+    )
+    cs = bs[:]
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return {chr(c): b for b, c in zip(bs, cs)}
+
+
+_BYTE_LEVEL_DECODER: dict[str, int] = _build_byte_level_decoder()
+
+
 class ByteTokenizer:
     """UTF-8 bytes 0..255, followed by BOS=256, EOS=257 and PAD=258.
 
@@ -22,7 +41,7 @@ class ByteTokenizer:
     bos_token, eos_token, pad_token = "<bos>", "<eos>", "<pad>"
 
     def __init__(self, vocab_size: int = 259):
-        if vocab_size != 259:
+        if isinstance(vocab_size, bool) or vocab_size != 259:
             raise ValueError("ByteTokenizer has exactly 259 tokens; set model vocab_size accordingly")
         self.vocab_size = vocab_size
 
@@ -41,12 +60,14 @@ class ByteTokenizer:
         return ([self.bos_id] if add_bos else []) + ids + ([self.eos_id] if add_eos else [])
 
     def _validate(self, token: int) -> int:
-        if not isinstance(token, Integral) or not 0 <= token < self.vocab_size:
+        if isinstance(token, bool) or not isinstance(token, Integral) or not 0 <= token < self.vocab_size:
             raise ValueError(f"Invalid byte token ID: {token!r}")
         return int(token)
 
     def bytes_per_token(self, token_ids):
         """Exact source-byte lengths: integer for one ID, list for an iterable."""
+        if isinstance(token_ids, bool):
+            raise ValueError(f"Invalid byte token ID: {token_ids!r}")
         if isinstance(token_ids, Integral):
             return int(self._validate(token_ids) < 256)
         return [int(self._validate(t) < 256) for t in token_ids]
@@ -72,26 +93,67 @@ class _TiktokenTokenizer:
         self.eos_id = self.eos_token_id = encoding.eot_token
         self.bos_id = self.bos_token_id = None
         self.pad_id = self.pad_token_id = None
+        self._special_ids = frozenset(int(v) for v in encoding._special_tokens.values())
+        self._valid_ids = frozenset(int(v) for v in encoding._mergeable_ranks.values()) | self._special_ids
         # Hash the actual mapping, not a mutable model alias or package version.
         mapping = sorted((key.hex(), value) for key, value in encoding._mergeable_ranks.items())
         canonical = json.dumps([mapping, encoding._special_tokens, encoding._pat_str], sort_keys=True)
         self.sha256_fingerprint = hashlib.sha256(canonical.encode()).hexdigest()
         self.fingerprint = self.sha256_fingerprint
 
-    def encode(self, text, *, add_bos=False, add_eos=False):
+    def _validate(self, token: int) -> int:
+        if isinstance(token, bool) or not isinstance(token, Integral):
+            raise ValueError(f"Invalid tiktoken token ID: {token!r}")
+        tid = int(token)
+        if tid not in self._valid_ids:
+            raise ValueError(f"Invalid tiktoken token ID: {token!r}")
+        return tid
+
+    def encode(self, text: str, *, add_bos: bool = False, add_eos: bool = False) -> list[int]:
+        if not isinstance(text, str):
+            raise TypeError("encode expects str")
         if add_bos:
             raise ValueError("This tiktoken encoding has no BOS token")
         ids = self.encoding.encode_ordinary(text)
         return ids + ([self.eos_id] if add_eos else [])
 
-    def decode(self, ids, **kwargs):
-        return self.encoding.decode(ids, **kwargs)
+    def decode(self, ids, errors: str = "replace", *, skip_special_tokens: bool = False) -> str:
+        token_list = [self._validate(t) for t in ids]
+        if skip_special_tokens:
+            token_list = [t for t in token_list if t not in self._special_ids]
+        if errors == "replace":
+            return self.encoding.decode(token_list)
+        return self.encoding.decode(token_list, errors=errors)
 
     def bytes_per_token(self, token_ids):
-        special = set(self.encoding._special_tokens.values())
+        if isinstance(token_ids, bool):
+            raise ValueError(f"Invalid tiktoken token ID: {token_ids!r}")
         def length(token):
-            return 0 if token in special else len(self.encoding.decode_single_token_bytes(int(token)))
+            tid = self._validate(token)
+            return 0 if tid in self._special_ids else len(self.encoding.decode_single_token_bytes(tid))
         return length(token_ids) if isinstance(token_ids, Integral) else [length(t) for t in token_ids]
+
+
+def _detect_hf_byte_level(tokenizer) -> bool:
+    if hasattr(tokenizer, "byte_decoder") and isinstance(getattr(tokenizer, "byte_decoder", None), Mapping):
+        return True
+    backend = getattr(tokenizer, "backend_tokenizer", None)
+    if backend is not None:
+        decoder = getattr(backend, "decoder", None)
+        if decoder is not None and "ByteLevel" in type(decoder).__name__:
+            return True
+        if callable(getattr(backend, "to_str", None)):
+            try:
+                spec = json.loads(backend.to_str())
+                dec_spec = spec.get("decoder") or {}
+                if dec_spec.get("type") == "ByteLevel":
+                    return True
+                for sub in dec_spec.get("decoders", ()) or ():
+                    if isinstance(sub, Mapping) and sub.get("type") == "ByteLevel":
+                        return True
+            except (TypeError, ValueError):
+                pass
+    return False
 
 
 class _HFTokenizerWrapper:
@@ -100,10 +162,6 @@ class _HFTokenizerWrapper:
     def __init__(self, tokenizer):
         self.tokenizer = tokenizer
         vocab = tokenizer.get_vocab() if hasattr(tokenizer, "get_vocab") else None
-        raw_vocab_size = getattr(tokenizer, "vocab_size", None)
-        if raw_vocab_size is None and isinstance(vocab, Mapping):
-            raw_vocab_size = len(vocab)
-        self.vocab_size = int(raw_vocab_size or 0)
         self.bos_id = self.bos_token_id = getattr(tokenizer, "bos_token_id", None)
         self.eos_id = self.eos_token_id = getattr(tokenizer, "eos_token_id", None)
         self.pad_id = self.pad_token_id = getattr(tokenizer, "pad_token_id", None)
@@ -112,6 +170,26 @@ class _HFTokenizerWrapper:
             if sid is not None:
                 special_ids.add(int(sid))
         self._special_ids = frozenset(int(x) for x in special_ids)
+
+        sizes: list[int] = []
+        raw_vocab_size = getattr(tokenizer, "vocab_size", None)
+        if not isinstance(raw_vocab_size, bool) and isinstance(raw_vocab_size, Integral) and raw_vocab_size >= 0:
+            sizes.append(int(raw_vocab_size))
+        try:
+            tok_len = len(tokenizer)
+            if not isinstance(tok_len, bool) and isinstance(tok_len, Integral) and tok_len >= 0:
+                sizes.append(int(tok_len))
+        except TypeError:
+            pass
+        if isinstance(vocab, Mapping):
+            sizes.append(len(vocab))
+            int_ids = [int(v) for v in vocab.values() if not isinstance(v, bool) and isinstance(v, Integral) and v >= 0]
+            if int_ids:
+                sizes.append(max(int_ids) + 1)
+        if self._special_ids:
+            sizes.append(max(self._special_ids) + 1)
+        self.vocab_size = max(sizes, default=0)
+        self._is_byte_level = _detect_hf_byte_level(tokenizer)
 
         backend = getattr(tokenizer, "backend_tokenizer", None)
         if backend is not None and callable(getattr(backend, "to_str", None)):
@@ -150,6 +228,14 @@ class _HFTokenizerWrapper:
     def __call__(self, *args, **kwargs):
         return self.tokenizer(*args, **kwargs)
 
+    def _validate(self, token: int) -> int:
+        if isinstance(token, bool) or not isinstance(token, Integral) or token < 0:
+            raise ValueError(f"Invalid token ID: {token!r}")
+        tid = int(token)
+        if self.vocab_size > 0 and tid >= self.vocab_size:
+            raise ValueError(f"Invalid token ID: {token!r}")
+        return tid
+
     def encode(
         self,
         text: str,
@@ -161,8 +247,12 @@ class _HFTokenizerWrapper:
         if not isinstance(text, str):
             raise TypeError("encode expects str")
         try:
+            params = inspect.signature(self.tokenizer.encode).parameters
+        except (TypeError, ValueError):
+            params = None
+        if params is None or "add_special_tokens" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
             ids = self.tokenizer.encode(text, add_special_tokens=add_special_tokens)
-        except TypeError:
+        else:
             ids = self.tokenizer.encode(text)
         out = [int(t) for t in ids]
         if add_bos:
@@ -176,18 +266,38 @@ class _HFTokenizerWrapper:
         return out
 
     def decode(self, ids, **kwargs) -> str:
-        token_list = [int(t) for t in ids]
+        token_list = [self._validate(t) for t in ids]
+        if not kwargs:
+            return self.tokenizer.decode(token_list)
+        try:
+            params = inspect.signature(self.tokenizer.decode).parameters
+        except (TypeError, ValueError):
+            params = None
+        if params is not None:
+            accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if not accepts_var_kw and "skip_special_tokens" in kwargs and "skip_special_tokens" not in params:
+                call_kwargs = dict(kwargs)
+                skip = bool(call_kwargs.pop("skip_special_tokens"))
+                if skip:
+                    token_list = [t for t in token_list if t not in self._special_ids]
+                return self.tokenizer.decode(token_list, **call_kwargs)
+            return self.tokenizer.decode(token_list, **kwargs)
         try:
             return self.tokenizer.decode(token_list, **kwargs)
-        except TypeError:
-            return self.tokenizer.decode(token_list)
+        except TypeError as exc:
+            if "skip_special_tokens" in kwargs and "skip_special_tokens" in str(exc):
+                call_kwargs = dict(kwargs)
+                skip = bool(call_kwargs.pop("skip_special_tokens"))
+                if skip:
+                    token_list = [t for t in token_list if t not in self._special_ids]
+                return self.tokenizer.decode(token_list, **call_kwargs)
+            raise
 
     def _single_token_bytes(self, token: int) -> int:
-        if isinstance(token, bool) or not isinstance(token, Integral) or token < 0:
-            raise ValueError(f"Invalid token ID: {token!r}")
-        tid = int(token)
+        tid = self._validate(token)
         if tid in self._special_ids:
             return 0
+        tok_str = None
         if hasattr(self.tokenizer, "convert_ids_to_tokens"):
             tok_str = self.tokenizer.convert_ids_to_tokens(tid)
             if isinstance(tok_str, str) and len(tok_str) == 6 and tok_str.startswith("<0x") and tok_str.endswith(">"):
@@ -196,10 +306,21 @@ class _HFTokenizerWrapper:
                     return 1
                 except ValueError:
                     pass
+            if (
+                self._is_byte_level
+                and isinstance(tok_str, str)
+                and tok_str
+                and all(ch in _BYTE_LEVEL_DECODER for ch in tok_str)
+            ):
+                return len(tok_str)
         try:
-            text = self.tokenizer.decode([tid], skip_special_tokens=True)
-        except TypeError:
-            text = self.tokenizer.decode([tid])
+            text = self.decode([tid], skip_special_tokens=True)
+        except UnicodeDecodeError:
+            if isinstance(tok_str, str) and tok_str and all(ch in _BYTE_LEVEL_DECODER for ch in tok_str):
+                return len(tok_str)
+            return 0
+        if "\ufffd" in text and isinstance(tok_str, str) and tok_str and all(ch in _BYTE_LEVEL_DECODER for ch in tok_str):
+            return len(tok_str)
         return len(text.encode("utf-8"))
 
     def bytes_per_token(self, token_ids):

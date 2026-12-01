@@ -13,8 +13,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 RUN groupadd --gid 65532 lmhub && \
     useradd --uid 65532 --gid 65532 --no-create-home --shell /usr/sbin/nologin lmhub && \
-    mkdir -p /opt/lmhub /workspace && \
-    chown 65532:65532 /workspace
+    mkdir -p /opt/lmhub /workspace /workspace/plugin && \
+    chown -R 65532:65532 /workspace
 
 WORKDIR /opt/lmhub
 COPY pyproject.toml README.md /opt/lmhub/
@@ -23,7 +23,8 @@ COPY configs /opt/lmhub/configs
 
 RUN python -m pip install --no-cache-dir --upgrade pip && \
     python -m pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu "torch>=2.5.0" && \
-    python -m pip install --no-cache-dir -e .
+    python -m pip install --no-cache-dir . && \
+    chmod -R a+rX /opt/lmhub
 
 FROM base AS worker
 USER 65532:65532

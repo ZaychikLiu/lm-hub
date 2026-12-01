@@ -1,4 +1,5 @@
-import type { ConfigSummary, IsoFlopRow, PresetRecord } from './types';
+import type { ConfigSummary, IsoFlopRow, Mds6AxisKey, PresetRecord } from './types';
+import { extractMds6Scores, MDS6_AXES } from './tracks.ts';
 export const MAX_COMPARE = 3;
 export const RADAR_CONTEXT_TOKENS = 2048;
 export function addComparePreset(names: string[], name: string): string[] {
@@ -12,6 +13,23 @@ export const radarAxes = [
   { key: 'params_active', en: 'Active params ↓', zh: '活跃参数 ↓', lower: true },
   { key: 'kv_or_state_bytes_per_token', en: 'State/token ↓', zh: '每词元状态 ↓', lower: true },
 ] as const;
+
+export const mds6RadarAxes: ReadonlyArray<{ key: Mds6AxisKey; en: string; zh: string }> = MDS6_AXES.map((a) => ({
+  key: a.key,
+  en: `${a.en} ↑`,
+  zh: `${a.zh} ↑`,
+}));
+
+/** Extract normalized [0, 1] MDS-6 scores across the 6 diagnostic axes; missing axes stay null. */
+export function normalizeMds6Radar(row: Pick<IsoFlopRow, 'mds6'>): Array<number | null> {
+  const parsed = extractMds6Scores(row.mds6);
+  if (!parsed) return mds6RadarAxes.map(() => null);
+  return mds6RadarAxes.map(({ key }) => {
+    const val = parsed.axes[key];
+    if (val === null || !Number.isFinite(val)) return null;
+    return Math.max(0, Math.min(1, val));
+  });
+}
 export function amortizedStateBytes(row: Pick<IsoFlopRow, 'kv_or_state_bytes_per_token' | 'fixed_state_bytes'>): number {
   return row.kv_or_state_bytes_per_token + row.fixed_state_bytes / RADAR_CONTEXT_TOKENS;
 }

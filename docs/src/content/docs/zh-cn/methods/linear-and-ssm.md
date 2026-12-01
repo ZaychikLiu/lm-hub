@@ -1,6 +1,6 @@
 ---
 title: 线性注意力与状态空间
-description: 线性注意力与状态空间 reference mechanisms, interfaces, and evidence boundaries.
+description: 线性注意力与状态空间的参考机制、接口设计与证据边界。
 ---
 
 这些方法用递归状态保存上下文。`lmhub/models/mixers/linear.py` 提供显式参考递推。选择论文名称不会加载论文检查点、训练配方或优化内核。[比较线性系列](https://zaychikliu.github.io/lm-hub/#ablations?suite=linear_families_isoflop)。

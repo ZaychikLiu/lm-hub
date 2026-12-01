@@ -47,14 +47,28 @@ def test_external_metadata_is_manifest_only(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("uploaded", [False, True])
-def test_multistep_signed_receipt_exact_settlement(uploaded):
-    c = GymController(total_flops=10**14, secret_key="test-receipt-key")
+def test_multistep_signed_receipt_exact_settlement(uploaded, monkeypatch):
+    monkeypatch.delenv("LMHUB_ALLOW_UNISOLATED", raising=False)
+    args = {"config": SMALL, "steps": 3}
+    if uploaded:
+        args.update(files=plugin_files(), preset="gym_fixture")
+        fail_closed = GymController(
+            total_flops=10**14,
+            secret_key="test-receipt-key",
+            sandbox=ExecutionSandbox("subprocess_rlimit"),
+            allow_unisolated=False,
+        )
+        try:
+            with pytest.raises(RuntimeError, match="isolated_sandbox_required"):
+                fail_closed.call("submit_candidate_run", dict(args))
+            assert fail_closed.call("get_budget")["used_runs"] == 0
+        finally:
+            fail_closed.close()
+
+    c = GymController(total_flops=10**14, secret_key="test-receipt-key", allow_unisolated=uploaded)
     before_modules = set(sys.modules)
     try:
-        args = {"config": SMALL, "steps": 3}
-        if uploaded:
-            args.update(files=plugin_files(), preset="gym_fixture")
-        result = c.call("submit_candidate_run", args)
+        result = c.call("submit_candidate_run", dict(args))
         assert result["status"] == "completed", result
         evidence = result["evidence"]
         assert c.call("verify_evidence", {"signed_bundle": evidence})["valid"]

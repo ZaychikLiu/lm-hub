@@ -51,11 +51,17 @@ def analyze_roofline(
     """Estimate prefill/decode FLOPs, traffic and latency on one accelerator.
 
     ``params_active_b`` remains the default compute-active parameter count.
-    Unique active weights control traffic; repeated applications control FLOPs.
-    Expert traffic assumes independent uniform routing across batch and passes.
+    Unique active weights control the L2 residency check (`unique_weights <= l2_cache_mb * 1e6`).
+    When resident in L2, loop-shared weights are read from HBM once (using the
+    multi-pass ``expert_union`` over ``batch_size * loop_repeats``); otherwise,
+    weights stream from HBM per pass using the per-pass ``expert_union`` over
+    ``batch_size`` scaled by the effective pass count (``loop_repeats`` for full
+    looping, or lower-half-only repeats for ``yoco_u``).
+    Decimal units (1e9 bytes/GB, 1e12 ops/TFLOP, 1e6 bytes/MB) are used throughout.
     Prefill uses causal attention and no quadratic attention-matrix HBM writes
     (FlashAttention assumption). Decode reads KV once and reads/writes FP32
-    recurrent state. Quantization/dequantization and launch overhead are omitted.
+    recurrent state (2x bytes), plus ``4 * executed_layers * d_model * weight_bytes``
+    activation IO per token. Quantization/dequantization and launch overhead are omitted.
     """
     for name, value in (("params_active_b", params_active_b),
                         ("params_total_b", params_total_b),
@@ -99,7 +105,12 @@ def analyze_roofline(
         full = n_layers // profile.hybrid_global_every
         linear, window = ((0, n_layers - full) if count_arch == "hybrid_5_1_swa_full"
                           else (n_layers - full, 0))
-    full, linear, window = (v * loop_repeats for v in (full, linear, window))
+    if arch == "yoco_u":
+        # YOCO-U loops only the lower recurrent half; the upper cross-attention half runs once.
+        linear *= loop_repeats
+    else:
+        full, linear, window = (v * loop_repeats for v in (full, linear, window))
+    executed_layers = full + linear + window
     s, b, h, d = seq_len, batch_size, n_heads, head_dim
     w = min(s, profile.window_size)
     # Sum min(position, window) over positions 1..S.
@@ -109,18 +120,28 @@ def analyze_roofline(
     prefill_linear = 8 * b * linear * h * d * d * s
     dense_prefill = 2 * compute * 1e9 * b * s
     prefill_flops = dense_prefill + prefill_attn + prefill_linear
-    # Absorbed MLA decode scores and values operate in the latent dimension.
-    decode_dim = kv_lora_rank + rope_head_dim if arch in {"mla", "hybrid_3_1_kda_mla", "Hybrid KDA+MLA Looped-MoE"} else d
+    # Absorbed MLA QK uses (kv_lora_rank + rope_head_dim) and PV uses kv_lora_rank only:
+    # 2 * (R + D_r) + 2 * R = 4 * (R + 0.5 * D_r).
+    decode_dim = kv_lora_rank + 0.5 * rope_head_dim if arch in {"mla", "hybrid_3_1_kda_mla", "Hybrid KDA+MLA Looped-MoE"} else d
     decode_flops = (2 * compute * 1e9 * b
                     + 4 * b * h * decode_dim * (full * s + window * w)
                     + 8 * b * linear * h * d * d)
     expert_union = num_experts * (1 - (1 - top_k / num_experts) ** (batch_size * loop_repeats))
-    touched = unique * (1 - expert_fraction) + params_total_b * expert_fraction * expert_union / num_experts
-    touched = max(params_active_b, touched)
+    per_pass_expert_union = num_experts * (1 - (1 - top_k / num_experts) ** batch_size)
+    if expert_fraction > 0:
+        shared = params_total_b * (1.0 - expert_fraction)
+        routed_total = params_total_b * expert_fraction
+        touched = min(params_total_b, max(unique, shared + routed_total * expert_union / num_experts))
+        per_pass_touched = min(params_total_b, max(unique, shared + routed_total * per_pass_expert_union / num_experts))
+    else:
+        touched = unique
+        per_pass_touched = unique
     unique_weights = touched * 1e9 * weight_bytes
+    per_pass_weights = per_pass_touched * 1e9 * weight_bytes
     l2_resident = unique_weights <= hw.l2_cache_mb * 1e6
-    # Resident weights are fetched once; larger working sets are reread per pass.
-    weights = unique_weights if l2_resident else unique_weights * loop_repeats
+    pass_multiplier = executed_layers / n_layers
+    # L2-resident weights are fetched once; larger working sets stream per executed pass.
+    weights = unique_weights if l2_resident else per_pass_weights * pass_multiplier
     state_traffic = 2 * cache["recurrent_state_bytes"]
     kv_traffic = cache["kv_bytes"]
     kv_l2_resident = (arch in {"yoco", "yoco_u"} and hw.l2_cache_mb > 0
@@ -131,13 +152,13 @@ def analyze_roofline(
         kv_traffic *= full / cache_copies
     # New-token writes are counted separately from the cached prefix read.
     cache_write = compute_cache_bytes(profile, 1, b)["kv_bytes"]
-    decode_activation_io = 4 * b * n_layers * profile.d_model * weight_bytes * loop_repeats
+    decode_activation_io = 4 * b * executed_layers * profile.d_model * weight_bytes
     decode_traffic = weights + kv_traffic + cache_write + state_traffic + decode_activation_io
     # Linear chunkwise states stay on-chip; final state and residual IO counted.
-    activation_io = 4 * b * s * n_layers * profile.d_model * weight_bytes * loop_repeats
+    activation_io = 4 * b * s * executed_layers * profile.d_model * weight_bytes
     prefill_traffic = weights + cache["total_bytes"] + activation_io
     efficiency = ((_FULL_EFFICIENCY * (full + window)
-                   + _LINEAR_EFFICIENCY * linear) / (n_layers * loop_repeats))
+                   + _LINEAR_EFFICIENCY * linear) / executed_layers)
     peak = peaks[precision] * efficiency * 1e12
     bw = hw.hbm_bw_tb_s * 1e12
     sfu_tflops = getattr(hw, "sfu_tflops", None)
@@ -216,6 +237,8 @@ def analyze_roofline(
             "fa4_emulated_exp": bool(fa4_emulated_exp),
             "window_size": profile.window_size,
             "latencies_are_estimates": True,
+            "l2_residency": "unique_weights <= hw.l2_cache_mb * 1e6 caches loop weights; otherwise per-pass weights stream per executed pass",
+            "byte_accounting": "Decimal bytes: weights + KV reads/writes + 2x FP32 recurrent state + 4*executed_layers*d_model*weight_bytes activation IO/token",
             "prefill": "causal FlashAttention; linear chunkwise state retained on chip",
         },
     }
@@ -318,7 +341,12 @@ def analyze_lm_config_systems(config, hardware_id="h100_sxm", *, batch_size=1,
     embeddings = config.vocab_size * d * (1 if config.tie_embeddings else 2)
     total = embeddings + config.n_layers * total_layer
     active = embeddings + config.n_layers * active_layer
-    compute = embeddings + config.n_layers * active_layer * repeats
+    compute_layers = (
+        (config.n_layers // 2) * repeats + (config.n_layers - config.n_layers // 2)
+        if config.loop_mode == "yoco_u"
+        else config.n_layers * repeats
+    )
+    compute = embeddings + compute_layers * active_layer
     result = analyze_roofline(
         hardware_id, arch, active / 1e9, total / 1e9, config.n_layers,
         h, k, hd, length, batch_size=batch_size, precision=precision,

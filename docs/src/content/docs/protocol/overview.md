@@ -19,5 +19,5 @@ LMConfig / Plugin ─▶ FakeTensor Cost Audit ─▶ Preflight Calibration (≤
 4. **Preflight & Cumulative Tolerances**:
    - Main IsoFLOP admission: **`1.0%`** preflight FLOPs error, **`2.0%`** cumulative amortized error across executed updates.
    - Single-axis Ablation suites: **`1.5%`** preflight, **`2.0%`** cumulative tolerance.
-5. **No Single-Metric Wins**: Validation loss / BPB is always paired with associative recall (`MQAR`), induction accuracy (`Induction`), parameter counts (`Total`, `Active`, `Effective`), and KV/recurrent-state bytes (`FP32` recurrent state, `BF16`/`FP16` KV cache).
-6. **Honest Tier Separation**: Deterministic CPU mechanism runs are explicitly stamped **`T0 Micro-CPU`** and are never conflated with formal cluster-scale pretraining or `T3` `10²⁰`-FLOPs scaling plans.
+5. **No Single-Metric Wins (`MDS-6` + `FairnessLedger`)**: Validation loss / BPB is paired with associative recall (`MQAR`), induction accuracy (`Induction`), parameter counts (`Total`, `Active`, `Effective`), KV/recurrent-state bytes (`FP32` recurrent state, `BF16`/`FP16` KV cache), 6-axis `MDS-6` diagnostics (`lmhub-diag-v1`), and `FairnessLedger` (`lmhub-fairness-ledger-v1`) anti-circularity, noise-floor, and HPO gating under `T0-v2`.
+6. **Honest Tier Separation**: Deterministic CPU mechanism runs are explicitly stamped **`T0 Micro-CPU`** / **`T0-v2`** and are never conflated with formal cluster-scale pretraining or `T3` `10²⁰`-FLOPs scaling plans.

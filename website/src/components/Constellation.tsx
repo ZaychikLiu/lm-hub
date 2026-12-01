@@ -5,6 +5,7 @@ import type { IsoFlopRow, Lang, PresetRecord, Theme } from '../lib/types';
 import { familyLabel, t } from '../lib/i18n';
 import { toneForFamily } from '../lib/palette';
 import { fmtNum, fmtPct, fmtSigned, placeScatterLabels } from '../lib/math';
+import { inferRunFamily } from '../lib/tracks';
 
 interface ConstellationProps {
   runs: IsoFlopRow[];
@@ -71,8 +72,7 @@ export const Constellation: React.FC<ConstellationProps> = ({
     : pad.t + (h - pad.t - pad.b) * 0.5;
 
   const points = valid.map((r) => {
-    const meta = presets.get(r.preset);
-    const family = meta?.family ?? 'others';
+    const family = inferRunFamily(r, presets);
     const yVal = yMode === 'tokens_per_sec' ? r.tokens_per_sec : r.mqar_acc;
     const px = mapX(r.val_bpb);
     const py = mapY(yVal);

@@ -272,6 +272,9 @@ export interface ComposerEstimate {
   paramsTotal: number;
   paramsActive: number;
   paramsDenseEquiv: number;
+  nonTernaryParams: number;
+  hiddenMatrixParams: number;
+  weightBytes: number;
   effectiveDepth: number;
   flopsPerToken: number;
   kvOrStateBytesPerToken: number;
@@ -440,6 +443,8 @@ export function estimateArchitectureCost(
   let paramsTotal = embeddingParams + memParams + modelExtras;
   let paramsActive = paramsTotal;
   let paramsDenseEquiv = paramsTotal;
+  let nonTernaryParams = embeddingParams + memParams + modelExtras;
+  let nonTernaryExecuted = embeddingParams + memParams + modelExtras;
   let executedParams = 0;
   let executedFfnParams = 0;
   let kernelFlops = 0;
@@ -486,9 +491,13 @@ export function estimateArchitectureCost(
     const valueEmbed = cfg.use_value_embed && (cfg.value_embed_pattern !== 'ends' || atEnd) && !linear ? vocab * Hkv * hd : 0;
     const layerScalar = cfg.use_layer_scalar ? 1 : 0;
     const common = projections + normParams + residualParams + valueEmbed + layerScalar;
+    const layerNonTernary = normParams + valueEmbed + layerScalar + (isMoe ? routerTotal : 0);
+    const layerNonTernaryExec = normParams + valueEmbed + layerScalar + (isMoe ? router : 0);
     paramsTotal += common + ffnTotal;
     paramsActive += common + ffnActive;
     paramsDenseEquiv += count * (common + ffnActive);
+    nonTernaryParams += layerNonTernary;
+    nonTernaryExecuted += count * layerNonTernaryExec;
     executedParams += count * (common + ffnExecuted);
     executedFfnParams += count * ffnExecuted;
     const sparseEffLen = kind === 'chunk_attn' ? Math.min(S, Math.max(64, chunk * 4)) : Math.min(S, Math.max(64, Math.round(S * 0.25)));
@@ -520,12 +529,17 @@ export function estimateArchitectureCost(
   const ffnFlops = 6 * executedFfnParams;
   const projFlops = 6 * (executedParams - executedFfnParams);
   const flopsPerToken = embedFlops + projFlops + ffnFlops + kernelFlops;
-  // Weight streaming proxy: 0.25 B/param for packed ternary hidden weights, 2 B/param for BF16.
+  // Weight streaming & HBM footprint: 0.25 B/param ONLY for ternary hidden 2D matrices;
+  // embeddings, memory tables, norms, routers, and model extras remain BF16 (2 B/param).
   const hiddenWeightBytes = cfg.bitnet_ternary ? 0.25 : 2;
-  const decodeWeightReadBytes = hiddenWeightBytes * executedParams + 2 * (vocab * d + memParams + modelExtras);
+  const hiddenMatrixParams = Math.max(0, paramsTotal - nonTernaryParams);
+  const weightBytes = hiddenWeightBytes * hiddenMatrixParams + 2 * nonTernaryParams;
+  const hiddenExecuted = Math.max(0, executedParams - (nonTernaryExecuted - (embeddingParams + memParams + modelExtras)));
+  const decodeWeightReadBytes = hiddenWeightBytes * hiddenExecuted + 2 * nonTernaryExecuted;
   const decodeArithmeticIntensity = flopsPerToken / Math.max(1, decodeWeightReadBytes + kvBytesPerToken);
   return {
-    paramsTotal, paramsActive, paramsDenseEquiv, effectiveDepth, flopsPerToken,
+    paramsTotal, paramsActive, paramsDenseEquiv, nonTernaryParams, hiddenMatrixParams, weightBytes,
+    effectiveDepth, flopsPerToken,
     kvOrStateBytesPerToken: kvBytesPerToken, fixedStateBytes,
     decodeWeightReadBytes, decodeArithmeticIntensity,
     attnSharePct: kernelFlops / flopsPerToken,

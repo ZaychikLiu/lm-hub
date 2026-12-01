@@ -1,6 +1,6 @@
 ---
 title: 循环深度与混合专家
-description: 循环深度与混合专家 reference mechanisms, interfaces, and evidence boundaries.
+description: 循环深度与混合专家的参考机制、接口设计与证据边界。
 ---
 
 权重共享减少独立参数，稀疏路由减少算法定义的活跃计算。两者都不能保证实际 FLOPs 或网络流量同比下降。相关实现位于 `lmhub/models/macro/looped.py`、`macro/moe.py` 及 `lmhub/models/lm.py`。[查看循环 MoE 设计](https://zaychikliu.github.io/lm-hub/#ablations?suite=looped_moe_design_space)。

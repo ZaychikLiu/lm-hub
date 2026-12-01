@@ -13,31 +13,49 @@ from lmhub.models.config import LMConfig
 
 _NATIVE_MIXERS = frozenset({"mha", "gqa", "mqa", "mla", "swa"})
 _NATIVE_NORMS = frozenset({"rmsnorm", "layernorm", "zero_centered_rmsnorm"})
-_NATIVE_FFNS = frozenset({"swiglu", "relu2", "geglu", "silu", "gelu", "moe", "latent_moe"})
+_NATIVE_FFNS = frozenset({"swiglu", "relu2", "geglu", "silu", "gelu", "moe"})
+_NATIVE_MOE_EXPERT_FFNS = frozenset({"swiglu", "relu2"})
 _NATIVE_RESIDUALS = frozenset({"prenorm", "postnorm"})
 _NATIVE_PES = frozenset({"rope", "partial_rope", "yarn", "nope"})
 
 
 def validate_megatron_compatibility(config: LMConfig) -> dict[str, Any]:
     """Classify an ``LMConfig`` into native Megatron-Core vs custom-layer-spec axes."""
+    config.validate()
     custom_hooks: list[str] = []
     notes: list[str] = []
 
+    resolved_mixers = config.resolved_layer_mixers()
+    resolved_pes = config.resolved_layer_pes()
     if config.mixer not in _NATIVE_MIXERS:
         custom_hooks.append(f"mixer:{config.mixer}")
         notes.append(f"Mixer {config.mixer!r} requires a custom TransformerLayerSpec SelfAttention/Recurrent module.")
-    if config.resolved_layer_mixers() and len(set(config.resolved_layer_mixers())) > 1:
+    for mixer in sorted(set(resolved_mixers)):
+        if mixer not in _NATIVE_MIXERS and f"mixer:{mixer}" not in custom_hooks:
+            custom_hooks.append(f"mixer:{mixer}")
+            notes.append(f"Layer mixer {mixer!r} requires a custom TransformerLayerSpec module.")
+    if len(set(resolved_mixers)) > 1 or len(set(resolved_pes)) > 1:
         custom_hooks.append("hybrid_layer_schedule")
-        notes.append("Heterogeneous layer_mixers schedule requires per-layer TransformerLayerSpec routing.")
+        notes.append("Heterogeneous layer mixer/PE schedule requires per-layer TransformerLayerSpec routing.")
     if config.norm not in _NATIVE_NORMS:
         custom_hooks.append(f"norm:{config.norm}")
     if config.ffn not in _NATIVE_FFNS:
         custom_hooks.append(f"ffn:{config.ffn}")
+    elif config.ffn == "moe":
+        if config.moe_expert_ffn not in _NATIVE_MOE_EXPERT_FFNS:
+            custom_hooks.append(f"moe_expert_ffn:{config.moe_expert_ffn}")
+        if config.moe_balance not in ("aux_loss", "aux_free"):
+            custom_hooks.append(f"moe_balance:{config.moe_balance}")
+        if config.moe_shared_pool:
+            custom_hooks.append("moe_shared_pool")
+        if config.moe_shared_gate:
+            custom_hooks.append("moe_shared_gate")
     if config.residual not in _NATIVE_RESIDUALS:
         custom_hooks.append(f"residual:{config.residual}")
         notes.append(f"Residual topology {config.residual!r} requires custom cross-layer skip hooks.")
-    if config.pe not in _NATIVE_PES:
-        custom_hooks.append(f"pe:{config.pe}")
+    for pe in sorted(set(resolved_pes)):
+        if pe not in _NATIVE_PES and f"pe:{pe}" not in custom_hooks:
+            custom_hooks.append(f"pe:{pe}")
     if config.loop_mode != "none":
         custom_hooks.append(f"loop:{config.loop_mode}")
         notes.append(f"Looped recurrence ({config.loop_mode}, repeats={config.loop_repeats}) needs a looped forward wrapper.")
@@ -45,6 +63,21 @@ def validate_megatron_compatibility(config: LMConfig) -> dict[str, Any]:
         custom_hooks.append(f"memory:{config.memory_aug}")
     if getattr(config, "use_mtp_heads", 0):
         custom_hooks.append(f"mtp:{getattr(config, 'mtp_mode', 'parallel_linear')}")
+    if config.kv_share_mode != "none" or getattr(config, "kv_share_tail_layers", 0) > 0:
+        custom_hooks.append(f"kv_share:{config.kv_share_mode}")
+    if config.kv_equal or config.kv_equal_global_only or config.kv_mirror:
+        custom_hooks.append("kv_tying")
+    for flag in (
+        "key_norm_only", "v_norm", "learnable_sink", "use_xsa", "use_softdelta",
+        "use_diff_attn_v2", "canon_abcd", "talking_heads", "paired_heads",
+        "key_offset", "use_value_embed", "use_smear", "use_backout",
+        "use_sps_stream", "use_cplm_head", "use_hnet_chunk",
+        "weight_sparsity_2_4", "bitnet_ternary",
+    ):
+        if getattr(config, flag, False):
+            custom_hooks.append(flag)
+    if config.output_gate != "none":
+        custom_hooks.append(f"output_gate:{config.output_gate}")
 
     return {
         "schema": "lmhub-megatron-compat-v1",
@@ -77,6 +110,7 @@ def export_megatron_recipe(
     recompute_granularity: str = "selective",
 ) -> dict[str, Any]:
     """Generate a validated Megatron-Core ``TransformerConfig`` and ``pretrain_gpt.py`` CLI recipe."""
+    config.validate()
     tp = _positive_int(tp, "tp")
     pp = _positive_int(pp, "pp")
     ep = _positive_int(ep, "ep")
@@ -87,10 +121,17 @@ def export_megatron_recipe(
     if recompute_granularity not in ("selective", "full", "none"):
         raise ValueError("recompute_granularity must be 'selective', 'full', or 'none'")
 
+    eff_kv_heads = (
+        config.n_heads if config.mixer == "mha"
+        else (1 if config.mixer == "mqa" else config.n_kv_heads)
+    )
     if config.n_heads % tp != 0:
         raise ValueError(f"n_heads ({config.n_heads}) must be divisible by tp ({tp})")
-    if config.n_kv_heads >= tp and config.n_kv_heads % tp != 0:
-        raise ValueError(f"n_kv_heads ({config.n_kv_heads}) must be divisible by tp ({tp})")
+    if config.mixer != "mla":
+        if eff_kv_heads >= tp and eff_kv_heads % tp != 0:
+            raise ValueError(f"n_kv_heads ({eff_kv_heads}) must be divisible by tp ({tp})")
+        if tp > eff_kv_heads and tp % eff_kv_heads != 0:
+            raise ValueError(f"tp ({tp}) must be divisible by n_kv_heads ({eff_kv_heads}) when replicating KV heads")
     if config.n_layers % pp != 0:
         raise ValueError(f"n_layers ({config.n_layers}) must be divisible by pp ({pp})")
     is_moe = config.ffn in ("moe", "latent_moe")
@@ -106,21 +147,29 @@ def export_megatron_recipe(
     global_batch_size = global_batch_tokens // eff_seq
     norm_name = "RMSNorm" if "rms" in config.norm else "LayerNorm"
     pos_type = "none" if config.pe == "nope" else "rope"
-    activation_name = "relu_squared" if config.ffn == "relu2" else ("gegelu" if config.ffn == "geglu" else "swiglu")
+    effective_ffn = config.moe_expert_ffn if is_moe else config.ffn
+    activation_name = (
+        "relu_squared" if effective_ffn == "relu2"
+        else ("gegelu" if effective_ffn == "geglu" else "swiglu")
+    )
+    use_qk_norm = bool(config.qk_norm and not config.key_norm_only and config.mixer != "mla")
 
     transformer_config: dict[str, Any] = {
         "num_layers": config.n_layers,
         "hidden_size": config.d_model,
         "ffn_hidden_size": config.d_ff,
         "num_attention_heads": config.n_heads,
-        "num_query_groups": config.n_kv_heads,
+        "num_query_groups": eff_kv_heads,
         "kv_channels": config.head_dim,
         "seq_length": eff_seq,
         "normalization": norm_name,
         "activation_func": activation_name,
         "add_bias_linear": False,
+        "untie_embeddings_and_output_weights": not config.tie_embeddings,
+        "qk_layernorm": use_qk_norm,
         "position_embedding_type": pos_type,
         "rotary_base": float(config.rope_base),
+        "rotary_percent": float(config.partial_rope_ratio) if config.pe == "partial_rope" else 1.0,
         "bf16": bool(bf16),
         "tensor_model_parallel_size": tp,
         "pipeline_model_parallel_size": pp,
@@ -130,25 +179,45 @@ def export_megatron_recipe(
         "recompute_granularity": None if recompute_granularity == "none" else recompute_granularity,
     }
     if config.mixer == "mla":
+        qk_nope = int(getattr(config, "mla_qk_nope_dim", 0) or config.head_dim)
+        qk_rope = 0 if config.pe == "nope" else int(config.rope_head_dim)
+        v_head = int(getattr(config, "mla_v_head_dim", 0) or config.head_dim)
         transformer_config["multi_latent_attention"] = True
         transformer_config["kv_lora_rank"] = int(config.kv_lora_rank)
         transformer_config["q_lora_rank"] = int(config.q_lora_rank)
+        transformer_config["qk_nope_head_dim"] = qk_nope
+        transformer_config["qk_pos_emb_head_dim"] = qk_rope
+        transformer_config["v_head_dim"] = v_head
     if config.mixer == "swa":
         transformer_config["window_size"] = int(config.window_size)
     if is_moe:
+        moe_ffn_hidden = int(config.moe_expert_dim or config.d_ff)
+        moe_balance_type = "none" if config.moe_balance == "aux_free" else "aux_loss"
         transformer_config["num_moe_experts"] = int(config.moe_num_experts)
         transformer_config["moe_router_topk"] = int(config.moe_top_k)
-        transformer_config["moe_router_load_balancing_type"] = (
-            "none" if config.moe_balance == "aux_free" else "aux_loss"
-        )
-        transformer_config["moe_ffn_hidden_size"] = int(config.moe_expert_dim or config.d_ff)
+        transformer_config["moe_router_load_balancing_type"] = moe_balance_type
+        transformer_config["moe_router_enable_expert_bias"] = config.moe_balance == "aux_free"
+        transformer_config["moe_ffn_hidden_size"] = moe_ffn_hidden
+        if config.moe_num_shared > 0:
+            transformer_config["moe_shared_expert_intermediate_size"] = int(
+                config.moe_num_shared * moe_ffn_hidden
+            )
+        if config.moe_dense_prefix_layers > 0:
+            dense_prefix = min(config.moe_dense_prefix_layers, config.n_layers)
+            transformer_config["moe_layer_freq"] = (
+                [0] * dense_prefix + [1] * (config.n_layers - dense_prefix)
+            )
 
     cli_args: list[str] = [
         f"--num-layers {config.n_layers}",
         f"--hidden-size {config.d_model}",
         f"--ffn-hidden-size {config.d_ff}",
         f"--num-attention-heads {config.n_heads}",
-        f"--group-query-attention --num-query-groups {config.n_kv_heads}" if config.n_kv_heads != config.n_heads else "",
+        (
+            f"--group-query-attention --num-query-groups {eff_kv_heads}"
+            if config.mixer != "mla" and eff_kv_heads != config.n_heads
+            else ""
+        ),
         f"--kv-channels {config.head_dim}",
         f"--seq-length {eff_seq}",
         f"--max-position-embeddings {eff_seq}",
@@ -157,16 +226,39 @@ def export_megatron_recipe(
         "--swiglu" if activation_name == "swiglu" else "",
         "--squared-relu" if activation_name == "relu_squared" else "",
         "--disable-bias-linear",
+        "--untie-embeddings-and-output-weights" if not config.tie_embeddings else "",
+        "--qk-layernorm" if use_qk_norm else "",
         "--use-rotary-position-embeddings" if pos_type == "rope" else "--no-position-embedding",
-        f"--rotary-base {int(config.rope_base)}" if pos_type == "rope" else "",
+        f"--rotary-base {config.rope_base:g}" if pos_type == "rope" else "",
+        f"--rotary-percent {config.partial_rope_ratio:g}" if config.pe == "partial_rope" else "",
         "--bf16" if bf16 else "",
         f"--tensor-model-parallel-size {tp}",
         f"--pipeline-model-parallel-size {pp}",
         f"--expert-model-parallel-size {ep}" if ep > 1 else "",
         f"--context-parallel-size {cp}" if cp > 1 else "",
         "--sequence-parallel" if (sequence_parallel and tp > 1) else "",
-        "--multi-latent-attention" if config.mixer == "mla" else "",
-        f"--num-experts {config.moe_num_experts} --moe-router-topk {config.moe_top_k}" if is_moe else "",
+        f"--recompute-granularity {recompute_granularity}" if recompute_granularity != "none" else "",
+        (
+            f"--multi-latent-attention --kv-lora-rank {config.kv_lora_rank} "
+            f"--q-lora-rank {config.q_lora_rank} "
+            f"--qk-head-dim {transformer_config['qk_nope_head_dim']} "
+            f"--qk-pos-emb-head-dim {transformer_config['qk_pos_emb_head_dim']} "
+            f"--v-head-dim {transformer_config['v_head_dim']}"
+            if config.mixer == "mla"
+            else ""
+        ),
+        (
+            f"--num-experts {config.moe_num_experts} --moe-router-topk {config.moe_top_k} "
+            f"--moe-ffn-hidden-size {transformer_config['moe_ffn_hidden_size']} "
+            f"--moe-router-load-balancing-type {transformer_config['moe_router_load_balancing_type']}"
+            if is_moe
+            else ""
+        ),
+        (
+            f"--moe-shared-expert-intermediate-size {transformer_config['moe_shared_expert_intermediate_size']}"
+            if is_moe and config.moe_num_shared > 0
+            else ""
+        ),
     ]
     cli_args = [flag for flag in cli_args if flag]
 

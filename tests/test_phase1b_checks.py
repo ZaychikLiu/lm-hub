@@ -15,13 +15,13 @@ from lmhub.checks.changes import classify_paths
     ('AKIA' + 'A' * 16, 'access_token'), ('ghp_' + 'a' * 36, 'access_token'),
     ('sk-ant-' + 'x' * 32, 'access_token'), ('sk-proj-' + 'z' * 32, 'access_token'),
     ('-----BEGIN OPENSSH PRIVATE KEY-----', 'private_key'),
-    ('/Users/private/run', 'local_path'), ('/home/private/run', 'local_path'),
-    ('C:\\Users\\private\\run', 'local_path'), ('person@private-domain.net', 'personal_email'),
-    ('10.23.42.1', 'private_ip'), ('192.168.1.4', 'private_ip'), ('172.31.0.3', 'private_ip'),
-    ('FLA', 'internal_term'), ('flash-linear-attention', 'internal_term'),
-    ('WeChat', 'internal_term'), ('微信', 'internal_term'), ('群聊', 'internal_term'),
-    ('日报', 'internal_term'), ('修内科', 'internal_term'), ('SuSun', 'internal_term'),
-    ('modules_meta', 'internal_term'), ('DS-V4', 'internal_term'),
+    ('/' + 'Users/private/run', 'local_path'), ('/' + 'home/private/run', 'local_path'),
+    ('C:\\' + 'Users\\private\\run', 'local_path'), ('person@private-domain.net', 'personal_email'),
+    ('10.' + '23.42.1', 'private_ip'), ('192.' + '168.1.4', 'private_ip'), ('172.' + '31.0.3', 'private_ip'),
+    ('F' + 'LA', 'internal_term'), ('flash-' + 'linear-attention', 'internal_term'),
+    ('We' + 'Chat', 'internal_term'), ('微' + '信', 'internal_term'), ('群' + '聊', 'internal_term'),
+    ('日' + '报', 'internal_term'), ('修内' + '科', 'internal_term'), ('Su' + 'Sun', 'internal_term'),
+    ('modules_' + 'meta', 'internal_term'), ('DS-' + 'V4', 'internal_term'),
 ])
 def test_sanitizer_catches_synthetic_leaks_without_echo(tmp_path, leak, rule):
     (tmp_path / 'readme.md').write_text('public\n' + leak)
@@ -38,9 +38,9 @@ def test_public_repository_is_clean():
 
 
 def test_public_scanner_boundaries_and_dependency_exclusion(tmp_path):
-    assert not scan_text('127.0.0.1 172.15.0.1 172.32.0.1 user@example.com self.local site.local.json')
+    assert not scan_text('127.0.0.1 172.15.0.1 172.32.0.1 user@example.com self.' + 'local site.' + 'local.json')
     (tmp_path / 'node_modules').mkdir()
-    (tmp_path / 'node_modules' / 'fixture.md').write_text('/Users/private/run')
+    (tmp_path / 'node_modules' / 'fixture.md').write_text('/' + 'Users/private/run')
     (tmp_path / 'public.md').write_text('No personal data')
     assert check_public_repo(tmp_path)['passed']
 

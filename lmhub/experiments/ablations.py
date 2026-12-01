@@ -2,188 +2,724 @@
 
 Each ordinary suite varies one categorical mechanism; compound levels such as
 Smear+Backout are explicitly bundles, not estimates of their individual effects.
-Calibration changes FFN capacity and, for optimizers when needed, model width
-as recorded nuisance adjustments. The
-AttnRes factorial is deliberately different: its causal contrasts are the twelve
-edges changing one bit, not all eight cells against a single reference cell.
-
-These are synthetic reference-implementation measurements. Failed cost matches
-remain visible as descriptive rows; triple alignment is never implied by FLOPs
-admission alone. Runtime includes real calibration and training for every arm.
+T0-v2 runs non-repeating single-epoch batches, unweighted evaluation probes
+(``eval_mode="unweighted_bpb_probe"``), matched WSD-SH LR tuning for optimizer
+comparisons, multi-seed CRN uncertainty bounds, MDS-6 diagnostics, and
+FairnessLedger checks. Calibration prevents tiny micro-FFN collapses when wider
+grids match and discloses all adjusted fields.
 """
 from __future__ import annotations
 
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, as_completed, wait
+import heapq
 from itertools import product
 import math
+import multiprocessing
+import os
 import time
 from typing import Any
 
+from lmhub.models.config import LMConfig
 from lmhub.protocol.calibrate import calibrate_triple_aligned
 from lmhub.protocol.compute import OPTIMIZER_COST_KEYS, audit_model_cost
-from .runner import (_calibrate_micro_config, _config, _cpu_run, _json_value,
-                     _train, _triple_alignment, make_multitask_dataset)
+from .fair_sweep import evaluate_run_fairness, run_multiseed_crn, select_anchored_lr
+from .runner import (
+    CRN_DEFAULT_SEEDS,
+    _ORIG_CALIBRATE_TO_ANCHOR,
+    _calibrate_micro_config,
+    _config,
+    _cpu_run,
+    _fast_calibrate_width,
+    _json_value,
+    _single_thread_pool_env,
+    _train,
+    _triple_alignment,
+    make_multitask_dataset,
+)
 
 
 def _suite(title, axis, description, base, arms, source):
-    return dict(title=title, axis=axis, description=description,
-                anchor_arm=next(iter(arms)), source_provenance=source,
-                base=base, arms=arms)
+    return dict(
+        title=title,
+        axis=axis,
+        description=description,
+        anchor_arm=next(iter(arms)),
+        source_provenance=source,
+        base=base,
+        arms=arms,
+    )
 
 
 ABLATION_SUITES: dict[str, dict[str, Any]] = {
     "short_conv_placement": _suite(
-        "GDN short convolution", "short_convolution", "Vary convolution placement or operator on the same GDN shell.",
+        "GDN short convolution",
+        "short_convolution",
+        "Vary convolution placement or operator on the same GDN shell.",
         dict(mixer="gdn", pe="nope", use_short_conv=True, conv_on_q=False, conv_on_k=False, conv_on_v=False),
-        {"None": {}, "Q-only": dict(conv_on_q=True), "K-only": dict(conv_on_k=True),
-         "K+V": dict(conv_on_k=True, conv_on_v=True),
-         "Tied-KV": dict(conv_on_k=True, conv_on_v=True, conv_tie_kv=True),
-         "Q+K+V": dict(conv_on_q=True, conv_on_k=True, conv_on_v=True),
-         "Dynamic-Conv": dict(conv_on_k=True, conv_on_v=True, use_dynamic_short_conv=True)},
-        'Short-convolution placement ablation across Q/K/V projections'),
+        {
+            "None": {},
+            "Q-only": dict(conv_on_q=True),
+            "K-only": dict(conv_on_k=True),
+            "K+V": dict(conv_on_k=True, conv_on_v=True),
+            "Tied-KV": dict(conv_on_k=True, conv_on_v=True, conv_tie_kv=True),
+            "Q+K+V": dict(conv_on_q=True, conv_on_k=True, conv_on_v=True),
+            "Dynamic-Conv": dict(conv_on_k=True, conv_on_v=True, use_dynamic_short_conv=True),
+        },
+        "Short-convolution placement ablation across Q/K/V projections",
+    ),
     "hybrid_ratio": _suite(
-        "GDN / GQA layer ratio", "layer_mixers", "Eight fixed layers make 7:1 exact; all layers use NoPE.",
+        "GDN / GQA layer ratio",
+        "layer_mixers",
+        "Eight fixed layers make 7:1 exact; all layers use NoPE.",
         dict(n_layers=8, pe="nope", hybrid_global_pe="nope"),
-        {"Pure GDN": dict(layer_mixers=("gdn",)*8),
-         "7:1": dict(layer_mixers=("gdn",)*7+("gqa",)),
-         "3:1": dict(layer_mixers=(("gdn",)*3+("gqa",))*2),
-         "1:1": dict(layer_mixers=("gdn", "gqa")*4),
-         "Pure GQA": dict(layer_mixers=("gqa",)*8)},
-        'Inter-layer recurrent/full attention ratio study'),
+        {
+            "Pure GDN": dict(layer_mixers=("gdn",) * 8),
+            "7:1": dict(layer_mixers=("gdn",) * 7 + ("gqa",)),
+            "3:1": dict(layer_mixers=(("gdn",) * 3 + ("gqa",)) * 2),
+            "1:1": dict(layer_mixers=("gdn", "gqa") * 4),
+            "Pure GQA": dict(layer_mixers=("gqa",) * 8),
+        },
+        "Inter-layer recurrent/full attention ratio study",
+    ),
     "attention_modifiers": _suite(
-        "Attention modifier packages", "attention_modifier", "One modifier package at a time; Smear+Backout is a joint package.",
+        "Attention modifier packages",
+        "attention_modifier",
+        "One modifier package at a time; Smear+Backout is a joint package.",
         dict(qk_norm=False, n_heads=4),
-        {"Dense GQA": {}, "+QK-Norm": dict(qk_norm=True), "+LearnableSink": dict(learnable_sink=True),
-         "+HeadwiseGate": dict(output_gate="headwise"), "+XSA": dict(use_xsa=True),
-         "+DiffAttnV2": dict(use_diff_attn_v2=True), "+CanonABCD": dict(canon_abcd=True),
-         "+Smear+Backout": dict(use_smear=True, use_backout=True),
-         "+PairedHead+KeyOffset": dict(paired_heads=True, key_offset=True),
-         "+ISRU-Softcap": dict(logit_softcap=15.0, softcap_mode="isru")}, 'Composable attention modifier mechanisms'),
+        {
+            "Dense GQA": {},
+            "+QK-Norm": dict(qk_norm=True),
+            "+LearnableSink": dict(learnable_sink=True),
+            "+HeadwiseGate": dict(output_gate="headwise"),
+            "+XSA": dict(use_xsa=True),
+            "+DiffAttnV2": dict(use_diff_attn_v2=True),
+            "+CanonABCD": dict(canon_abcd=True),
+            "+Smear+Backout": dict(use_smear=True, use_backout=True),
+            "+PairedHead+KeyOffset": dict(paired_heads=True, key_offset=True),
+            "+ISRU-Softcap": dict(logit_softcap=15.0, softcap_mode="isru"),
+        },
+        "Composable attention modifier mechanisms",
+    ),
     "residual_highways": _suite(
-        "Residual highways", "residual", "Fixed dense shell and normalization; vary the depth-routing mechanism.", {},
-        {**{title: dict(residual=value) for title, value in (
-            ("PreNorm", "prenorm"), ("PeriNorm", "perinorm"), ("HC", "hc"), ("mHC", "mhc"),
-            ("mHC-lite", "mhc_lite"), ("SimpleHC", "simple_hc"), ("AttnRes", "attnres"),
-            ("Block-AttnRes", "block_attnres"), ("MHAR", "mhar"), ("nGPT", "ngpt"), ("MUDD", "mudd"))},
-         "Model Carving": dict(carving_gates=True)},
-        'Residual highway mechanisms across depth'),
+        "Residual highways",
+        "residual",
+        "Fixed dense shell and normalization; vary the depth-routing mechanism.",
+        {},
+        {
+            **{
+                title: dict(residual=value)
+                for title, value in (
+                    ("PreNorm", "prenorm"),
+                    ("PeriNorm", "perinorm"),
+                    ("HC", "hc"),
+                    ("mHC", "mhc"),
+                    ("mHC-lite", "mhc_lite"),
+                    ("SimpleHC", "simple_hc"),
+                    ("AttnRes", "attnres"),
+                    ("Block-AttnRes", "block_attnres"),
+                    ("MHAR", "mhar"),
+                    ("nGPT", "ngpt"),
+                    ("MUDD", "mudd"),
+                )
+            },
+            "Model Carving": dict(carving_gates=True),
+        },
+        "Residual highway mechanisms across depth",
+    ),
     "attnres_2x2x2_factorial": _suite(
-        "AttnRes 2 × 2 × 2 factorial", "attnres_factorial",
+        "AttnRes 2 × 2 × 2 factorial",
+        "attnres_factorial",
         "Eight cells and twelve single-factor edges; anchor deltas alone are not causal main effects.",
         dict(residual="attnres"),
-        {f"embed={embed},init={init},separate={separate}":
-         dict(attnres_include_embed=embed, attnres_init_mode=init, attnres_separate_sublayers=separate)
-         for embed, init, separate in product((True, False), ("zero", "prev_focus"), (True, False))},
-        '2x2x2 AttnRes architectural factorial (embedding, init, sublayer separation)'),
+        {
+            f"embed={embed},init={init},separate={separate}": dict(
+                attnres_include_embed=embed,
+                attnres_init_mode=init,
+                attnres_separate_sublayers=separate,
+            )
+            for embed, init, separate in product((True, False), ("zero", "prev_focus"), (True, False))
+        },
+        "2x2x2 AttnRes architectural factorial (embedding, init, sublayer separation)",
+    ),
     "moe_balancing": _suite(
-        "MoE balancing and sharing", "moe_routing_policy", "Fixed expert inventory; Shared-Pool toggles sharing against Aux-Loss.",
+        "MoE balancing and sharing",
+        "moe_routing_policy",
+        "Fixed expert inventory; Shared-Pool toggles sharing against Aux-Loss.",
         dict(ffn="moe", moe_balance="aux_loss"),
-        {"Aux-Loss": {}, "Loss-Free Bias": dict(moe_balance="aux_free"),
-         "Quantile Balance": dict(moe_balance="quantile"), "Causal MQB": dict(moe_balance="mqb"),
-         "Hash": dict(moe_balance="hash"), "Zero-Expert Top-P": dict(moe_balance="zero_expert_top_p"),
-         "Shared-Pool": dict(moe_shared_pool=True),
-         "No-ReNorm Softmax": dict(moe_balance="aux_loss", moe_renorm=False)}, 'MoE routing and load-balancing policies'),
+        {
+            "Aux-Loss": {},
+            "Loss-Free Bias": dict(moe_balance="aux_free"),
+            "Quantile Balance": dict(moe_balance="quantile"),
+            "Causal MQB": dict(moe_balance="mqb"),
+            "Hash": dict(moe_balance="hash"),
+            "Zero-Expert Top-P": dict(moe_balance="zero_expert_top_p"),
+            "Shared-Pool": dict(moe_shared_pool=True),
+            "No-ReNorm Softmax": dict(moe_balance="aux_loss", moe_renorm=False),
+        },
+        "MoE routing and load-balancing policies",
+    ),
     "loop_depth_triple_aligned": _suite(
-        "Loop depth and SMELT gaps", "loop_mode", "Two repeats per arm except URM (four, final two differentiated); loop_mode=none executes once. URM is a bundled intervention. Report parameter/cache gaps.",
+        "Loop depth and SMELT gaps",
+        "loop_mode",
+        "Two repeats per arm except URM (four, final two differentiated); loop_mode=none executes once. URM is a bundled intervention. Report parameter/cache gaps.",
         dict(loop_repeats=2, huginn_mean=2.0, huginn_sigma=0.0),
-        {**{title: dict(loop_mode=value) for title, value in (
-            ("Dense (1x)", "none"), ("ABCABC (2x)", "abcabc"), ("Huginn P-R-C (2x)", "prc"),
-            ("Ouro Multi-Exit", "ouro"), ("DeepLoop", "deeploop"), ("UT-ACT", "ut_act"),
-            ("PLT", "plt"), ("DiscoLoop", "discoloop"))},
-         "Untied Depth-Matched Dense (6 layers)": dict(n_layers=6, loop_mode="none"),
-         "URM (ConvSwiGLU+TBPTL)": dict(ffn="conv_swiglu", loop_mode="fixed_recursive",
-                                        loop_repeats=4, loop_truncate_bptt=2)}, 'Looped-depth mechanism and SMELT alignment study'),
+        {
+            **{
+                title: dict(loop_mode=value)
+                for title, value in (
+                    ("Dense (1x)", "none"),
+                    ("ABCABC (2x)", "abcabc"),
+                    ("Huginn P-R-C (2x)", "prc"),
+                    ("Ouro Multi-Exit", "ouro"),
+                    ("DeepLoop", "deeploop"),
+                    ("UT-ACT", "ut_act"),
+                    ("PLT", "plt"),
+                    ("DiscoLoop", "discoloop"),
+                )
+            },
+            "Untied Depth-Matched Dense (6 layers)": dict(n_layers=6, loop_mode="none"),
+            "URM (ConvSwiGLU+TBPTL)": dict(
+                ffn="conv_swiglu",
+                loop_mode="fixed_recursive",
+                loop_repeats=4,
+                loop_truncate_bptt=2,
+            ),
+        },
+        "Looped-depth mechanism and SMELT alignment study",
+    ),
     "optimizer_comparison": _suite(
-        "Optimizer comparison", "optimizer", "Optimizer-inclusive IsoFLOP comparison with matched seed, batches and token budget; FFN capacity and bounded model-width changes are recorded nuisance adjustments.", {},
-        {title: dict(optimizer=value) for title, value in (
-            ("AdamW", "adamw"), ("Muon", "muon_hybrid"), ("NorMuon", "normuon_hybrid"),
-            ("Contra→Soft-Muon", "contra_soft_muon"), ("Hyperball", "hyperball_hybrid"),
-            ("SSO", "sso_hybrid"), ("SOAP", "soap_hybrid"), ("Dion", "dion_hybrid"),
-            ("MARS", "mars_hybrid"), ("PolarAdamW", "polar_adamw"), ("Scion", "scion_hybrid"),
-            ("Adam-atan2", "adam_atan2"), ("ANVIL", "anvil_hybrid"),
-            ("Streaming-Muon", "streaming_muon"), ("Cautious AdamW", "cautious_adamw"),
-            ("GaLore", "galore_hybrid"), ("Lion", "lion"), ("Schedule-Free", "schedule_free"),
-            ("Transport-Muon", "transport_muon"), ("MuonR", "muonr_hybrid"),
-            ("Echelon", "echelon_hybrid"), ("MuonClip", "muon_clip"),
-            ("Cautious Muon", "cautious_muon"), ("AdEMAMix", "ademamix"),
-            ("PSGD-Kron", "psgd_kron"), ("Shampoo", "shampoo_hybrid"),
-            ("Polar-Express", "polar_express_hybrid"), ("Newton-Muon", "newton_muon"))}, 'Optimizer geometry comparison with cost-calibrated Dense GQA capacity'),
+        "Optimizer comparison",
+        "optimizer",
+        "Optimizer-inclusive IsoFLOP comparison with matched seed, batches, token budget, and WSD-SH LR tuning; FFN capacity and bounded model-width changes are recorded nuisance adjustments.",
+        {},
+        {
+            title: dict(optimizer=value)
+            for title, value in (
+                ("AdamW", "adamw"),
+                ("Muon", "muon_hybrid"),
+                ("NorMuon", "normuon_hybrid"),
+                ("Contra→Soft-Muon", "contra_soft_muon"),
+                ("Hyperball", "hyperball_hybrid"),
+                ("MuonH", "muonh"),
+                ("SSO", "sso_hybrid"),
+                ("SOAP", "soap_hybrid"),
+                ("Dion", "dion_hybrid"),
+                ("MARS", "mars_hybrid"),
+                ("PolarAdamW", "polar_adamw"),
+                ("Scion", "scion_hybrid"),
+                ("Adam-atan2", "adam_atan2"),
+                ("ANVIL", "anvil_hybrid"),
+                ("Streaming-Muon", "streaming_muon"),
+                ("Cautious AdamW", "cautious_adamw"),
+                ("GaLore", "galore_hybrid"),
+                ("Lion", "lion"),
+                ("Schedule-Free", "schedule_free"),
+                ("Transport-Muon", "transport_muon"),
+                ("MuonR", "muonr_hybrid"),
+                ("Echelon", "echelon_hybrid"),
+                ("MuonClip", "muon_clip"),
+                ("Cautious Muon", "cautious_muon"),
+                ("AdEMAMix", "ademamix"),
+                ("PSGD-Kron", "psgd_kron"),
+                ("Shampoo", "shampoo_hybrid"),
+                ("Polar-Express", "polar_express_hybrid"),
+                ("Newton-Muon", "newton_muon"),
+            )
+        },
+        "Optimizer geometry comparison with cost-calibrated Dense GQA capacity",
+    ),
     "linear_families_isoflop": _suite(
-        "Linear mixer families", "mixer_mechanism", "Common NoPE shell; QKVO-RoPE is an explicit DeltaNet variant.", dict(pe="nope"),
-        {title: dict(mixer=mixer, **options) for title, mixer, options in (
-            ("GDN", "gdn", {}), ("Stable GDN-2", "stable_gdn2", {}), ("KDA", "kda", {}), ("DeltaNet", "deltanet", {}),
-            ("Stable GDN-2 (D-Clamp)", "stable_gdn2", dict(stable_gdn2_mode="d_clamp")),
-            ("Stable GDN-2 (j-Proj)", "stable_gdn2", dict(stable_gdn2_mode="j_proj")),
-            ("DeltaNet+QKVO-RoPE", "deltanet", dict(use_qkvo_rope=True)), ("GLA", "gla", {}),
-            ("Mamba-2", "mamba2", {}), ("Mamba-3", "mamba3", {}), ("RWKV-7", "rwkv7", {}),
-            ("HGRN2", "hgrn2", {}), ("DeltaProduct", "deltaproduct", {}), ("MoM/SSE", "mom", {}),
-            ("Comba", "comba", {}), ("GSA2", "gsa2", {}), ("ELU-QKNorm", "elu_qknorm", {}),
-            ("TTT-MLP", "ttt_mlp", {}), ("LaCT", "lact", {}))}, 'Linear and fast-weight recurrent mixer mechanisms'),
+        "Linear mixer families",
+        "mixer_mechanism",
+        "Common NoPE shell; QKVO-RoPE is an explicit DeltaNet variant.",
+        dict(pe="nope"),
+        {
+            title: dict(mixer=mixer, **options)
+            for title, mixer, options in (
+                ("GDN", "gdn", {}),
+                ("Stable GDN-2", "stable_gdn2", {}),
+                ("KDA", "kda", {}),
+                ("DeltaNet", "deltanet", {}),
+                ("Stable GDN-2 (D-Clamp)", "stable_gdn2", dict(stable_gdn2_mode="d_clamp")),
+                ("Stable GDN-2 (j-Proj)", "stable_gdn2", dict(stable_gdn2_mode="j_proj")),
+                ("DeltaNet+QKVO-RoPE", "deltanet", dict(use_qkvo_rope=True)),
+                ("GLA", "gla", {}),
+                ("Mamba-2", "mamba2", {}),
+                ("Mamba-3", "mamba3", {}),
+                ("RWKV-7", "rwkv7", {}),
+                ("HGRN2", "hgrn2", {}),
+                ("DeltaProduct", "deltaproduct", {}),
+                ("MoM/SSE", "mom", {}),
+                ("Comba", "comba", {}),
+                ("GSA2", "gsa2", {}),
+                ("ELU-QKNorm", "elu_qknorm", {}),
+                ("TTT-MLP", "ttt_mlp", {}),
+                ("LaCT", "lact", {}),
+            )
+        },
+        "Linear and fast-weight recurrent mixer mechanisms",
+    ),
     "sparse_and_kv_families": _suite(
-        "Sparse and KV mixer families", "mixer_mechanism", "Common NoPE shell and disabled QK norm permit valid MLA comparison; IndexCache toggles DSA sharing.",
+        "Sparse and KV mixer families",
+        "mixer_mechanism",
+        "Common NoPE shell and disabled QK norm permit valid MLA comparison; IndexCache toggles DSA sharing.",
         dict(pe="nope", qk_norm=False, mla_qk_norm=False),
-        {title: dict(mixer=mixer, **options) for title, mixer, options in (
-            ("GQA", "gqa", {}), ("MLA", "mla", {}), ("YOCO", "yoco", {}),
-            ("HySparse2", "hysparse2", {}), ("DSA", "dsa", {}),
-            ("IndexCache", "dsa", dict(dsa_share_indexer=True)), ("NSA", "nsa", {}),
-            ("MoBA", "moba", {}), ("QSA", "qsa", {}), ("Seer", "seer", {}),
-            ("COBS", "cobs", {}), ("WallAttn", "wall_attn", {}), ("FoX", "fox", {}),
-            ("Entmax", "entmax_attn", {}))}, 'Sparse and KV-compressed attention mechanisms'),
-
+        {
+            title: dict(mixer=mixer, **options)
+            for title, mixer, options in (
+                ("GQA", "gqa", {}),
+                ("MLA", "mla", {}),
+                ("YOCO", "yoco", {}),
+                ("HySparse2", "hysparse2", {}),
+                ("DSA", "dsa", {}),
+                ("IndexCache", "dsa", dict(dsa_share_indexer=True)),
+                ("NSA", "nsa", {}),
+                ("MoBA", "moba", {}),
+                ("QSA", "qsa", {}),
+                ("Seer", "seer", {}),
+                ("COBS", "cobs", {}),
+                ("WallAttn", "wall_attn", {}),
+                ("FoX", "fox", {}),
+                ("Entmax", "entmax_attn", {}),
+            )
+        },
+        "Sparse and KV-compressed attention mechanisms",
+    ),
     # A common larger compute budget makes integer expert-width calibration
     # resolvable at the same 1.5% tolerance, before observing any training loss.
     "loop_moe_2x2_factorial": _suite(
-        "Sparse experts × recurrent depth", "loop_moe_factorial",
+        "Sparse experts × recurrent depth",
+        "loop_moe_factorial",
         "Dense/MoE × one pass/PRC two repeats, with untied six-layer controls. Width calibration is a recorded nuisance adjustment.",
         dict(d_ff=512, loop_repeats=2, moe_expert_dim=64),
-        {"Dense (1x)": {}, "MoE (1x)": dict(ffn="moe"),
-         "Dense PRC (2x)": dict(loop_mode="prc"),
-         "MoE PRC (2x)": dict(ffn="moe", loop_mode="prc"),
-         "Untied Depth-Matched Dense": dict(n_layers=6),
-         "Untied Depth-Matched MoE": dict(n_layers=6, ffn="moe")},
-        "Factorial sparse-expert and recurrent-depth mechanism controls"),
+        {
+            "Dense (1x)": {},
+            "MoE (1x)": dict(ffn="moe"),
+            "Dense PRC (2x)": dict(loop_mode="prc"),
+            "MoE PRC (2x)": dict(ffn="moe", loop_mode="prc"),
+            "Untied Depth-Matched Dense": dict(n_layers=6),
+            "Untied Depth-Matched MoE": dict(n_layers=6, ffn="moe"),
+        },
+        "Factorial sparse-expert and recurrent-depth mechanism controls",
+    ),
     "looped_moe_design_space": _suite(
-        "Looped expert design space", "loop_moe_design",
+        "Looped expert design space",
+        "loop_moe_design",
         "Paired recurrent expert packages; bundled router, normalization and depth changes are explicitly descriptive.",
         dict(ffn="moe", loop_mode="prc", loop_repeats=2, moe_expert_dim=64),
-        {"PRC-MoE (Shared Router)": {},
-         "LOOM (Per-Step Router + PostNorm)": dict(moe_loop_router_mode="per_step", moe_post_norm=True),
-         "Step-Conditioned Router": dict(moe_loop_router_mode="step_conditioned"),
-         "LoopMoE (IterAdaLN)": dict(loop_iter_adaln=True),
-         "FOIL": dict(loop_mode="foil"),
-         "Shared-Pool PRC-MoE": dict(moe_shared_pool=True),
-         "LatentMoE-PRC": dict(ffn="latent_moe"),
-         "Ouro-MoE": dict(loop_mode="ouro"),
-         "MoR-MoE": dict(loop_mode="mor"),
-         "YOCO-U-MoE": dict(loop_mode="yoco_u")},
-        "Recurrent sparse-expert routing, normalization and sharing mechanisms"),
+        {
+            "PRC-MoE (Shared Router)": {},
+            "LOOM (Per-Step Router + PostNorm)": dict(moe_loop_router_mode="per_step", moe_post_norm=True),
+            "Step-Conditioned Router": dict(moe_loop_router_mode="step_conditioned"),
+            "LoopMoE (IterAdaLN)": dict(loop_iter_adaln=True),
+            "FOIL": dict(loop_mode="foil"),
+            "Shared-Pool PRC-MoE": dict(moe_shared_pool=True),
+            "LatentMoE-PRC": dict(ffn="latent_moe"),
+            "Ouro-MoE": dict(loop_mode="ouro"),
+            "MoR-MoE": dict(loop_mode="mor"),
+            "YOCO-U-MoE": dict(loop_mode="yoco_u"),
+        },
+        "Recurrent sparse-expert routing, normalization and sharing mechanisms",
+    ),
     "residual_highways_x_looped_moe": _suite(
-        "Residual highways over recurrent experts", "loop_moe_residual",
+        "Residual highways over recurrent experts",
+        "loop_moe_residual",
         "Fixed PRC sparse-expert core; residual routing or the declared Canon convolution package varies.",
         dict(ffn="moe", loop_mode="prc", loop_repeats=2, moe_expert_dim=64),
-        {"PreNorm": {}, "DeepLoop": dict(loop_mode="deeploop"),
-         "mHC": dict(residual="mhc"), "mHC-lite": dict(residual="mhc_lite"),
-         "SimpleHC": dict(residual="simple_hc"),
-         "Block-AttnRes (Tied Q)": dict(residual="block_attnres"),
-         "Block-AttnRes (Untied Q)": dict(residual="block_attnres", loop_untie_attnres_queries=True),
-         "MSAR": dict(residual="msar"), "Canon ABCD": dict(canon_abcd=True)},
-        "Residual conditioning and recurrent expert depth study"),
+        {
+            "PreNorm": {},
+            "DeepLoop": dict(loop_mode="deeploop"),
+            "mHC": dict(residual="mhc"),
+            "mHC-lite": dict(residual="mhc_lite"),
+            "SimpleHC": dict(residual="simple_hc"),
+            "Block-AttnRes (Tied Q)": dict(residual="block_attnres"),
+            "Block-AttnRes (Untied Q)": dict(residual="block_attnres", loop_untie_attnres_queries=True),
+            "MSAR": dict(residual="msar"),
+            "Canon ABCD": dict(canon_abcd=True),
+        },
+        "Residual conditioning and recurrent expert depth study",
+    ),
     "cross_axis_hybrid_and_memory_loop_moe": _suite(
-        "Hybrid mixers and memory over recurrent experts", "loop_moe_cross_axis",
+        "Hybrid mixers and memory over recurrent experts",
+        "loop_moe_cross_axis",
         "Declared mixer/memory packages over a PRC expert core; Engram one-pass control isolates recurrence.",
-        dict(ffn="moe", loop_mode="prc", loop_repeats=2, moe_expert_dim=64,
-             pe="nope", qk_norm=False, mla_qk_norm=False),
-        {"GQA PRC-MoE": {}, "+SharedKV": dict(loop_share_global_kv=True),
-         "KDA+MLA PRC-MoE (+SharedKV)": dict(layer_mixers=("kda", "kda", "kda", "mla"), loop_share_global_kv=True),
-         "GDN+DSA PRC-MoE": dict(layer_mixers=("gdn", "gdn", "gdn", "dsa")),
-         "Engram + MoE (1x)": dict(memory_aug="engram", loop_mode="none"),
-         "Engram + PRC-MoE": dict(memory_aug="engram"),
-         "Over-Embedding + PRC-MoE": dict(memory_aug="oe"),
-         "PRC-MoE + HeadwiseGate + XSA": dict(output_gate="headwise", use_xsa=True)},
-        "Cross-axis hybrid attention, recurrent experts and external memory controls"),
+        dict(
+            ffn="moe",
+            loop_mode="prc",
+            loop_repeats=2,
+            moe_expert_dim=64,
+            pe="nope",
+            qk_norm=False,
+            mla_qk_norm=False,
+        ),
+        {
+            "GQA PRC-MoE": {},
+            "+SharedKV": dict(loop_share_global_kv=True),
+            "KDA+MLA PRC-MoE (+SharedKV)": dict(layer_mixers=("kda", "kda", "kda", "mla"), loop_share_global_kv=True),
+            "GDN+DSA PRC-MoE": dict(layer_mixers=("gdn", "gdn", "gdn", "dsa")),
+            "Engram + MoE (1x)": dict(memory_aug="engram", loop_mode="none"),
+            "Engram + PRC-MoE": dict(memory_aug="engram"),
+            "Over-Embedding + PRC-MoE": dict(memory_aug="oe"),
+            "PRC-MoE + HeadwiseGate + XSA": dict(output_gate="headwise", use_xsa=True),
+        },
+        "Cross-axis hybrid attention, recurrent experts and external memory controls",
+    ),
+    "moe_residual_240tpp": _suite(
+        "MoE residual routing (Grug MoE track)",
+        "moe_residual",
+        "Compares PreNorm, HC, mHC, SimpleHC, and iHC residual streams over the Grug MoE architecture under matched algorithmic MoE compute.",
+        dict(moe_expert_dim=64, d_ff=128),
+        {
+            preset: dict(preset=preset)
+            for preset in ("grug_moe", "grug_moe_hc", "grug_moe_mhc", "grug_moe_simplehc", "grug_moe_ihc")
+        },
+        "MoE residual routing comparison on algorithmic micro MoE track",
+    ),
+    "canon_shortconv_ablation": _suite(
+        "Canon depth and ShortConv ablation",
+        "canon_shortconv",
+        "Compares Full attention, AttnRes, Canon-ABCD depth variants, N-gram Canon AttnRes, Hydra, and output-side ShortConv placements.",
+        {},
+        {
+            preset: dict(preset=preset)
+            for preset in (
+                "dense_full",
+                "attnres",
+                "attnres_full_canon_abcd",
+                "canon_depth_lab",
+                "ngram_canon_attnres",
+                "hydra",
+                "sconv_out",
+                "sconv_dynamic_out",
+            )
+        },
+        "Canon depth routing, N-gram memory, Hydra, and output ShortConv ablation",
+    ),
 }
 
 
-def _run_suite(suite_name, *, fast, steps, batch_size, seq_len, width, seed):
+def _fast_triple_aligned(
+    config: LMConfig,
+    anchor_audit: dict[str, Any],
+    *,
+    optimizer_step_tokens: int,
+    step: int,
+    min_mult: float,
+    max_mult: float = 16.0,
+    cost_mode: str = "executed",
+    ref_dff_slope: float | None = None,
+) -> tuple[LMConfig, dict[str, Any]]:
+    import lmhub.protocol.calibrate as _cal_mod
+
+    if _cal_mod.calibrate_to_anchor is not _ORIG_CALIBRATE_TO_ANCHOR or config.loop_mode == "foil":
+        return calibrate_triple_aligned(
+            config,
+            anchor_audit,
+            optimizer_step_tokens=optimizer_step_tokens,
+            tolerance=0.015,
+            step=step,
+            min_mult=min_mult,
+            max_mult=max_mult,
+            cost_mode=cost_mode,
+        )
+    anchor_cost = float(anchor_audit["algorithmic_flops_per_token" if cost_mode == "algorithmic" else "flops_per_token"])
+    calibrated, cal_info = _fast_calibrate_width(
+        config,
+        anchor_cost,
+        optimizer_step_tokens=optimizer_step_tokens,
+        tolerance=0.015,
+        optimizer="muon_hybrid",
+        cost_mode=cost_mode,
+        min_mult=min_mult,
+        max_mult=max_mult,
+        step=step,
+        ref_dff_slope=ref_dff_slope,
+    )
+    cand_audit = cal_info["audit"]
+    anchor_active = max(1, int(anchor_audit.get("params_active", anchor_audit.get("params_total", 1))))
+    cand_active = int(cand_audit.get("params_active", cand_audit.get("params_total", 0)))
+    anchor_cache = int(anchor_audit.get("kv_or_state_bytes_per_token", 0)) * int(anchor_audit.get("seq_len", config.seq_len)) + int(anchor_audit.get("fixed_state_bytes", 0))
+    cand_cache = int(cand_audit.get("kv_or_state_bytes_per_token", 0)) * int(cand_audit.get("seq_len", calibrated.seq_len)) + int(cand_audit.get("fixed_state_bytes", 0))
+    param_ratio = cand_active / anchor_active
+    cache_ratio = cand_cache / max(1, anchor_cache)
+    alignment = {
+        "flops_rel_err": cal_info["rel_error"],
+        "active_param_ratio": param_ratio,
+        "cache_bytes_ratio": cache_ratio,
+        "triple_aligned": cal_info["matched"] and abs(param_ratio - 1.0) <= 0.15 and cache_ratio <= 1.25,
+        "cost_basis": cal_info["cost_basis"],
+        "params_dense_equiv": cand_audit.get("params_dense_equiv"),
+        "effective_depth": cand_audit.get("effective_depth"),
+        "dense_equiv_param_ratio": (
+            cand_audit["params_dense_equiv"] / max(1, anchor_audit["params_dense_equiv"])
+            if cand_audit.get("params_dense_equiv") is not None and anchor_audit.get("params_dense_equiv") is not None
+            else None
+        ),
+    }
+    return calibrated, {**cal_info, "triple_alignment": alignment}
+
+
+def _calibrate_ablation_arm(
+    config: LMConfig,
+    anchor_audit: dict[str, Any],
+    anchor_cost: float,
+    step_tokens: int,
+    cost_mode: str,
+    optimizer_suite: bool,
+    arm_optimizer: str,
+    ref_dff_slope: float | None = None,
+) -> tuple[LMConfig, dict[str, Any]]:
+    from .runner import _width_shell
+
+    if optimizer_suite:
+        calibrated, calibration = _calibrate_micro_config(
+            config,
+            anchor_cost,
+            optimizer_step_tokens=step_tokens,
+            tolerance=0.015,
+            optimizer=arm_optimizer,
+            cost_mode=cost_mode,
+            ref_dff_slope=ref_dff_slope,
+        )
+        calibration["triple_alignment"] = _triple_alignment(
+            calibration["audit"],
+            anchor_audit,
+            calibration["matched"],
+        )
+        return calibrated, calibration
+
+    is_moe_like = cost_mode == "algorithmic" or config.ffn in ("moe", "latent_moe") or config.loop_mode == "foil"
+    # Prevent micro d_ff collapse (e.g. Dynamic-Conv / GSA2) by trying >= 0.5*d_model first.
+    # Use step=4 first on dense/linear arms for faster convergence and 4-aligned FFN widths.
+    min_mult_hi = 0.25 if is_moe_like else 0.5
+    primary_step = 1 if is_moe_like else 4
+    base_slope = None if is_moe_like else ref_dff_slope
+    calibrated, calibration = _fast_triple_aligned(
+        config,
+        anchor_audit,
+        optimizer_step_tokens=step_tokens,
+        step=primary_step,
+        min_mult=min_mult_hi,
+        max_mult=16.0,
+        cost_mode=cost_mode,
+        ref_dff_slope=base_slope,
+    )
+    if not calibration["matched"] and not is_moe_like and config.d_model - 2 * config.n_heads >= 16:
+        new_w = config.d_model - 2 * config.n_heads
+        narrow = _width_shell(config, new_w)
+        n_slope = base_slope * (new_w / config.d_model) if base_slope else None
+        ncfg, ncal = _fast_triple_aligned(
+            narrow,
+            anchor_audit,
+            optimizer_step_tokens=step_tokens,
+            step=primary_step,
+            min_mult=0.5,
+            max_mult=16.0,
+            cost_mode=cost_mode,
+            ref_dff_slope=n_slope,
+        )
+        if ncal["matched"] and ncfg.d_ff >= max(12, ncfg.d_model // 2):
+            return ncfg, ncal
+    if not calibration["matched"] and primary_step != 1:
+        step1_cfg, step1_cal = _fast_triple_aligned(
+            config,
+            anchor_audit,
+            optimizer_step_tokens=step_tokens,
+            step=1,
+            min_mult=min_mult_hi,
+            max_mult=16.0,
+            cost_mode=cost_mode,
+            ref_dff_slope=base_slope,
+        )
+        if step1_cal["matched"] or step1_cal["rel_error"] < calibration["rel_error"]:
+            calibrated, calibration = step1_cfg, step1_cal
+        if not calibration["matched"] and config.d_model - 2 * config.n_heads >= 16:
+            new_w = config.d_model - 2 * config.n_heads
+            narrow = _width_shell(config, new_w)
+            n_slope = base_slope * (new_w / config.d_model) if base_slope else None
+            ncfg, ncal = _fast_triple_aligned(
+                narrow,
+                anchor_audit,
+                optimizer_step_tokens=step_tokens,
+                step=1,
+                min_mult=0.5,
+                max_mult=16.0,
+                cost_mode=cost_mode,
+                ref_dff_slope=n_slope,
+            )
+            if ncal["matched"] and ncfg.d_ff >= max(12, ncfg.d_model // 2):
+                return ncfg, ncal
+    if not calibration["matched"]:
+        fb_cfg, fb_cal = _fast_triple_aligned(
+            config,
+            anchor_audit,
+            optimizer_step_tokens=step_tokens,
+            step=1,
+            min_mult=0.03125,
+            max_mult=16.0,
+            cost_mode=cost_mode,
+            ref_dff_slope=base_slope,
+        )
+        if fb_cal["matched"] or fb_cal["rel_error"] < calibration["rel_error"]:
+            return fb_cfg, fb_cal
+    return calibrated, calibration
+
+
+_ARM_SLOW_KEYWORDS = (
+    "Mamba-3", "RWKV-7", "DeltaProduct", "TTT-MLP", "LaCT", "GSA2",
+    "Ouro", "MoR", "YOCO-U", "FOIL", "Canon ABCD", "grug_moe_mhc", "grug_moe",
+)
+
+
+def _ablation_task_priority(suite_name: str, arm_name: str) -> tuple[int, str, str]:
+    for idx, tok in enumerate(_ARM_SLOW_KEYWORDS):
+        if tok in arm_name:
+            return (idx, suite_name, arm_name)
+    if suite_name == "optimizer_comparison":
+        return (20, suite_name, arm_name)
+    if "moe" in suite_name:
+        return (30, suite_name, arm_name)
+    if suite_name in ("linear_families_isoflop", "loop_depth_triple_aligned"):
+        return (40, suite_name, arm_name)
+    return (80, suite_name, arm_name)
+
+
+def _ablation_calibrate_worker(args: tuple[Any, ...]) -> tuple[str, str, dict[str, Any], dict[str, Any]]:
+    suite_name, arm_name, cfg_dict, anchor_audit, anchor_cost, step_tokens, cost_mode, optimizer_suite, arm_opt = args[:9]
+    ref_slope = args[9] if len(args) > 9 else None
+    with _cpu_run(42):
+        cfg = LMConfig(**cfg_dict)
+        calibrated, calibration = _calibrate_ablation_arm(
+            cfg,
+            anchor_audit,
+            anchor_cost,
+            step_tokens,
+            cost_mode,
+            optimizer_suite,
+            arm_opt,
+            ref_dff_slope=ref_slope,
+        )
+        return suite_name, arm_name, calibrated.to_dict(), calibration
+
+
+def _ablation_arm_worker(args: tuple[Any, ...]) -> dict[str, Any]:
+    (
+        suite_name,
+        arm_name,
+        config_dict,
+        data_by_seed,
+        optimizer,
+        steps,
+        batch_size,
+        seeds_slice,
+        primary_seed,
+        fast,
+        optimizer_suite,
+        anchor_cost,
+        mds6_trials,
+    ) = args
+    with _cpu_run(seeds_slice[0]):
+        cfg = LMConfig(**config_dict)
+        tuned_lr = 4e-3
+        tuned_wd = 0.01
+        hpo_summary: dict[str, Any] | None = None
+
+        if optimizer_suite and not fast and steps >= 12:
+            step_flops = float(anchor_cost) * batch_size * cfg.seq_len
+            lr_grid = (1.5e-3, 3.0e-3, 6.0e-3, 1.0e-2)
+            rungs = [max(4, steps // 4), max(8, steps // 2)]
+
+            def _trial(lr_val: float, wd_val: float, trial_steps: int, trial_seed: int) -> dict[str, Any]:
+                return _train(
+                    cfg,
+                    data_by_seed[trial_seed],
+                    optimizer,
+                    trial_steps,
+                    batch_size,
+                    trial_seed,
+                    lr_schedule="wsd",
+                    lr=lr_val,
+                    min_lr=lr_val * 0.1,
+                    weight_decay=wd_val,
+                    collect_steps=(trial_steps,),
+                    probe_loss_weight=1.0,
+                )
+
+            hpo = select_anchored_lr(
+                _trial,
+                lr_grid=lr_grid,
+                wd_grid=(0.01,),
+                total_steps=steps,
+                rungs=rungs,
+                eta=2,
+                seed=primary_seed,
+                step_flops=step_flops,
+            )
+            tuned_lr = hpo["best_lr"]
+            tuned_wd = hpo["best_weight_decay"]
+            hpo_summary = {
+                "hpo_schedule": hpo["hpo_schedule"],
+                "trials_evaluated": hpo["trials_evaluated"],
+                "total_hpo_steps": hpo["total_hpo_steps"],
+                "total_hpo_flops": hpo["total_hpo_flops"],
+                "wsd_sh_matched": hpo["wsd_sh_matched"],
+            }
+
+        primary_collect = sorted({1, max(1, steps // 3), max(1, (2 * steps) // 3), steps}) if steps >= 10 else (steps,)
+        seed_runs: list[dict[str, Any]] = []
+        for s_val in seeds_slice:
+            is_primary = s_val == primary_seed
+            run = _train(
+                cfg,
+                data_by_seed[s_val],
+                optimizer,
+                steps,
+                batch_size,
+                s_val,
+                state_tracking=is_primary,
+                preflight_tolerance=0.015,
+                lr_schedule="wsd",
+                lr=tuned_lr,
+                min_lr=tuned_lr * 0.1,
+                weight_decay=tuned_wd,
+                collect_steps=primary_collect if is_primary else (steps,),
+                probe_loss_weight=1.0,
+                collect_mds6=is_primary,
+                mds6_trials=mds6_trials,
+                mds6_bootstrap=40,
+            )
+            seed_runs.append(run)
+        return {
+            "suite": suite_name,
+            "arm": arm_name,
+            "seed_runs": seed_runs,
+            "tuned_lr": tuned_lr,
+            "tuned_wd": tuned_wd,
+            "hpo_summary": hpo_summary,
+        }
+
+
+def _pool_map(fn, items: list[Any], workers: int, pool: ProcessPoolExecutor | None = None) -> list[Any]:
+    if pool is not None and len(items) > 1:
+        return list(pool.map(fn, items))
+    if workers <= 1 or len(items) <= 1:
+        return [fn(item) for item in items]
+    ctx = multiprocessing.get_context("spawn")
+    with _single_thread_pool_env(), ProcessPoolExecutor(max_workers=min(workers, len(items)), mp_context=ctx) as local_pool:
+        return list(local_pool.map(fn, items))
+
+
+def _prepare_suite_plan(
+    suite_name: str,
+    *,
+    fast: bool,
+    steps: int | None,
+    batch_size: int,
+    seq_len: int,
+    width: int,
+    seed: int,
+    crn_seeds: Any,
+) -> dict[str, Any]:
     if suite_name not in ABLATION_SUITES:
         raise KeyError(f"Unknown ablation suite {suite_name!r}; choose from {tuple(ABLATION_SUITES)}")
     if width < 16 or width % 4:
@@ -193,132 +729,581 @@ def _run_suite(suite_name, *, fast, steps, batch_size, seq_len, width, seed):
     steps = (3 if fast else 36) if steps is None else steps
     if steps < 1 or batch_size < 1:
         raise ValueError("steps and batch_size must be positive")
+    vocab_size = 32
+    seeds_used = (
+        list(crn_seeds)
+        if crn_seeds is not None
+        else ([seed] if (fast or steps < 10) else list(CRN_DEFAULT_SEEDS))
+    )
+    if not seeds_used:
+        seeds_used = [seed]
+    mds6_trials = 4 if fast else 5
+
     spec = ABLATION_SUITES[suite_name]
-    base = _config("dense_gqa", seq_len, width, vocab_size=32).with_updates(**spec["base"])
-    configs = {name: base.with_updates(**{k: v for k, v in options.items() if k != "optimizer"})
-               for name, options in spec["arms"].items()}
+    base = _config("dense_gqa", seq_len, width, vocab_size=vocab_size).with_updates(**spec["base"])
+    configs: dict[str, LMConfig] = {}
+    for name, options in spec["arms"].items():
+        preset_name = options.get("preset")
+        arm_base = _config(preset_name, seq_len, width, vocab_size=vocab_size).with_updates(**spec["base"]) if preset_name else base
+        updates = {k: v for k, v in options.items() if k not in ("optimizer", "preset")}
+        configs[name] = arm_base.with_updates(**updates)
+
     step_tokens = batch_size * seq_len
     algorithmic = any(c.ffn in ("moe", "latent_moe") or c.loop_mode == "foil" for c in configs.values())
     cost_mode = "algorithmic" if algorithmic else "executed"
     cost_key = "algorithmic_flops_per_token" if algorithmic else "flops_per_token"
-    anchor_audit = audit_model_cost(configs[spec["anchor_arm"]], optimizer_step_tokens=step_tokens)
+    anchor_cfg = configs[spec["anchor_arm"]]
+    anchor_audit = audit_model_cost(anchor_cfg, optimizer_step_tokens=step_tokens)
     if anchor_audit.get("unknown_ops"):
         raise ValueError(f"Cost trace has unknown operations: {sorted(anchor_audit['unknown_ops'])}")
     if not math.isfinite(anchor_audit["flops_per_token"]) or anchor_audit["flops_per_token"] <= 0:
         raise ValueError("invalid audited anchor cost")
+
     optimizer_suite = suite_name == "optimizer_comparison"
     anchor_optimizer = spec["arms"][spec["anchor_arm"]].get("optimizer", "muon_hybrid")
-    anchor_cost = anchor_audit["flops_per_token_by_optimizer"][OPTIMIZER_COST_KEYS[anchor_optimizer]] if optimizer_suite else anchor_audit[cost_key]
+    anchor_cost = (
+        anchor_audit["flops_per_token_by_optimizer"][OPTIMIZER_COST_KEYS[anchor_optimizer]]
+        if optimizer_suite
+        else anchor_audit[cost_key]
+    )
+    ref_dff_slope: float | None = None
+    if not optimizer_suite and not algorithmic and anchor_cfg.ffn == "swiglu":
+        anchor_p1 = audit_model_cost(anchor_cfg.with_updates(d_ff=anchor_cfg.d_ff + 1), optimizer_step_tokens=step_tokens)
+        ref_dff_slope = float(anchor_p1["flops_per_token"] - anchor_cost)
     if optimizer_suite:
         anchor_audit = dict(anchor_audit)
         anchor_key = OPTIMIZER_COST_KEYS[anchor_optimizer]
         anchor_audit["optimizer"] = anchor_optimizer
         anchor_audit["optimizer_flops"] = anchor_audit["optimizer_flops_by_name"][anchor_key]
-        anchor_audit["theory_flops"] = (anchor_audit["forward_flops"] + anchor_audit["backward_flops"]
-                                        + anchor_audit["optimizer_flops"])
+        anchor_audit["theory_flops"] = (
+            anchor_audit["forward_flops"] + anchor_audit["backward_flops"] + anchor_audit["optimizer_flops"]
+        )
         anchor_audit["flops_per_token"] = anchor_cost
         anchor_audit["executed_reference_flops_per_token"] = anchor_cost
         anchor_audit["algorithmic_flops_per_token"] = anchor_audit["algorithmic_flops_per_token_by_optimizer"][anchor_key]
-    candidates = []
-    # Finish ALL cost-only decisions before validation is evaluated.
+
+    cal_map: dict[str, tuple[LMConfig, dict[str, Any]]] = {}
+    cal_tasks: list[tuple[Any, ...]] = []
     for name, config in configs.items():
-        if optimizer_suite and name != spec["anchor_arm"]:
-            calibrated, calibration = _calibrate_micro_config(
-                config, anchor_cost, optimizer_step_tokens=step_tokens,
-                tolerance=0.015, optimizer=spec["arms"][name]["optimizer"], cost_mode=cost_mode)
-            calibration["triple_alignment"] = _triple_alignment(
-                calibration["audit"], anchor_audit, calibration["matched"])
-        elif name == spec["anchor_arm"]:
-            # The anchor already has an exact audit and needs no width search.
-            calibrated = config
-            calibration = dict(matched=True, rel_error=0.0, tolerance=0.015,
-                               anchor_flops_per_token=anchor_cost,
-                               adjusted_field="moe_expert_dim" if config.ffn in ("moe", "latent_moe") else "d_ff",
-                               evaluations=0, audit=anchor_audit, reasons=[],
-                               triple_alignment=dict(flops_rel_err=0.0, active_param_ratio=1.0,
-                                                     cache_bytes_ratio=1.0, triple_aligned=True))
+        if name == spec["anchor_arm"]:
+            calibration = dict(
+                matched=True,
+                rel_error=0.0,
+                tolerance=0.015,
+                anchor_flops_per_token=anchor_cost,
+                adjusted_field="moe_expert_dim" if config.ffn in ("moe", "latent_moe") else "d_ff",
+                evaluations=0,
+                audit=anchor_audit,
+                reasons=[],
+                triple_alignment=dict(
+                    flops_rel_err=0.0,
+                    active_param_ratio=1.0,
+                    cache_bytes_ratio=1.0,
+                    triple_aligned=True,
+                ),
+            )
             field = calibration["adjusted_field"]
             calibration["original_width"] = calibration["calibrated_width"] = getattr(config, field)
+            cal_map[name] = (config, calibration)
         else:
-            calibrated, calibration = calibrate_triple_aligned(
-                config, anchor_audit, optimizer_step_tokens=step_tokens, tolerance=0.015,
-                step=1, min_mult=0.03125, max_mult=16.0, cost_mode=cost_mode)
+            arm_opt = spec["arms"][name].get("optimizer", "muon_hybrid")
+            cal_tasks.append((
+                suite_name,
+                name,
+                config.to_dict(),
+                anchor_audit,
+                anchor_cost,
+                step_tokens,
+                cost_mode,
+                optimizer_suite,
+                arm_opt,
+                ref_dff_slope,
+            ))
+
+    return {
+        "suite_name": suite_name,
+        "spec": spec,
+        "configs": configs,
+        "fast": fast,
+        "steps": steps,
+        "batch_size": batch_size,
+        "seq_len": seq_len,
+        "width": width,
+        "vocab_size": vocab_size,
+        "seeds_used": seeds_used,
+        "mds6_trials": mds6_trials,
+        "algorithmic": algorithmic,
+        "cost_mode": cost_mode,
+        "cost_key": cost_key,
+        "anchor_audit": anchor_audit,
+        "optimizer_suite": optimizer_suite,
+        "cal_map": cal_map,
+        "cal_tasks": cal_tasks,
+    }
+
+
+def _prepare_suite_datasets(plan: dict[str, Any]) -> dict[int, dict[str, Any]]:
+    steps = plan["steps"]
+    batch_size = plan["batch_size"]
+    seq_len = plan["seq_len"]
+    vocab_size = plan["vocab_size"]
+    seeds_used = plan["seeds_used"]
+    n_train = max(96, steps * batch_size)
+    data_by_seed: dict[int, dict[str, Any]] = {}
+    for s_val in seeds_used:
+        ds = make_multitask_dataset(vocab_size=vocab_size, seq_len=seq_len, n_train=n_train, n_val=24, seed=s_val)
+        ds["metadata"]["probe_loss_weight"] = 1.0
+        ds["metadata"]["eval_mode"] = "unweighted_bpb_probe"
+        ds["metadata"]["data_policy"] = "single_epoch_non_repeating_stream"
+        data_by_seed[s_val] = ds
+    return data_by_seed
+
+
+def _arm_train_tasks(
+    plan: dict[str, Any],
+    arm_name: str,
+    calibrated: LMConfig,
+    calibration: dict[str, Any],
+    data_by_seed: dict[int, dict[str, Any]],
+) -> list[tuple[Any, ...]]:
+    suite_name = plan["suite_name"]
+    spec = plan["spec"]
+    seeds_used = plan["seeds_used"]
+    primary_seed = seeds_used[0]
+    optimizer = spec["arms"][arm_name].get("optimizer", "muon_hybrid")
+    cost_key = plan["cost_key"]
+    anchor_cost = calibration["audit"][cost_key]
+    cfg_dict = calibrated.to_dict()
+    if plan["optimizer_suite"] or len(seeds_used) <= 1:
+        return [(
+            suite_name,
+            arm_name,
+            cfg_dict,
+            data_by_seed,
+            optimizer,
+            plan["steps"],
+            plan["batch_size"],
+            list(seeds_used),
+            primary_seed,
+            plan["fast"],
+            plan["optimizer_suite"],
+            anchor_cost,
+            plan["mds6_trials"],
+        )]
+    return [
+        (
+            suite_name,
+            arm_name,
+            cfg_dict,
+            {s_val: data_by_seed[s_val]},
+            optimizer,
+            plan["steps"],
+            plan["batch_size"],
+            [s_val],
+            primary_seed,
+            plan["fast"],
+            plan["optimizer_suite"],
+            anchor_cost,
+            plan["mds6_trials"],
+        )
+        for s_val in seeds_used
+    ]
+
+
+def _build_train_tasks_for_plan(plan: dict[str, Any]) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]], dict[int, dict[str, Any]]]:
+    configs = plan["configs"]
+    cal_map = plan["cal_map"]
+    algorithmic = plan["algorithmic"]
+    data_by_seed = _prepare_suite_datasets(plan)
+
+    candidates = []
+    train_tasks: list[tuple[Any, ...]] = []
+    for name, config in configs.items():
+        calibrated, calibration = cal_map[name]
         calibration["cost_basis"] = "algorithmic_top_k" if algorithmic else "executed_reference"
         candidates.append((name, config, calibrated, calibration))
-    data = make_multitask_dataset(vocab_size=32, seq_len=seq_len, n_train=max(64, batch_size),
-                                  n_val=16, seed=seed)
-    data["metadata"]["probe_loss_weight"] = 4.0
+        train_tasks.extend(_arm_train_tasks(plan, name, calibrated, calibration, data_by_seed))
+
+    return candidates, train_tasks, data_by_seed
+
+
+def _assemble_suite_result(
+    plan: dict[str, Any],
+    candidates: list[tuple[Any, ...]],
+    data_by_seed: dict[int, dict[str, Any]],
+    by_arm: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    suite_name = plan["suite_name"]
+    spec = plan["spec"]
+    seeds_used = plan["seeds_used"]
+    vocab_size = plan["vocab_size"]
+    seq_len = plan["seq_len"]
+    steps = plan["steps"]
+    batch_size = plan["batch_size"]
+    width = plan["width"]
+    algorithmic = plan["algorithmic"]
+    cost_key = plan["cost_key"]
+    anchor_audit = plan["anchor_audit"]
+
+    anchor_runs = by_arm[spec["anchor_arm"]]["seed_runs"]
+    anchor_hpo = by_arm[spec["anchor_arm"]]["hpo_summary"]
+    anchor_base_samples: list[float] = []
+    for ar in anchor_runs:
+        if ar.get("val_bpb_samples"):
+            anchor_base_samples.extend(float(x) for x in ar["val_bpb_samples"])
+        else:
+            anchor_base_samples.append(float(ar["val_bpb"]))
+
     results = []
     for name, original, config, calibration in candidates:
-        optimizer = spec["arms"][name].get("optimizer", "muon_hybrid")
-        trained = _train(config, data, optimizer, steps, batch_size, seed, state_tracking=True, preflight_tolerance=0.015,
-                         lr_schedule="cosine", lr=3e-3, min_lr=3e-4, probe_loss_weight=4.0)
+        arm_payload = by_arm[name]
+        seed_runs = arm_payload["seed_runs"]
+        crn = run_multiseed_crn(
+            lambda s: next(r for r in seed_runs if r["seed"] == s),
+            seeds=seeds_used,
+            baseline_runs=anchor_runs,
+            metric_key="val_bpb",
+            random_chance_floor=math.log2(vocab_size),
+            lower_is_better=True,
+            n_resamples=250,
+        )
+        rep = dict(crn["representative_run"])
+        rep.pop("val_bpb_samples", None)
+        rep["val_bpb"] = crn["mean"]
+        primary_run = next((r for r in seed_runs if "mds6" in r), seed_runs[0])
+        if "mds6" not in rep and "mds6" in primary_run:
+            rep["mds6"] = primary_run["mds6"]
+        if len(rep.get("learning_curve", [])) < len(primary_run.get("learning_curve", [])):
+            rep["learning_curve"] = primary_run["learning_curve"]
+        for m_key in ("val_loss", "mqar_acc", "induction_acc", "copy_induction", "state_tracking", "state_track_acc"):
+            vals = [float(r[m_key]) for r in seed_runs if m_key in r]
+            if vals:
+                rep[m_key] = sum(vals) / len(vals)
+
         audit = calibration["audit"]
         error = calibration["rel_error"]
-        results.append({**trained, "arm": name, "factor_settings": spec["arms"][name],
-                        "uncalibrated_config": original.to_dict(), "calibration": calibration,
-                        "admitted": bool(calibration["matched"] and error <= 0.015 and error <= 0.02),
-                        "rel_flops_err": error, "cumulative_flops_err": error,
-                        "triple_alignment": calibration["triple_alignment"],
-                        "flops_per_token": audit[cost_key],
-                        "algorithmic_flops_per_token": audit["algorithmic_flops_per_token"],
-                        "executed_reference_flops_per_token": audit["executed_reference_flops_per_token"],
-                        "cost_basis": "algorithmic_top_k" if algorithmic else "executed_reference",
-                        "comparison_basis": "iso_flops",
-                        "params_dense_equiv": audit["params_dense_equiv"],
-                        "effective_depth": audit["effective_depth"],
-                        "params_total": audit["params_total"], "params_active": audit["params_active"],
-                        "params_effective": math.sqrt(audit["params_total"] * audit["params_active"]),
-                        "fixed_state_bytes": audit["fixed_state_bytes"],
-                        "kv_or_state_bytes_per_token": audit["kv_or_state_bytes_per_token"] + audit["fixed_state_bytes"] / seq_len,
-                        "comparison_status": "admitted" if calibration["matched"] and error <= 0.015 and error <= 0.02 else "descriptive_only: cost tolerance not met"})
+        rel_params_err = abs(audit["params_active"] / anchor_audit["params_active"] - 1.0)
+        hpo_sum = arm_payload["hpo_summary"]
+        fair_eval = evaluate_run_fairness(
+            None,
+            rel_flops_err=error,
+            cumulative_flops_err=error,
+            rel_tokens_err=0.0,
+            rel_params_err=rel_params_err,
+            losses=[float(p["train_loss"]) for p in rep["learning_curve"]] or [rep["val_loss"]],
+            final_loss=rep["val_loss"],
+            max_grad_norm=max(
+                (float(h["grad_norm"]) for h in rep["health_curve"] if h.get("grad_norm") is not None),
+                default=0.0,
+            ),
+            health_report=rep["health"],
+            health_curve=rep["health_curve"],
+            candidate_scores=crn["sample_scores"],
+            baseline_scores=anchor_base_samples if len(anchor_base_samples) == len(crn["sample_scores"]) else None,
+            random_chance_floor=math.log2(vocab_size),
+            cluster_ids=crn["cluster_ids"],
+            lower_is_better=True,
+            lr_tuned=bool(hpo_sum is not None),
+            anchor_lr_tuned=bool(anchor_hpo is not None),
+            candidate_hpo_trials=hpo_sum["trials_evaluated"] if hpo_sum else 1,
+            anchor_hpo_trials=anchor_hpo["trials_evaluated"] if anchor_hpo else 1,
+            candidate_hpo_flops=hpo_sum["total_hpo_flops"] if hpo_sum else None,
+            anchor_hpo_flops=anchor_hpo["total_hpo_flops"] if anchor_hpo else None,
+            wsd_sh_matched=True,
+            hpo_budget_matched=True,
+            hpo_schedule=hpo_sum["hpo_schedule"] if hpo_sum else "wsd_matched",
+            eval_mode="unweighted_bpb_probe",
+            probe_loss_weight_eval=1.0,
+            seed=seeds_used[0],
+        )
+
+        admitted = bool(calibration["matched"] and error <= 0.015 and error <= 0.02)
+        row = {
+            **rep,
+            "arm": name,
+            "factor_settings": spec["arms"][name],
+            "uncalibrated_config": original.to_dict(),
+            "calibration": calibration,
+            "admitted": admitted,
+            "rel_flops_err": error,
+            "cumulative_flops_err": error,
+            "triple_alignment": calibration["triple_alignment"],
+            "flops_per_token": audit[cost_key],
+            "algorithmic_flops_per_token": audit["algorithmic_flops_per_token"],
+            "executed_reference_flops_per_token": audit["executed_reference_flops_per_token"],
+            "cost_basis": "algorithmic_top_k" if algorithmic else "executed_reference",
+            "comparison_basis": "iso_flops",
+            "params_dense_equiv": audit["params_dense_equiv"],
+            "effective_depth": audit["effective_depth"],
+            "params_total": audit["params_total"],
+            "params_active": audit["params_active"],
+            "params_effective": math.sqrt(audit["params_total"] * audit["params_active"]),
+            "fixed_state_bytes": audit["fixed_state_bytes"],
+            "kv_or_state_bytes_per_token": audit["kv_or_state_bytes_per_token"] + audit["fixed_state_bytes"] / seq_len,
+            "comparison_status": "admitted" if admitted else "descriptive_only: cost tolerance not met",
+            "eval_mode": "unweighted_bpb_probe",
+            "crn_seeds": seeds_used,
+            "seed_std": crn["metric_seed_stds"] if len(seeds_used) > 1 else 0.0,
+            "ci_low": crn["ci_low"],
+            "ci_high": crn["ci_high"],
+            "ci_95": crn["ci_95"],
+            "above_noise_floor": crn["above_noise_floor"],
+            "noise_floor": crn["noise_floor"],
+            "fairness": fair_eval["fairness"],
+        }
+        if hpo_sum is not None:
+            row["tuned_lr"] = arm_payload["tuned_lr"]
+            row["hpo_summary"] = hpo_sum
+        results.append(row)
+
     anchor = next(row for row in results if row["arm"] == spec["anchor_arm"])
     for row in results:
         row["delta_val_bpb"] = row["val_bpb"] - anchor["val_bpb"]
         row["delta_mqar_acc"] = row["mqar_acc"] - anchor["mqar_acc"]
+
     contrasts = []
     if suite_name == "attnres_2x2x2_factorial":
         for i, left in enumerate(results):
             for right in results[i + 1:]:
-                changed = [key for key in left["factor_settings"]
-                           if left["factor_settings"][key] != right["factor_settings"][key]]
+                changed = [
+                    key for key in left["factor_settings"] if left["factor_settings"][key] != right["factor_settings"][key]
+                ]
                 if len(changed) == 1:
-                    contrasts.append(dict(factor=changed[0], reference_arm=left["arm"], arm=right["arm"],
-                                          delta_val_bpb=right["val_bpb"] - left["val_bpb"],
-                                          delta_mqar_acc=right["mqar_acc"] - left["mqar_acc"],
-                                          admitted=left["admitted"] and right["admitted"]))
+                    contrasts.append(
+                        dict(
+                            factor=changed[0],
+                            reference_arm=left["arm"],
+                            arm=right["arm"],
+                            delta_val_bpb=right["val_bpb"] - left["val_bpb"],
+                            delta_mqar_acc=right["mqar_acc"] - left["mqar_acc"],
+                            admitted=left["admitted"] and right["admitted"],
+                        )
+                    )
     interaction = None
     if suite_name == "loop_moe_2x2_factorial":
         cells = {row["arm"]: row for row in results}
-        interaction = ((cells["MoE PRC (2x)"]["val_bpb"] - cells["MoE (1x)"]["val_bpb"])
-                       - (cells["Dense PRC (2x)"]["val_bpb"] - cells["Dense (1x)"]["val_bpb"]))
-    return _json_value({"suite": suite_name, **{k: spec[k] for k in
-                       ("title", "axis", "description", "anchor_arm", "source_provenance")},
-                       "results": results, "single_factor_contrasts": contrasts,
-                       "delta_interaction": interaction,
-                       "comparison_basis": "iso_flops",
-                       "dataset": data["metadata"], "seed": seed, "steps": steps,
-                       "batch_size": batch_size, "seq_len": seq_len, "width": width,
-                       "preflight_tolerance": 0.015, "cumulative_tolerance": 0.02,
-                       "scope": "synthetic mechanism study; calibration width changes are recorded nuisance adjustments"})
+        interaction = (
+            (cells["MoE PRC (2x)"]["val_bpb"] - cells["MoE (1x)"]["val_bpb"])
+            - (cells["Dense PRC (2x)"]["val_bpb"] - cells["Dense (1x)"]["val_bpb"])
+        )
+    return {
+        "suite": suite_name,
+        **{k: spec[k] for k in ("title", "axis", "description", "anchor_arm", "source_provenance")},
+        "results": results,
+        "single_factor_contrasts": contrasts,
+        "delta_interaction": interaction,
+        "comparison_basis": "iso_flops",
+        "eval_mode": "unweighted_bpb_probe",
+        "crn_seeds": seeds_used,
+        "dataset": data_by_seed[seeds_used[0]]["metadata"],
+        "seed": seeds_used[0],
+        "steps": steps,
+        "batch_size": batch_size,
+        "seq_len": seq_len,
+        "width": width,
+        "preflight_tolerance": 0.015,
+        "cumulative_tolerance": 0.02,
+        "scope": "T0-v2 synthetic mechanism study; calibration width changes are recorded nuisance adjustments",
+    }
 
 
-def run_ablation_suite(suite_name: str, *, fast: bool = False, steps: int | None = None,
-                       batch_size: int = 4, seq_len: int = 64, width: int = 32, seed: int = 42) -> dict:
+def _merge_arm_items(items: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    by_arm: dict[str, dict[str, Any]] = {}
+    for item in items:
+        arm = item["arm"]
+        if arm not in by_arm:
+            by_arm[arm] = {
+                "suite": item["suite"],
+                "arm": arm,
+                "seed_runs": list(item["seed_runs"]),
+                "tuned_lr": item["tuned_lr"],
+                "tuned_wd": item["tuned_wd"],
+                "hpo_summary": item["hpo_summary"],
+            }
+        else:
+            by_arm[arm]["seed_runs"].extend(item["seed_runs"])
+    return by_arm
+
+
+def _run_suite(
+    suite_name,
+    *,
+    fast,
+    steps,
+    batch_size,
+    seq_len,
+    width,
+    seed,
+    crn_seeds=None,
+    workers: int | None = None,
+    pool: ProcessPoolExecutor | None = None,
+):
+    plan = _prepare_suite_plan(
+        suite_name,
+        fast=fast,
+        steps=steps,
+        batch_size=batch_size,
+        seq_len=seq_len,
+        width=width,
+        seed=seed,
+        crn_seeds=crn_seeds,
+    )
+    eff_workers = (
+        workers
+        if workers is not None
+        else (min(6, os.cpu_count() or 1) if len(plan["configs"]) >= 8 and pool is None else 1)
+    )
+    if pool is None and eff_workers > 1:
+        ctx = multiprocessing.get_context("spawn")
+        with _single_thread_pool_env(), ProcessPoolExecutor(
+            max_workers=min(eff_workers, max(len(plan["configs"]) * len(plan["seeds_used"]), 2)),
+            mp_context=ctx,
+        ) as own_pool:
+            if plan["cal_tasks"]:
+                for _, arm_name, cfg_dict, cal in _pool_map(_ablation_calibrate_worker, plan["cal_tasks"], eff_workers, own_pool):
+                    plan["cal_map"][arm_name] = (LMConfig(**cfg_dict), cal)
+            candidates, train_tasks, data_by_seed = _build_train_tasks_for_plan(plan)
+            trained_items = _pool_map(_ablation_arm_worker, train_tasks, eff_workers, own_pool)
+    else:
+        if plan["cal_tasks"]:
+            for _, arm_name, cfg_dict, cal in _pool_map(_ablation_calibrate_worker, plan["cal_tasks"], eff_workers, pool):
+                plan["cal_map"][arm_name] = (LMConfig(**cfg_dict), cal)
+        candidates, train_tasks, data_by_seed = _build_train_tasks_for_plan(plan)
+        trained_items = _pool_map(_ablation_arm_worker, train_tasks, eff_workers, pool)
+
+    by_arm = _merge_arm_items(trained_items)
+    return _json_value(_assemble_suite_result(plan, candidates, data_by_seed, by_arm))
+
+
+def run_ablation_suite(
+    suite_name: str,
+    *,
+    fast: bool = False,
+    steps: int | None = None,
+    batch_size: int = 4,
+    seq_len: int = 64,
+    width: int = 32,
+    seed: int = 42,
+    crn_seeds=None,
+    workers: int | None = None,
+) -> dict:
     """Train all arms on identical synthetic data and report paired anchor deltas."""
     with _cpu_run(seed):
         started = time.perf_counter()
-        result = _run_suite(suite_name, fast=fast, steps=steps, batch_size=batch_size,
-                            seq_len=seq_len, width=width, seed=seed)
+        result = _run_suite(
+            suite_name,
+            fast=fast,
+            steps=steps,
+            batch_size=batch_size,
+            seq_len=seq_len,
+            width=width,
+            seed=seed,
+            crn_seeds=crn_seeds,
+            workers=workers,
+        )
         result["elapsed_seconds"] = time.perf_counter() - started
         return result
 
 
-def run_all_ablation_suites(*, fast: bool = False, seed: int = 42) -> dict:
-    """Run the fourteen suites with one CPU thread and finite-metric validation."""
+def run_all_ablation_suites(
+    *,
+    fast: bool = False,
+    seed: int = 42,
+    crn_seeds=None,
+    workers: int = 1,
+) -> dict:
+    """Run all sixteen suites with pipelined parallel calibration/training and T0-v2 ledgers."""
     with _cpu_run(seed):
         started = time.perf_counter()
-        suites = {name: _run_suite(name, fast=fast, steps=None, batch_size=4,
-                                  seq_len=64, width=32, seed=seed) for name in ABLATION_SUITES}
-        return _json_value({"suites": suites, "fast": fast, "seed": seed,
-                            "elapsed_seconds": time.perf_counter() - started})
+        plans = {
+            name: _prepare_suite_plan(
+                name,
+                fast=fast,
+                steps=None,
+                batch_size=4,
+                seq_len=64,
+                width=32,
+                seed=seed,
+                crn_seeds=crn_seeds,
+            )
+            for name in ABLATION_SUITES
+        }
+        datasets_by_suite = {s_name: _prepare_suite_datasets(plan) for s_name, plan in plans.items()}
+        all_cal_tasks = sorted(
+            (task for plan in plans.values() for task in plan["cal_tasks"]),
+            key=lambda task: _ablation_task_priority(task[0], task[1]),
+        )
+
+        all_trained: list[dict[str, Any]] = []
+        if workers > 1:
+            ctx = multiprocessing.get_context("spawn")
+            ready_heap: list[tuple[tuple[int, str, str], int, str, tuple[Any, ...]]] = []
+            seq_id = 0
+            for task in all_cal_tasks:
+                heapq.heappush(ready_heap, (_ablation_task_priority(task[0], task[1]), seq_id, "cal", task))
+                seq_id += 1
+            for s_name, plan in plans.items():
+                for arm_name, (cal_cfg, cal_rep) in plan["cal_map"].items():
+                    cal_rep["cost_basis"] = "algorithmic_top_k" if plan["algorithmic"] else "executed_reference"
+                    for task in _arm_train_tasks(plan, arm_name, cal_cfg, cal_rep, datasets_by_suite[s_name]):
+                        heapq.heappush(ready_heap, (_ablation_task_priority(s_name, arm_name), seq_id, "train", task))
+                        seq_id += 1
+            inflight_limit = workers + 2
+            pending_cal: set[Any] = set()
+            pending_train: set[Any] = set()
+            with _single_thread_pool_env(), ProcessPoolExecutor(max_workers=workers, mp_context=ctx) as pool:
+                while ready_heap or pending_cal or pending_train:
+                    while ready_heap and (len(pending_cal) + len(pending_train)) < inflight_limit:
+                        _, _, kind, payload = heapq.heappop(ready_heap)
+                        if kind == "cal":
+                            pending_cal.add(pool.submit(_ablation_calibrate_worker, payload))
+                        else:
+                            pending_train.add(pool.submit(_ablation_arm_worker, payload))
+                    done, _ = wait(pending_cal | pending_train, return_when=FIRST_COMPLETED)
+                    for fut in done:
+                        if fut in pending_cal:
+                            pending_cal.remove(fut)
+                            s_name, arm_name, cfg_dict, cal_rep = fut.result()
+                            plan = plans[s_name]
+                            cal_cfg = LMConfig(**cfg_dict)
+                            cal_rep["cost_basis"] = "algorithmic_top_k" if plan["algorithmic"] else "executed_reference"
+                            plan["cal_map"][arm_name] = (cal_cfg, cal_rep)
+                            for task in _arm_train_tasks(plan, arm_name, cal_cfg, cal_rep, datasets_by_suite[s_name]):
+                                heapq.heappush(ready_heap, (_ablation_task_priority(s_name, arm_name), seq_id, "train", task))
+                                seq_id += 1
+                        else:
+                            pending_train.remove(fut)
+                            all_trained.append(fut.result())
+        else:
+            if all_cal_tasks:
+                for s_name, arm_name, cfg_dict, cal in _pool_map(_ablation_calibrate_worker, all_cal_tasks, 1):
+                    plans[s_name]["cal_map"][arm_name] = (LMConfig(**cfg_dict), cal)
+            all_train_tasks: list[tuple[Any, ...]] = []
+            for s_name, plan in plans.items():
+                for arm_name in plan["configs"]:
+                    cal_cfg, cal_rep = plan["cal_map"][arm_name]
+                    cal_rep["cost_basis"] = "algorithmic_top_k" if plan["algorithmic"] else "executed_reference"
+                    all_train_tasks.extend(_arm_train_tasks(plan, arm_name, cal_cfg, cal_rep, datasets_by_suite[s_name]))
+            all_trained = _pool_map(_ablation_arm_worker, all_train_tasks, 1)
+
+        by_suite_items: dict[str, list[dict[str, Any]]] = {name: [] for name in ABLATION_SUITES}
+        for item in all_trained:
+            by_suite_items[item["suite"]].append(item)
+
+        suites = {}
+        for s_name, plan in plans.items():
+            candidates = [
+                (arm_name, orig_cfg, plan["cal_map"][arm_name][0], plan["cal_map"][arm_name][1])
+                for arm_name, orig_cfg in plan["configs"].items()
+            ]
+            by_arm = _merge_arm_items(by_suite_items[s_name])
+            suites[s_name] = _assemble_suite_result(plan, candidates, datasets_by_suite[s_name], by_arm)
+        return _json_value(
+            {
+                "suites": suites,
+                "suite_count": len(suites),
+                "fast": fast,
+                "seed": seed,
+                "elapsed_seconds": time.perf_counter() - started,
+            }
+        )

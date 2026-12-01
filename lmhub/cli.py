@@ -73,9 +73,11 @@ def build_parser() -> argparse.ArgumentParser:
     parallel.add_argument("--dualpipe", action="store_true")
     bench = commands.add_parser("bench", help="Run all six deterministic micro benchmark suites")
     bench.add_argument("--fast", action="store_true")
+    bench.add_argument("--workers", type=_positive, default=1)
     bench.add_argument("--out", type=Path, default=Path("results/bench.json"))
     export = commands.add_parser("export-site", help="Write benchmark and research atlas JSON")
     export.add_argument("--fast", action="store_true")
+    export.add_argument("--workers", type=_positive, default=None)
     export.add_argument("--out-dir", type=Path, default=Path("website/src/data"))
     for name, selector, help_text in (
         ("ablate", "suite", "Run CPU ablation suites"),
@@ -86,6 +88,7 @@ def build_parser() -> argparse.ArgumentParser:
         selection.add_argument("--" + selector)
         selection.add_argument("--all", action="store_true")
         sub.add_argument("--fast", action="store_true")
+        sub.add_argument("--workers", type=_positive, default=1)
     plugins = commands.add_parser("plugins", help="List method plugin metadata")
     plugins.add_argument("--audit", action="store_true", help="Validate every plugin contract")
     plugins.add_argument("--name", help="Filter plugins by exact plugin name")
@@ -578,7 +581,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = plan_3d_parallelism(**kwargs)
         elif args.command == "bench":
             from lmhub.experiments.runner import run_full_benchmark
-            result = run_full_benchmark(fast=args.fast)
+            result = run_full_benchmark(fast=args.fast, workers=args.workers)
             serialized = json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
             args.out.parent.mkdir(parents=True, exist_ok=True)
             args.out.write_text(serialized, encoding="utf-8")
@@ -586,11 +589,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         elif args.command == "ablate":
             from lmhub.experiments.ablations import run_all_ablation_suites, run_ablation_suite
-            result = run_all_ablation_suites(fast=args.fast) if args.all else run_ablation_suite(args.suite, fast=args.fast)
+            result = (
+                run_all_ablation_suites(fast=args.fast, workers=args.workers)
+                if args.all
+                else run_ablation_suite(args.suite, fast=args.fast, workers=args.workers)
+            )
         elif args.command == "conjectures":
             from lmhub.experiments.conjectures import run_all_conjectures, run_conjecture
-            result = run_all_conjectures(fast=args.fast) if args.all else run_conjecture(args.lab, fast=args.fast)
+            result = (
+                run_all_conjectures(fast=args.fast, workers=args.workers)
+                if args.all
+                else run_conjecture(args.lab, fast=args.fast)
+            )
         elif args.command == "plugins":
+            import math
             from lmhub.models.plugins import discover_plugins, validate_plugin_contract
             from lmhub.experiments.export_data import _sanitize
             plugins = discover_plugins()
@@ -609,11 +621,32 @@ def main(argv: Sequence[str] | None = None) -> int:
                     for name in plugins:
                         entry = validate_plugin_contract(name)
                         if args.check_unknown_ops:
-                            cfg = get_preset(name, vocab_size=32, seq_len=8, d_model=32,
-                                             n_heads=2, n_kv_heads=2, head_dim=16, d_ff=64, n_layers=4)
+                            base_cfg = get_preset(name)
+                            plugin_opts = getattr(base_cfg, "plugin_options", None) or plugins[name].get("options") or {}
+                            plugin_groups = int(plugin_opts.get("groups", 1) or 1)
+                            n_layers = (
+                                len(base_cfg.layer_mixers)
+                                if base_cfg.layer_mixers
+                                else max(4, base_cfg.n_layers, getattr(base_cfg, "attnres_blocks", 1), plugin_groups)
+                            )
+                            layer_mult = int(plugins[name].get("layer_multiple", 1) or 1)
+                            if n_layers % layer_mult:
+                                n_layers = math.lcm(n_layers, layer_mult)
+                            cfg = get_preset(
+                                name,
+                                vocab_size=32,
+                                seq_len=8,
+                                d_model=32,
+                                n_heads=2,
+                                n_kv_heads=2,
+                                head_dim=16,
+                                d_ff=64,
+                                n_layers=n_layers,
+                            )
                             unknown = audit_model_cost(cfg)["unknown_ops"]
                             entry["unknown_ops"] = unknown
                             entry["unknown_ops_empty"] = unknown == {}
+                            entry["checked_n_layers"] = n_layers
                             if unknown != {}:
                                 raise ValueError(f"Plugin {name}: unknown ops {unknown}")
                         audits.append(entry)
@@ -684,7 +717,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         elif args.command == "export-site":
             from lmhub.experiments.export_data import export_observatory_data
-            workers = 1 if args.fast else min(4, os.cpu_count() or 1)
+            workers = args.workers if args.workers is not None else (1 if args.fast else min(12, os.cpu_count() or 1))
             paths = export_observatory_data(args.out_dir, fast=args.fast, workers=workers)
             for path in paths:
                 print(str(path))

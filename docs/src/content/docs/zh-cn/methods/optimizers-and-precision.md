@@ -1,11 +1,11 @@
 ---
 title: 优化器、精度与训练目标
-description: 优化器、精度与训练目标 reference mechanisms, interfaces, and evidence boundaries.
+description: 优化器、精度与训练目标的参考机制、接口设计与证据边界。
 ---
 
 优化器、精度和训练目标独立于架构。比较机制时应同时记录三者。公开接口位于 `lmhub/optim/optimizers.py`、`optim/precision.py`、`rl/algorithms.py` 和 `dlm/diffusion.py`。[比较优化器](https://zaychikliu.github.io/lm-hub/#ablations?suite=optimizer_comparison)。
 
-## 28 个优化器选项
+## 29 个优化器选项
 
 `build_optimizer(model, name, lr, weight_decay, group_mode)` 分发下列 `SUPPORTED_OPTIMIZERS`。这些名称指当前实现与混合组合，不表示已复现各论文的完整训练配方。
 
@@ -14,7 +14,7 @@ description: 优化器、精度与训练目标 reference mechanisms, interfaces,
 | 自适应与符号更新 | `adamw`, `cautious_adamw`, `ademamix`, `lion`, `schedule_free`, `adam_atan2` |
 | 极分解与矩阵更新 | `muon_hybrid`, `normuon_hybrid`, `cautious_muon`, `muon_clip`, `contra_soft_muon`, `transport_muon`, `muonr_hybrid`, `polar_adamw`, `polar_express_hybrid`, `newton_muon`, `anvil_hybrid`, `streaming_muon` |
 | 预条件、Kronecker 与低秩 | `soap_hybrid`, `dion_hybrid`, `mars_hybrid`, `sso_hybrid`, `galore_hybrid`, `psgd_kron`, `shampoo_hybrid` |
-| 约束与谱更新 | `hyperball_hybrid`, `scion_hybrid`, `echelon_hybrid` |
+| 约束与谱更新 | `hyperball_hybrid`, `scion_hybrid`, `echelon_hybrid`, `muonh` |
 
 ```text
 Adam 方向: m̂_t / (sqrt(v̂_t) + ε)
@@ -33,7 +33,7 @@ AdEMAMix: u = (m_fast/(1−β1^t) + α_t m_slow) / (sqrt(v/(1−β2^t)) + ε)
 α_t = α min(1, t/max(1,T_alpha))
 ```
 
-[AdEMAMix](https://arxiv.org/abs/2409.03137) 混合快慢梯度 EMA，本地慢动量不做偏差修正。给定编号 [2409.03141](https://arxiv.org/abs/2409.03141) 对应入侵检测研究，不是 AdEMAMix 论文。
+[AdEMAMix](https://arxiv.org/abs/2409.03137) 混合快慢梯度 EMA，本地慢动量不做偏差修正。
 
 本地 `MuonClip` 先执行混合优化器，再在实测或保守估计的注意力 logits 超阈值时缩放 Q/K 投影。投影范数乘积提供 Cauchy–Schwarz 上界，变换后的 Q/K 需要实测峰值。给定 [2605.26459](https://arxiv.org/abs/2605.26459) 对应 MuCon，操作为奇异值裁剪 `U diag(min(σ_i,τ)) Vᵀ`。不能把它的谱裁剪归到本地 QK 裁剪接口。
 

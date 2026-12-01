@@ -4,6 +4,7 @@ import { familyLabel, t } from '../lib/i18n';
 import { FAMILY_ORDER, toneForFamily } from '../lib/palette';
 import { COMPOSER_OPTIMIZERS } from '../lib/composerConfig';
 import { fmtBytes, fmtNum, fmtPct } from '../lib/math';
+import { inferRunFamily } from '../lib/tracks';
 
 interface FamilyTradeoffChartProps {
   runs: IsoFlopRow[];
@@ -40,7 +41,7 @@ export const FamilyTradeoffChart: React.FC<FamilyTradeoffChartProps> = ({
   const familyStats = useMemo(() => {
     const groups = new Map<string, IsoFlopRow[]>();
     for (const r of runs) {
-      const fam = presets.get(r.preset)?.family ?? 'others';
+      const fam = inferRunFamily(r, presets);
       const arr = groups.get(fam) ?? [];
       arr.push(r);
       groups.set(fam, arr);
@@ -310,10 +311,10 @@ export const FamilyTradeoffChart: React.FC<FamilyTradeoffChartProps> = ({
           {hoveredOptRow && (
             <div className="plot-tooltip">
               <div className="mono" style={{ fontWeight: 650, color: 'var(--ink-strong)' }}>{hoveredOptRow.optimizer}</div>
-              <div className="plot-tooltip-row"><span>Val BPB</span><strong className="mono">{fmtNum(hoveredOptRow.val_bpb, 3)}</strong></div>
-              <div className="plot-tooltip-row"><span>MQAR</span><strong className="mono">{fmtPct(hoveredOptRow.mqar_acc, 1)}</strong></div>
-              <div className="plot-tooltip-row"><span>Upd/W RMS</span><strong className="mono">{fmtNum(hoveredOptRow.update_to_weight_rms, 4)}</strong></div>
-              <div className="plot-tooltip-row"><span>Eff Rank</span><strong className="mono">{fmtNum(hoveredOptRow.effective_rank, 1)}</strong></div>
+              <div className="plot-tooltip-row"><span>{t(lang, 'valBpb')}</span><strong className="mono">{fmtNum(hoveredOptRow.val_bpb, 3)}</strong></div>
+              <div className="plot-tooltip-row"><span>{t(lang, 'mqarAcc')}</span><strong className="mono">{fmtPct(hoveredOptRow.mqar_acc, 1)}</strong></div>
+              <div className="plot-tooltip-row"><span>{lang === 'zh' ? '更新/权重 RMS' : 'Upd/W RMS'}</span><strong className="mono">{fmtNum(hoveredOptRow.update_to_weight_rms, 4)}</strong></div>
+              <div className="plot-tooltip-row"><span>{lang === 'zh' ? '有效秩' : 'Eff Rank'}</span><strong className="mono">{fmtNum(hoveredOptRow.effective_rank, 1)}</strong></div>
             </div>
           )}
         </div>

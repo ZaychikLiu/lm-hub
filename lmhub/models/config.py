@@ -2,7 +2,7 @@
 
 Every architecture, optimizer, precision, scaling, and systems calculation in
 LM Hub binds to a frozen, canonicalized ``LMConfig`` with a deterministic SHA-256
-fingerprint (inspired by NextTransformer's SCOPED_FIELDS & protocol fingerprinting,
+fingerprint (using canonical scoped fields & protocol fingerprinting,
 generalized across all five LLM research axes).
 """
 from __future__ import annotations
@@ -101,7 +101,7 @@ MixerType = Literal[
 ]
 
 PEType = Literal["rope", "partial_rope", "yarn", "nope", "fope", "alibi", "grape", "drope", "rope_2d", "half_truncated_rope", "pope"]
-NormType = Literal["rmsnorm", "zero_centered_rmsnorm", "gated_norm", "dyt", "layernorm", "param_free_rmsnorm", "seednorm", "avnorm", "derf"]
+NormType = Literal["rmsnorm", "zero_centered_rmsnorm", "gated_norm", "gatednorm", "dyt", "layernorm", "param_free_rmsnorm", "seednorm", "avnorm", "derf"]
 ResidualType = Literal[
     "denseformer", "laurel", "mudd",
     "prenorm",
@@ -200,6 +200,7 @@ class LMConfig:
     window_size: int = 32
     sparse_block_size: int = 16
     sparse_topk: int = 32
+    sparsity_ratio: float | None = None
     dsa_indexer_heads: int = 4
     dsa_indexer_dim: int = 16
     qsa_pool_size: int = 4  # QSA pooled key compression ratio
@@ -213,7 +214,7 @@ class LMConfig:
     rope_head_dim: int = 16
     mla_absorb_decode: bool = True
     mla_qk_norm: bool = False
-    use_value_embed: bool = False  # ResFormer / nanochat / NextTransformer value embeddings
+    use_value_embed: bool = False  # ResFormer / nanochat value embeddings
 
     # Axis 1B: Positional Encoding & Attention Modifiers
     pe: str = "rope"
@@ -229,7 +230,7 @@ class LMConfig:
     use_xsa: bool = False  # Exclusive Self-Attention projection removal
     use_softdelta: bool = False  # Shifted branch-2 differential attention
     use_diff_attn_v2: bool = False  # Differential Transformer V2
-    canon_abcd: bool = False  # Canon layers A-D causal shortconv taps (Opus Arena / NextTransformer)
+    canon_abcd: bool = False  # Canon layers A-D causal shortconv taps
     logit_softcap: float = 0.0  # 0 disables; e.g. 30.0 or 15.0
 
     # Axis 2A: Residual & Normalization
@@ -377,6 +378,33 @@ class LMConfig:
     lm_z_loss_coef: float = 0.0
     mtp_mode: Literal["parallel_linear", "sequential_block"] = "parallel_linear"
 
+    # PKO, ShortConv, N-gram memory, Canon-Depth, Hydra & GatedNorm bottleneck extensions
+    use_pko: bool = False
+    pko_long_layer_mod: int = 4
+    qk_norm_param_free: bool = False
+    q_scale: float = 1.0
+    conv_on_attn_kv: bool = False
+    conv_on_attn_out: bool = False
+    conv_on_mlp_out: bool = False
+    use_ngram_memory: bool = False
+    ngram_orders: tuple[int, ...] = (2, 3)
+    ngram_rows: int = 4096
+    ngram_dim: int = 16
+    ngram_heads: int = 2
+    ngram_inject: Literal["embed", "source", "none"] = "embed"
+    ngram_sign: bool = False
+    ngram_gain: float = 1.0
+    attnres_depth_heads: int = 1
+    attnres_granularity: Literal["sublayer", "layer"] = "sublayer"
+    attn_head_gate_zero_init: bool = False
+    canon_write: bool = False
+    canon_embed: bool = False
+    canon_readout: bool = False
+    canon_ve: bool = False
+    hydra_causal_capacity_moe: bool = False
+    gated_norm_rank: int = 64
+    swa_scale_to_seq: bool = False
+
     def resolved_layer_mixers(self) -> tuple[str, ...]:
         """Return the concrete mixer type for each transformer layer."""
         if self.layer_mixers:
@@ -393,6 +421,13 @@ class LMConfig:
                 else:
                     mixers.append(self.mixer)
             return tuple(mixers)
+        if self.window_pattern != "L":
+            global_mixer = self.hybrid_global_mixer if self.mixer == "swa" else self.mixer
+            pattern = self.window_pattern
+            return tuple(
+                "swa" if pattern[idx % len(pattern)] == "S" else global_mixer
+                for idx in range(self.n_layers)
+            )
         return tuple(self.mixer for _ in range(self.n_layers))
 
     def resolved_layer_pes(self) -> tuple[str, ...]:
@@ -408,6 +443,9 @@ class LMConfig:
     def to_dict(self) -> dict[str, Any]:
         d = asdict(self)
         d["layer_mixers"] = list(self.layer_mixers)
+        d["ngram_orders"] = list(self.ngram_orders)
+        if d.get("sparsity_ratio") is None:
+            d.pop("sparsity_ratio", None)
         return d
 
     def canonical_json(self) -> str:
@@ -420,8 +458,13 @@ class LMConfig:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "LMConfig":
         d = dict(data)
+        if cls is LMConfig and "plugin_options" in d:
+            from .plugins import PluginConfig
+            return PluginConfig.from_dict(d)
         if "layer_mixers" in d and isinstance(d["layer_mixers"], list):
             d["layer_mixers"] = tuple(d["layer_mixers"])
+        if "ngram_orders" in d and isinstance(d["ngram_orders"], list):
+            d["ngram_orders"] = tuple(d["ngram_orders"])
         valid = {f.name for f in cls.__dataclass_fields__.values()}
         unknown = set(d.keys()) - valid
         if unknown:
@@ -526,3 +569,74 @@ class LMConfig:
             raise ValueError("lm_z_loss_coef must be finite and >= 0")
         if self.mtp_mode not in ("parallel_linear", "sequential_block"):
             raise ValueError("Unknown mtp_mode")
+        if self.ffn in ("moe", "latent_moe") and (isinstance(self.moe_num_experts, bool) or self.moe_num_experts < 1):
+            raise ValueError("moe_num_experts must be >= 1 for MoE")
+        if isinstance(self.moe_num_experts, bool) or self.moe_num_experts < 0:
+            raise ValueError("moe_num_experts must be >= 0")
+        if isinstance(self.pko_long_layer_mod, bool) or self.pko_long_layer_mod < 1:
+            raise ValueError("pko_long_layer_mod must be >= 1")
+        if not (math.isfinite(self.q_scale) and self.q_scale > 0):
+            raise ValueError("q_scale must be finite and positive")
+        if self.ngram_inject not in ("embed", "source", "none"):
+            raise ValueError("Unknown ngram_inject")
+        if not self.ngram_orders or any(isinstance(o, bool) or not isinstance(o, int) or o < 1 for o in self.ngram_orders):
+            raise ValueError("ngram_orders must be a non-empty tuple of positive integers")
+        if any(isinstance(v, bool) or not isinstance(v, int) or v < 1 for v in (self.ngram_rows, self.ngram_dim, self.ngram_heads)):
+            raise ValueError("ngram_rows, ngram_dim, and ngram_heads must be positive integers")
+        if not math.isfinite(self.ngram_gain):
+            raise ValueError("ngram_gain must be finite")
+        if isinstance(self.attnres_depth_heads, bool) or self.attnres_depth_heads < 1 or self.d_model % self.attnres_depth_heads != 0:
+            raise ValueError("attnres_depth_heads must be a positive integer dividing d_model")
+        if self.attnres_granularity not in ("sublayer", "layer"):
+            raise ValueError("Unknown attnres_granularity")
+        if isinstance(self.gated_norm_rank, bool) or self.gated_norm_rank < 1:
+            raise ValueError("gated_norm_rank must be a positive integer")
+        if isinstance(self.mhc_sinkhorn_iters, bool) or self.mhc_sinkhorn_iters < 1:
+            raise ValueError("mhc_sinkhorn_iters must be a positive integer")
+        positive_dims = (
+            ("vocab_size", self.vocab_size),
+            ("seq_len", self.seq_len),
+            ("d_model", self.d_model),
+            ("n_layers", self.n_layers),
+            ("n_heads", self.n_heads),
+            ("n_kv_heads", self.n_kv_heads),
+            ("head_dim", self.head_dim),
+            ("d_ff", self.d_ff),
+            ("conv_kernel_size", self.conv_kernel_size),
+            ("sparse_block_size", self.sparse_block_size),
+            ("sparse_topk", self.sparse_topk),
+            ("window_size", self.window_size),
+            ("moe_expert_dim", self.moe_expert_dim),
+            ("moe_latent_dim", self.moe_latent_dim),
+            ("kv_lora_rank", self.kv_lora_rank),
+            ("q_lora_rank", self.q_lora_rank),
+            ("engram_table_size", self.engram_table_size),
+            ("engram_dim", self.engram_dim),
+            ("mup_base_width", self.mup_base_width),
+        )
+        for field_name, val in positive_dims:
+            if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+                raise ValueError(f"{field_name} must be a positive integer")
+        if self.rope_head_dim < 0:
+            raise ValueError("rope_head_dim must be >= 0")
+        if self.sparsity_ratio is not None and not (math.isfinite(self.sparsity_ratio) and 0.0 < float(self.sparsity_ratio) <= 1.0):
+            raise ValueError("sparsity_ratio must be None or in (0, 1]")
+        if not isinstance(self.window_pattern, str) or not self.window_pattern or not set(self.window_pattern) <= {"S", "L"}:
+            raise ValueError("window_pattern must be a non-empty string of 'S' and 'L'")
+        if self.window_pattern != "L" and (self.layer_mixers or self.hybrid_global_every > 0):
+            raise ValueError("window_pattern cannot be combined with explicit layer_mixers or hybrid_global_every")
+        valid_precisions = {"fp32", "bf16", "fp16", "fp8_tensor", "fp8_block", "mxfp8", "mxfp4_rht", "nvfp4", "four_over_six"}
+        if self.precision_sim not in valid_precisions:
+            raise ValueError(f"Unknown precision_sim: {self.precision_sim}")
+        if self.stochastic_rounding and self.precision_sim == "fp32":
+            raise ValueError("stochastic_rounding requires precision_sim != 'fp32'")
+        if self.replay_ssm:
+            from .mixers.linear import LINEAR_MIXER_TYPES
+            if not any(m in LINEAR_MIXER_TYPES or m in ("lfm2_conv", "hymba") for m in mixers):
+                raise ValueError("replay_ssm requires a recurrent/SSM mixer")
+        if self.kv_mirror:
+            from .mixers.attention import _NON_STD_KV_MIXERS
+            from .mixers.linear import LINEAR_MIXER_TYPES
+            from .mixers.sparse import SPARSE_MIXER_TYPES
+            if not any(m == "kv_mirror" or (m not in _NON_STD_KV_MIXERS and m not in LINEAR_MIXER_TYPES and m not in SPARSE_MIXER_TYPES) for m in mixers):
+                raise ValueError("kv_mirror requires at least one attention mixer supporting KV mirroring")

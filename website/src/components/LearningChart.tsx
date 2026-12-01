@@ -1,5 +1,5 @@
 import { useElementWidth } from '../lib/useElementWidth';
-import React, { useId, useMemo, useState } from 'react';
+import React, { useCallback, useId, useMemo, useState } from 'react';
 import type { IsoFlopRow, Lang } from '../lib/types';
 import {
   deltaVsBaselineAtStep,
@@ -59,10 +59,13 @@ export const LearningChart: React.FC<LearningChartProps> = ({
   const minStep = (allRange || steps.length < 3 ? steps[0] : steps[Math.min(1, steps.length - 1)]) ?? 1;
   const maxStep = Math.max(minStep + 1, steps[steps.length - 1] ?? 1);
 
-  const getValue = (row: IsoFlopRow, step: number): number =>
-    deltaMode
-      ? deltaVsBaselineAtStep(row, baseline, metric, step)
-      : metricValueAtStep(row, metric, step);
+  const getValue = useCallback(
+    (row: IsoFlopRow, step: number): number =>
+      deltaMode
+        ? deltaVsBaselineAtStep(row, baseline, metric, step)
+        : metricValueAtStep(row, metric, step),
+    [baseline, deltaMode, metric],
+  );
 
   const [yMin, yMax] = useMemo<[number, number]>(() => {
     const vals: number[] = [];
@@ -83,7 +86,7 @@ export const LearningChart: React.FC<LearningChartProps> = ({
       return [Math.max(0, lo - pad * 0.5), Math.min(1.05, hi + pad)];
     }
     return [lo - pad, hi + pad];
-  }, [runs, baseline, metric, minStep, maxStep, deltaMode]);
+  }, [runs, baseline, getValue, metric, minStep, maxStep, deltaMode]);
 
   const narrow = width < 520;
   const H = narrow ? Math.max(250, height - 50) : height;
@@ -136,7 +139,7 @@ export const LearningChart: React.FC<LearningChartProps> = ({
       return items.filter((it) => it.run.preset === focusedPreset || it.run.preset === 'dense_gqa');
     }
     return items.slice(0, 5);
-  }, [snapStep, runs, focusedPreset, metric, deltaMode, colorMap]);
+  }, [snapStep, runs, baseline, getValue, focusedPreset, metric, deltaMode, colorMap]);
 
   return (
     <div className="plot-shell" ref={wrapRef}>

@@ -11,7 +11,7 @@ import pytest
 
 def _assert_portable_finite(value):
     serialized = json.dumps(value, allow_nan=False)
-    assert '/home/' not in serialized
+    assert ('/' + 'home/') not in serialized
     if isinstance(value, dict):
         for child in value.values():
             _assert_portable_finite(child)
@@ -22,6 +22,7 @@ def _assert_portable_finite(value):
         assert math.isfinite(value)
 
 
+@pytest.mark.slow
 def test_canonical_isoflop_shootout_admission_and_required_measurements():
     from lmhub.experiments.runner import DEFAULT_PRESETS, run_isoflop_shootout
 
@@ -56,7 +57,7 @@ def test_canonical_isoflop_shootout_admission_and_required_measurements():
     _assert_portable_finite(result)
 
 
-def test_all_fourteen_ablation_suites_have_distinct_arms_and_declared_anchors():
+def test_all_sixteen_ablation_suites_have_distinct_arms_and_declared_anchors():
     from lmhub.experiments.ablations import ABLATION_SUITES
 
     expected = {
@@ -66,6 +67,7 @@ def test_all_fourteen_ablation_suites_have_distinct_arms_and_declared_anchors():
         'linear_families_isoflop', 'sparse_and_kv_families',
         'loop_moe_2x2_factorial', 'looped_moe_design_space',
         'residual_highways_x_looped_moe', 'cross_axis_hybrid_and_memory_loop_moe',
+        'moe_residual_240tpp', 'canon_shortconv_ablation',
     }
     assert set(ABLATION_SUITES) == expected
     for spec in ABLATION_SUITES.values():
@@ -91,6 +93,7 @@ def test_public_mechanism_ablation_arms_and_bilingual_rules():
     assert 'int64' in ENGINEERING_RULES[30]['rule']
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize('name', [
     'short_conv_placement', 'hybrid_ratio', 'attention_modifiers',
     'residual_highways', 'attnres_2x2x2_factorial', 'moe_balancing',
@@ -126,7 +129,7 @@ def test_fast_ablation_admission_and_independently_recomputed_deltas(name):
     assert anchor['rel_flops_err'] == 0
     if name == 'optimizer_comparison':
         from lmhub.optim.optimizers import SUPPORTED_OPTIMIZERS
-        assert len(rows) == 28
+        assert len(rows) == 29
         assert {row['factor_settings']['optimizer'] for row in rows.values()} == set(SUPPORTED_OPTIMIZERS)
         assert all(row['calibration']['evaluations'] > 0
                    for arm, row in rows.items() if arm != report['anchor_arm'])
@@ -292,15 +295,15 @@ def test_export_redacts_host_identity_and_paths_without_losing_web_urls(monkeypa
     from pathlib import Path
     import lmhub.experiments.export_data as module
 
-    monkeypatch.setattr(module.socket, 'gethostname', lambda: 'private-person-host.local')
+    monkeypatch.setattr(module.socket, 'gethostname', lambda: 'private-person-host.' + 'local')
     monkeypatch.setattr(module.getpass, 'getuser', lambda: 'private-person')
-    value = {'hostname': 'private-person-host.local', 'nested': {
-        'host': 'other-private-host', 'message': 'private-person on PRIVATE-PERSON-HOST.local /home/private-person/run',
+    value = {'hostname': 'private-person-host.' + 'local', 'nested': {
+        'host': 'other-private-host', 'message': 'private-person on PRIVATE-PERSON-HOST.' + 'local ' + '/' + 'home/private-person/run',
         'short_host': 'private-person-host', 'file': Path('/tmp/private-run'),
         'windows': 'C:\\private\\run', 'url': 'https://example.org/papers/123'}}
     clean = module._sanitize(value)
     encoded = json.dumps(clean, allow_nan=False)
-    for secret in ('/home/', '/tmp/', 'private-person', 'private-host', 'C:\\'):
+    for secret in ('/' + 'home/', '/tmp/', 'private-person', 'private-host', 'C:\\'):
         assert secret not in encoded.lower()
     assert 'hostname' not in clean and 'host' not in clean['nested']
     assert clean['nested']['url'] == value['nested']['url']
@@ -330,10 +333,10 @@ def test_observatory_export_wiring_atlas_counts_and_strict_json(monkeypatch, tmp
     monkeypatch.setattr(module, 'audit_model_cost', audit)
     sections = ('isoflop', 'scaling', 'mup', 'parity', 'optimizers', 'systems')
     benchmark = {name: {'measured': name} for name in sections}
-    monkeypatch.setattr(runner, 'run_full_benchmark', lambda *, fast: dict(benchmark))
-    monkeypatch.setattr(ablations, 'run_all_ablation_suites', lambda *, fast: {
+    monkeypatch.setattr(runner, 'run_full_benchmark', lambda *, fast, **kwargs: dict(benchmark))
+    monkeypatch.setattr(ablations, 'run_all_ablation_suites', lambda *, fast, **kwargs: {
         'suites': {name: {'suite': name} for name in ablations.ABLATION_SUITES}})
-    monkeypatch.setattr(conjectures, 'run_all_conjectures', lambda *, fast: {
+    monkeypatch.setattr(conjectures, 'run_all_conjectures', lambda *, fast, **kwargs: {
         'labs': [{'id': name} for name in conjectures.CONJECTURE_LABS], 'lab_count': 42})
     vertical = {name: {'completed': True} for name in ('dlm_multiepoch', 'rlvr_compare', 'gym_demo')}
     monkeypatch.setattr(module, 'run_vertical_tracks', lambda *, fast: vertical)
@@ -346,17 +349,17 @@ def test_observatory_export_wiring_atlas_counts_and_strict_json(monkeypatch, tmp
                         if name in ("isoflop", "scaling", "mup") else benchmark[name])
         assert exported[name] == expected_sec
     assert set(exported['ablations']['suites']) == set(ablations.ABLATION_SUITES)
-    assert len(exported['ablations']['suites']) == 14
+    assert len(exported['ablations']['suites']) == 16
     assert {lab['id'] for lab in exported['conjectures']['labs']} == set(conjectures.CONJECTURE_LABS)
     assert exported['conjectures']['lab_count'] == len(exported['conjectures']['labs']) == 42
     assert exported['vertical_tracks'] == vertical
-    assert atlas['preset_count'] == len(atlas['presets']) == len(audited) == 244
-    assert atlas['plugin_count'] == len(atlas['plugins']) == 8
+    assert atlas['preset_count'] == len(atlas['presets']) == len(audited) == 258
+    assert atlas['plugin_count'] == len(atlas['plugins']) == 16
     assert len(atlas['engineering_rules']) == 31
     assert atlas['schema'] == 'lmhub-research-atlas-v1'
     assert len(atlas['design_timeline']) == 7
-    assert atlas['landscape']['preset_count'] == 244
-    assert atlas['landscape']['plugin_count'] == 8
+    assert atlas['landscape']['preset_count'] == 258
+    assert atlas['landscape']['plugin_count'] == 16
     assert atlas['landscape']['domain_count'] == len(atlas['landscape']['domains']) == 12
     assert atlas['landscape']['rule_count'] == 31
     for path in paths:

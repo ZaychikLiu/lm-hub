@@ -1,13 +1,27 @@
-/** Analytical explorer: per-device peaks mirror lmhub/systems/hardware.py.
+/** Analytical explorer: per-device peaks and L2 cache mirror lmhub/systems/hardware.py & roofline.py.
  * This deliberately simple model is not calibrated cluster telemetry. */
 export const HARDWARE_VENDORS = ['NVIDIA', 'Google', 'AMD', 'Apple'] as const;
 export type HardwareVendor = (typeof HARDWARE_VENDORS)[number] | 'Other';
+export type RooflineArch = 'gqa' | 'mla' | 'yoco' | 'yoco_u';
 
 export interface HardwareProfile {
   id: string; memoryGb: number; bandwidthTb: number; bf16: number; fp8: number; fp4: number;
+  l2CacheMb?: number;
   vendor?: HardwareVendor;
   name?: string;
 }
+
+const KNOWN_L2_CACHE_MB: Record<string, number> = {
+  a100_80gb: 40,
+  h100_sxm: 50,
+  h200_sxm: 50,
+  h20_96gb: 50,
+  b200_sxm: 126,
+  gb200_nvl72: 126,
+  gb300_nvl144: 126,
+  mi300x: 256,
+  mi355x: 256,
+};
 
 const KNOWN_VENDORS: Record<string, HardwareVendor> = {
   a100_80gb: 'NVIDIA',
@@ -105,6 +119,7 @@ export const HARDWARE: HardwareProfile[] = [
     bf16: Number(bf16),
     fp8: Number(fp8),
     fp4: Number(fp4),
+    l2CacheMb: KNOWN_L2_CACHE_MB[hwId] ?? 0,
     vendor: hardwareVendor(hwId),
     name: hardwareLabel(hwId),
   };
@@ -113,6 +128,16 @@ export type Precision = 'bf16' | 'fp8' | 'fp4';
 export interface RooflineInputs {
   precision: Precision; batch: number; sequence: number; loops: number;
   experts: number; topK: number;
+  arch?: RooflineArch;
+  paramsTotalB?: number;
+  expertFraction?: number;
+  nLayers?: number;
+  nHeads?: number;
+  nKvHeads?: number;
+  headDim?: number;
+  kvLoraRank?: number;
+  ropeHeadDim?: number;
+  shareLoopKv?: boolean;
 }
 export function ceilingTflops(ai: number, bandwidthTb: number, peakTflops: number): number {
   return Math.min(Math.max(0, ai) * Math.max(0, bandwidthTb), Math.max(0, peakTflops));
@@ -121,42 +146,124 @@ export function estimateRoofline(hw: HardwareProfile, input: RooflineInputs) {
   const precision = hw[input.precision] > 0 ? input.precision : 'bf16';
   const bytes = precision === 'bf16' ? 2 : precision === 'fp8' ? 1 : .5;
   const peak = hw[precision];
+  const arch: RooflineArch = input.arch ?? 'gqa';
   const batch = Math.max(1, Math.floor(input.batch));
   const sequence = Math.max(1, Math.floor(input.sequence));
   const loops = Math.max(1, Math.floor(input.loops));
   const experts = Math.max(1, Math.floor(input.experts));
   const topK = Math.max(1, Math.min(experts, Math.floor(input.topK)));
-  // 7B total baseline: 1/3 shared, 2/3 expert pool partitioned across experts. Loops tie weights.
-  const shared = 7e9 / 3;
-  const expertParams = (7e9 * 2 / 3) / experts;
-  const activeParams = shared + expertParams * topK;
-  const totalParams = shared + expertParams * experts;
+  const nLayers = Math.max(1, Math.floor(input.nLayers ?? 32));
+  const nHeads = Math.max(1, Math.floor(input.nHeads ?? 32));
+  const nKvHeads = Math.max(1, Math.min(nHeads, Math.floor(input.nKvHeads ?? 8)));
+  const headDim = Math.max(1, Math.floor(input.headDim ?? 128));
+  const kvLoraRank = Math.max(1, Math.floor(input.kvLoraRank ?? 512));
+  const ropeHeadDim = Math.max(0, Math.floor(input.ropeHeadDim ?? 64));
+  const shareLoopKv = Boolean(input.shareLoopKv);
+
+  const paramsTotalB = typeof input.paramsTotalB === 'number' && Number.isFinite(input.paramsTotalB) && input.paramsTotalB > 0
+    ? input.paramsTotalB
+    : 7;
+  const totalParams = paramsTotalB * 1e9;
+  const expertFraction = typeof input.expertFraction === 'number' && Number.isFinite(input.expertFraction)
+    ? Math.max(0, Math.min(1, input.expertFraction))
+    : (experts > 1 ? 2 / 3 : 0);
+
+  // Layer breakdown matching lmhub/systems/roofline.py (including yoco_u lower-half-only repeats).
+  const baseLinear = arch === 'yoco' || arch === 'yoco_u' ? Math.floor(nLayers / 2) : 0;
+  const baseFull = arch === 'yoco' || arch === 'yoco_u' ? nLayers - baseLinear : nLayers;
+  const full = arch === 'yoco_u' ? baseFull : baseFull * loops;
+  const linear = baseLinear * loops;
+  const executedLayers = full + linear;
+  const passMultiplier = executedLayers / nLayers;
+
+  const shared = totalParams * (1 - expertFraction);
+  const routedTotal = totalParams * expertFraction;
+  const activeParams = expertFraction > 0 ? shared + routedTotal * (topK / experts) : totalParams;
+  const computeParams = activeParams * passMultiplier;
+
   const union = experts * (1 - Math.pow(1 - topK / experts, batch * loops));
-  const touchedParams = Math.max(activeParams, shared + totalParams * (2 / 3) * union / experts);
-  const weightTraffic = touchedParams * bytes * loops;
-  // 32 layers, 8 KV heads, head_dim 128; cache is unshared across loops.
-  const kvBytes = batch * sequence * 32 * 2 * 8 * 128 * bytes * loops;
-  const cacheWrite = batch * 32 * 2 * 8 * 128 * bytes * loops;
+  const perPassUnion = experts * (1 - Math.pow(1 - topK / experts, batch));
+  const touchedParams = expertFraction > 0
+    ? Math.min(totalParams, Math.max(activeParams, shared + routedTotal * union / experts))
+    : activeParams;
+  const perPassTouchedParams = expertFraction > 0
+    ? Math.min(totalParams, Math.max(activeParams, shared + routedTotal * perPassUnion / experts))
+    : activeParams;
+
+  const uniqueWeightReadBytes = touchedParams * bytes;
+  const perPassWeightBytes = perPassTouchedParams * bytes;
+  const l2CacheMb = hw.l2CacheMb ?? KNOWN_L2_CACHE_MB[hw.id] ?? 0;
+  const l2Resident = uniqueWeightReadBytes <= l2CacheMb * 1e6;
+  const weightTraffic = l2Resident ? uniqueWeightReadBytes : perPassWeightBytes * passMultiplier;
+
+  // Cache & recurrent state parity with lmhub/systems/kv_cache.py and lmhub/systems/roofline.py.
+  let kvBytes = 0;
+  let cacheWrite = 0;
+  let recurrentStateBytes = 0;
+  if (arch === 'mla') {
+    const cacheCopies = shareLoopKv ? 1 : loops;
+    kvBytes = batch * sequence * nLayers * (kvLoraRank + ropeHeadDim) * bytes * cacheCopies;
+    cacheWrite = batch * nLayers * (kvLoraRank + ropeHeadDim) * bytes * cacheCopies;
+  } else if (arch === 'yoco' || arch === 'yoco_u') {
+    const cacheCopies = arch === 'yoco' && !shareLoopKv ? loops : 1;
+    kvBytes = batch * sequence * 2 * nKvHeads * headDim * bytes * cacheCopies;
+    cacheWrite = batch * 2 * nKvHeads * headDim * bytes * cacheCopies;
+    recurrentStateBytes = Math.floor(nLayers / 2) * nHeads * headDim * headDim * 4 * batch * loops;
+  } else {
+    const cacheCopies = shareLoopKv ? 1 : loops;
+    kvBytes = batch * sequence * nLayers * 2 * nKvHeads * headDim * bytes * cacheCopies;
+    cacheWrite = batch * nLayers * 2 * nKvHeads * headDim * bytes * cacheCopies;
+  }
+  const totalCacheBytes = kvBytes + recurrentStateBytes;
+  const stateTraffic = 2 * recurrentStateBytes;
+  const kvL2Resident = (arch === 'yoco' || arch === 'yoco_u') && l2CacheMb > 0
+    && (uniqueWeightReadBytes + totalCacheBytes <= l2CacheMb * 1e6);
+  const yocoCopies = arch === 'yoco' && !shareLoopKv ? loops : 1;
+  const kvTraffic = (arch === 'yoco' || arch === 'yoco_u') && !kvL2Resident
+    ? kvBytes * (full / yocoCopies)
+    : kvBytes;
+
+  // Absorbed MLA QK uses (R + D_r) and PV uses R => average (R + 0.5 * D_r).
+  const decodeDim = arch === 'mla' ? kvLoraRank + 0.5 * ropeHeadDim : headDim;
+  const dModel = nHeads * headDim;
+  const efficiency = (0.65 * full + 0.52 * linear) / executedLayers;
+
   const makePoint = (phase: 'prefill' | 'decode') => {
     const tokens = phase === 'prefill' ? sequence : 1;
-    const denseFlops = 2 * activeParams * batch * tokens * loops;
-    const pairs = phase === 'prefill' ? sequence * (sequence + 1) / 2 : sequence;
-    const attentionFlops = 4 * batch * 32 * 4096 * pairs * loops;
-    const flops = denseFlops + attentionFlops;
-    const activationIo = 4 * batch * tokens * 32 * 4096 * bytes * loops;
-    const traffic = weightTraffic + kvBytes + activationIo + (phase === 'decode' ? cacheWrite : 0);
+    const denseFlops = 2 * computeParams * batch * tokens;
+    const attnPairs = phase === 'prefill' ? full * (sequence * (sequence + 1) / 2) : full * sequence;
+    const attnDim = phase === 'prefill' ? headDim : decodeDim;
+    const attentionFlops = 4 * batch * nHeads * attnDim * attnPairs;
+    const linearFlops = 8 * batch * linear * nHeads * headDim * headDim * tokens;
+    const flops = denseFlops + attentionFlops + linearFlops;
+    const activationIo = 4 * batch * tokens * executedLayers * dModel * bytes;
+    const cacheIo = phase === 'prefill' ? totalCacheBytes + activationIo : kvTraffic + stateTraffic + cacheWrite + activationIo;
+    const traffic = weightTraffic + cacheIo;
     const ai = flops / traffic;
-    const computeMs = flops / (peak * .65 * 1e12) * 1e3;
+    const computeMs = flops / (peak * efficiency * 1e12) * 1e3;
     const memoryMs = traffic / (hw.bandwidthTb * 1e12) * 1e3;
-    const sfuOps = 5 * batch * 32 * 32 * pairs * loops;
+    const sfuOps = 5 * batch * nHeads * attnPairs + 4 * batch * linear * nHeads * headDim * tokens;
     const sfuMs = sfuOps / (hw.bf16 * 1e12 * .001) * 1e3;
     const latencyMs = Math.max(computeMs, memoryMs, sfuMs);
     const tflops = flops / latencyMs / 1e9;
-    return { phase, flops, traffic, ai, tflops, latencyMs, tokensPerSecond: batch * tokens / (latencyMs / 1e3), bottleneck: sfuMs > Math.max(computeMs, memoryMs) ? 'SFU' : computeMs >= memoryMs ? 'Tensor Core' : 'HBM bandwidth' };
+    const hbmCacheIo = phase === 'prefill' ? traffic - weightTraffic : kvTraffic + stateTraffic + cacheWrite;
+    const bottleneck = sfuMs > Math.max(computeMs, memoryMs)
+      ? 'SFU'
+      : computeMs >= memoryMs
+        ? 'Tensor Core'
+        : hbmCacheIo > weightTraffic
+          ? 'KV/State HBM'
+          : 'Weights HBM';
+    return { phase, flops, traffic, ai, tflops, latencyMs, tokensPerSecond: batch * tokens / (latencyMs / 1e3), bottleneck };
   };
-  const residentBytes = totalParams * bytes + kvBytes;
-  return { precision, peak, ridge: peak / hw.bandwidthTb, activeParams, totalParams, residentBytes, kvBytes, weightTraffic, union,
-    fits: residentBytes <= hw.memoryGb * 1e9, prefill: makePoint('prefill'), decode: makePoint('decode') };
+  const residentBytes = totalParams * bytes + totalCacheBytes;
+  return {
+    precision, arch, peak, ridge: peak / hw.bandwidthTb, activeParams, computeParams, totalParams, residentBytes,
+    kvBytes, recurrentStateBytes, weightTraffic, uniqueWeightReadBytes, l2Resident, kvL2Resident,
+    loopWeightRegime: (l2Resident ? 'L2' : 'HBM') as 'L2' | 'HBM',
+    union, perPassUnion,
+    fits: residentBytes <= hw.memoryGb * 1e9, prefill: makePoint('prefill'), decode: makePoint('decode'),
+  };
 }
 
 /** Prefer a supplied catalog when it carries usable peak and bandwidth fields. */
@@ -173,6 +280,7 @@ export function hardwareProfiles(catalog: Array<Record<string, unknown>> = []): 
       bf16: read(['bf16_tflops', 'peak_bf16_tflops'], base?.bf16),
       fp8: read(['fp8_tflops', 'peak_fp8_tflops'], base?.fp8),
       fp4: read(['fp4_tflops', 'peak_fp4_tflops'], base?.fp4),
+      l2CacheMb: read(['l2_cache_mb', 'l2CacheMb'], base?.l2CacheMb ?? KNOWN_L2_CACHE_MB[id] ?? 0),
       vendor: hardwareVendor(id, row),
       name: hardwareLabel(id, row),
     };

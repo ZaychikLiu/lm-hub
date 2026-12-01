@@ -4,9 +4,11 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 import ctypes
 import math
+import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import sys
 from typing import Any
 
@@ -17,6 +19,19 @@ _LANDLOCK_SYSNO = {
     "aarch64": 444,
     "arm64": 444,
 }
+_SAFE_DOCKER_HOST_VARS = (
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "USER",
+    "LOGNAME",
+    "XDG_RUNTIME_DIR",
+    "DOCKER_HOST",
+    "DOCKER_CONTEXT",
+    "DOCKER_CONFIG",
+    "DOCKER_CERT_PATH",
+    "DOCKER_TLS_VERIFY",
+)
 
 
 def _probe_linux_landlock() -> tuple[bool, int | None]:
@@ -31,16 +46,61 @@ def _probe_linux_landlock() -> tuple[bool, int | None]:
         except OSError:
             pass
     try:
-        import os
-
         sysno = _LANDLOCK_SYSNO.get(os.uname().machine.lower(), 444)
         libc = ctypes.CDLL(None, use_errno=True)
-        abi = int(libc.syscall(sysno, None, 0, _LANDLOCK_CREATE_RULESET_VERSION))
+        syscall = libc.syscall
+        syscall.argtypes = [ctypes.c_long, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32]
+        syscall.restype = ctypes.c_long
+        abi = int(syscall(sysno, None, 0, _LANDLOCK_CREATE_RULESET_VERSION))
         if abi >= 1:
             return True, abi
     except Exception:
         pass
     return False, None
+
+
+def filtered_docker_host_env(base_env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return a minimal host environment for invoking the ``docker`` CLI without leaking secrets."""
+    source = os.environ if base_env is None else base_env
+    env: dict[str, str] = {
+        "PATH": os.defpath,
+        "LANG": "C",
+        "LC_ALL": "C",
+        "PYTHONHASHSEED": "0",
+        "PYTHONNOUSERSITE": "1",
+        "OMP_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+        "OPENBLAS_NUM_THREADS": "1",
+        "HOME": "/tmp",
+        "TMPDIR": "/tmp",
+    }
+    for key in _SAFE_DOCKER_HOST_VARS:
+        if key in source and "\x00" not in source[key]:
+            env[key] = source[key]
+    return env
+
+
+def docker_image_available(image: str = "lmhub-gym-worker:local", docker_bin: str | None = None) -> bool:
+    """Return True only when the Docker daemon is reachable and ``image`` exists locally."""
+    if not isinstance(image, str) or not _IMAGE_RE.fullmatch(image):
+        return False
+    binary = docker_bin or shutil.which("docker")
+    if binary is None:
+        return False
+    try:
+        proc = subprocess.run(
+            [binary, "image", "inspect", image],
+            env=filtered_docker_host_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=2.0,
+            check=False,
+            close_fds=True,
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def probe_isolation_capabilities() -> dict[str, Any]:
@@ -72,6 +132,8 @@ def _validate_mount_source(path: str | Path, *, label: str) -> str:
     if not raw or "\x00" in raw or ":" in raw:
         raise ValueError(f"{label} must be a valid host path without ':' or NUL")
     resolved = str(Path(raw).resolve())
+    if "\x00" in resolved or ":" in resolved:
+        raise ValueError(f"{label} resolves to an invalid host path without ':' or NUL")
     if resolved == "/":
         raise ValueError("sandbox cannot expose host root")
     return resolved
@@ -90,6 +152,8 @@ def build_docker_command(
     read_only_rootfs: bool = True,
     extra_env: Mapping[str, str] | None = None,
     docker_bin: str = "docker",
+    cidfile: str | Path | None = None,
+    entrypoint: str | None = "",
 ) -> list[str]:
     """Build a hardened, non-root Docker invocation for isolated worker execution."""
     if isinstance(cmd, (str, bytes)) or not isinstance(cmd, Sequence) or not cmd:
@@ -106,6 +170,13 @@ def build_docker_command(
         raise ValueError("pids_limit must be an integer >= 8")
     if isinstance(cpus, bool) or not isinstance(cpus, (int, float)) or not math.isfinite(cpus) or cpus <= 0:
         raise ValueError("cpus must be a positive finite number")
+    if entrypoint is not None and (not isinstance(entrypoint, str) or "\x00" in entrypoint):
+        raise ValueError("entrypoint must be None or a string without NUL")
+    cid_str: str | None = None
+    if cidfile is not None:
+        cid_str = str(cidfile)
+        if not cid_str or "\x00" in cid_str:
+            raise ValueError("cidfile must be a nonempty path without NUL")
 
     host_workdir = _validate_mount_source(workdir, label="workdir")
     argv: list[str] = [
@@ -127,6 +198,10 @@ def build_docker_command(
         argv.append("--network=none")
     if read_only_rootfs:
         argv.append("--read-only")
+    if entrypoint is not None:
+        argv.extend(["--entrypoint", entrypoint])
+    if cid_str is not None:
+        argv.extend(["--cidfile", cid_str])
 
     env: dict[str, str] = {
         "HOME": "/tmp",

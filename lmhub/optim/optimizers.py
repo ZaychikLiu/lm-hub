@@ -1,8 +1,9 @@
 """CPU/MPS-safe optimizers and role-aware routing for LM Hub."""
 from __future__ import annotations
 
-import math
 from collections.abc import Iterable
+import contextlib
+import math
 from typing import Any
 
 import torch
@@ -52,7 +53,50 @@ def polar_express_msign(G: Tensor, steps: int = 5, eps: float = 1e-7) -> Tensor:
     return newton_schulz_5(G, steps=steps, mode="polar_express", eps=eps)
 
 
-class Muon(torch.optim.Optimizer):
+class _FP32StateOptimizer(torch.optim.Optimizer):
+    """Optimizer base preserving FP32 floating state tensors across load_state_dict."""
+
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        raw_state = state_dict.get("state", {})
+        saved_groups = state_dict.get("param_groups", [])
+        preserved_by_param: list[tuple[Tensor, dict[Any, tuple[Tensor | float, torch.dtype]]]] = []
+        for live_group, saved_group in zip(self.param_groups, saved_groups):
+            for p, pid in zip(live_group["params"], saved_group.get("params", ())):
+                entry = raw_state.get(pid)
+                if not isinstance(entry, dict):
+                    continue
+                float_entries: dict[Any, tuple[Tensor | float, torch.dtype]] = {}
+                for key, val in entry.items():
+                    if isinstance(val, Tensor) and val.is_floating_point():
+                        target_dtype = torch.float32 if val.dtype in (torch.float16, torch.bfloat16) else val.dtype
+                        float_entries[key] = (val.detach().clone(), target_dtype)
+                    elif key == "radius" and isinstance(val, (int, float)) and not isinstance(val, bool):
+                        float_entries[key] = (float(val), torch.float32)
+                if float_entries:
+                    preserved_by_param.append((p, float_entries))
+        super().load_state_dict(state_dict)
+        for p, float_entries in preserved_by_param:
+            live_entry = self.state[p]
+            for key, (val, target_dtype) in float_entries.items():
+                if key not in live_entry:
+                    continue
+                live_val = live_entry[key]
+                if isinstance(val, Tensor):
+                    if isinstance(live_val, Tensor):
+                        target_device = p.device if key == "radius" else live_val.device
+                        if type(live_val) is type(val):
+                            live_entry[key] = val.to(device=target_device, dtype=target_dtype)
+                        elif hasattr(live_val, "device_mesh"):
+                            from torch.distributed.tensor import distribute_tensor
+                            local = val.to(device=live_val.device, dtype=target_dtype)
+                            live_entry[key] = distribute_tensor(local, live_val.device_mesh, live_val.placements)
+                        else:
+                            live_entry[key] = val.to(device=p.device, dtype=target_dtype)
+                elif key == "radius":
+                    live_entry[key] = torch.as_tensor(val, device=p.device, dtype=torch.float32)
+
+
+class Muon(_FP32StateOptimizer):
     """Momentum polar updates; optional NorMuon row-wise second moments."""
     def __init__(self, params: Iterable, lr: float = 1e-3, momentum: float = 0.95,
                  nesterov: bool = True, ns_steps: int = 5, ns_mode: str = "polar_express",
@@ -127,7 +171,7 @@ _ANVIL_MAPS = (
 ANVIL_MAPS = _ANVIL_MAPS
 
 
-class Anvil(torch.optim.Optimizer):
+class Anvil(_FP32StateOptimizer):
     """Portable FP32 twin-rail cascade with slow-rail cautious decay.
 
     The slow rail accumulates from the first update; its blend engages at
@@ -210,7 +254,7 @@ def _scqr(A: Tensor, eps: float = 1e-7) -> Tensor:
         return q * torch.where(r.diagonal() < 0, -1., 1.)
 
 
-class StreamingMuon(torch.optim.Optimizer):
+class StreamingMuon(_FP32StateOptimizer):
     """Cached FP32 subspace iteration and QR polar approximation.
 
     Full rank is the default; a truncated subspace is an approximation, not
@@ -274,7 +318,7 @@ class CautiousMuon(Muon):
         super().__init__(params, cautious=True, **kwargs)
 
 
-class CautiousAdamW(torch.optim.Optimizer):
+class CautiousAdamW(_FP32StateOptimizer):
     """AdamW with sign-consistent momentum masking and optional masked decay."""
     def __init__(self, params: Iterable, lr: float = 1e-3, betas=(0.9, 0.999),
                  eps: float = 1e-8, weight_decay: float = 0.01,
@@ -319,7 +363,7 @@ class CautiousAdamW(torch.optim.Optimizer):
         return loss
 
 
-class HyperballOptimizer(torch.optim.Optimizer):
+class HyperballOptimizer(_FP32StateOptimizer):
     """Polar/normalized steps projected to each parameter's initial Frobenius sphere."""
     def __init__(self, params: Iterable, lr: float = 1e-3, momentum: float = 0.95,
                  ns_steps: int = 5, ns_mode: str = "polar_express", weight_decay: float = 0.0,
@@ -336,6 +380,22 @@ class HyperballOptimizer(torch.optim.Optimizer):
             for p in group["params"]:
                 self.state[p]["radius"] = p.detach().float().norm()
 
+    def add_param_group(self, param_group: dict):
+        super().add_param_group(param_group)
+        group = self.param_groups[-1]
+        if group["weight_decay"] != 0:
+            raise ValueError("HyperballOptimizer requires zero weight decay in every group")
+        for p in group["params"]:
+            if "radius" not in self.state[p]:
+                self.state[p]["radius"] = p.detach().float().norm()
+
+    @torch.no_grad()
+    def refresh_radii(self) -> None:
+        """Recompute stored FP32 sphere radii from current parameter weights."""
+        for group in self.param_groups:
+            for p in group["params"]:
+                self.state[p]["radius"] = p.detach().float().norm()
+
     @torch.no_grad()
     def step(self, closure=None):
         loss = None
@@ -349,6 +409,11 @@ class HyperballOptimizer(torch.optim.Optimizer):
                 if p.grad.is_sparse:
                     raise ValueError("HyperballOptimizer requires dense gradients")
                 state = self.state[p]
+                if "radius" not in state:
+                    state["radius"] = p.detach().float().norm()
+                else:
+                    state["radius"] = torch.as_tensor(state["radius"], device=p.device, dtype=torch.float32)
+                radius = state["radius"]
                 g = p.grad.float()
                 if "momentum_buffer" not in state:
                     state["momentum_buffer"] = torch.zeros_like(g)
@@ -361,7 +426,7 @@ class HyperballOptimizer(torch.optim.Optimizer):
                 candidate = p.float() - group["lr"] * update
                 norm = candidate.norm()
                 # If a step hits the origin, the old point remains a valid sphere point.
-                candidate = torch.where(norm > 0, candidate / torch.where(norm > 0, norm, torch.ones_like(norm)) * state["radius"], p.float())
+                candidate = torch.where(norm > 0, candidate / torch.where(norm > 0, norm, torch.ones_like(norm)) * radius, p.float())
                 p.copy_(candidate.to(p.dtype))
         return loss
 
@@ -376,6 +441,56 @@ def _unwrap_weight(module):
     return getattr(module, "weight", module)
 
 
+def _sync_layer_peaks_ddp(
+    peaks: dict[int, float], num_layers: int, device: torch.device,
+) -> dict[int, float]:
+    """Synchronize layer attention logit peaks across DDP ranks via all_reduce(MAX)."""
+    nonfinite = any(not math.isfinite(float(v)) for v in peaks.values())
+    if not (torch.distributed.is_available() and torch.distributed.is_initialized()
+            and torch.distributed.get_world_size() > 1):
+        if nonfinite:
+            raise ValueError("Nonfinite attention logits cannot be corrected by clipping")
+        return peaks
+    vec = torch.zeros(num_layers + 1, dtype=torch.float64, device=device)
+    for idx, val in peaks.items():
+        if not math.isfinite(float(val)):
+            vec[-1] = 1.0
+        elif 0 <= idx < num_layers:
+            vec[idx] = max(float(vec[idx].item()), float(val))
+    if nonfinite:
+        vec[-1] = 1.0
+    torch.distributed.all_reduce(vec, op=torch.distributed.ReduceOp.MAX)
+    if float(vec[-1].item()) > 0.0:
+        raise ValueError("Nonfinite attention logits cannot be corrected by clipping")
+    return {i: float(vec[i].item()) for i in range(num_layers) if float(vec[i].item()) > 0.0}
+
+
+def _collect_qk_clip_pairs(module: nn.Module) -> list[tuple[Tensor, ...]]:
+    """Collect Q/K weight tensors (and optional QK norms / MLA k_rope) for a mixer."""
+    pairs: list[tuple[Tensor, ...]] = []
+    for qname, kname in (("q_proj", "k_proj"), ("W_q", "W_k"), ("wq", "wk"), ("q_up", "k_up"), ("q_b_proj", "kv_b_proj")):
+        q, k = getattr(module, qname, None), getattr(module, kname, None)
+        qw, kw = _unwrap_weight(q), _unwrap_weight(k)
+        if isinstance(qw, Tensor) and isinstance(kw, Tensor):
+            targets = [qw, kw]
+            if qname == "q_up":
+                k_rope = getattr(module, "k_rope", None)
+                if k_rope is not None:
+                    krw = _unwrap_weight(k_rope)
+                    if isinstance(krw, Tensor):
+                        targets.append(krw)
+            for norm_name in ("q_norm", "k_norm"):
+                norm_mod = getattr(module, norm_name, None)
+                if norm_mod is not None and not isinstance(norm_mod, nn.Identity):
+                    nw = _unwrap_weight(norm_mod)
+                    if not isinstance(nw, Tensor):
+                        raise ValueError("Cannot apply QK-clip to parameter-free normalized Q/K projections")
+                    targets.append(nw)
+            pairs.append(tuple(targets))
+            break
+    return pairs
+
+
 @torch.no_grad()
 def apply_qk_clip(model: nn.Module, max_logits_by_layer: dict[int, float], tau: float = 100.0) -> int:
     """Scale separate Q/K projection weights once per layer exceeding tau."""
@@ -384,28 +499,15 @@ def apply_qk_clip(model: nn.Module, max_logits_by_layer: dict[int, float], tau: 
     layers = getattr(model, "layers", getattr(model, "blocks", None))
     if layers is None:
         return 0
+    dev = next((p.device for p in model.parameters()), torch.device("cpu"))
+    synced_peaks = _sync_layer_peaks_ddp(max_logits_by_layer, len(layers), dev)
     clipped = 0
-    for index, peak in max_logits_by_layer.items():
-        if not math.isfinite(float(peak)):
-            raise ValueError("Nonfinite attention logits cannot be corrected by clipping")
+    for index, peak in synced_peaks.items():
         if peak <= tau or index < 0 or index >= len(layers):
             continue
-        pairs = []
+        pairs: list[tuple[Tensor, ...]] = []
         for module in layers[index].modules():
-            for qname, kname in (("q_proj", "k_proj"), ("W_q", "W_k"), ("wq", "wk")):
-                q, k = getattr(module, qname, None), getattr(module, kname, None)
-                qw, kw = _unwrap_weight(q), _unwrap_weight(k)
-                if isinstance(qw, Tensor) and isinstance(kw, Tensor):
-                    targets = [qw, kw]
-                    for norm_name in ("q_norm", "k_norm"):
-                        norm_mod = getattr(module, norm_name, None)
-                        if norm_mod is not None and not isinstance(norm_mod, nn.Identity):
-                            nw = _unwrap_weight(norm_mod)
-                            if not isinstance(nw, Tensor):
-                                raise ValueError("Cannot apply QK-clip to parameter-free normalized Q/K projections")
-                            targets.append(nw)
-                    pairs.append(tuple(targets))
-                    break
+            pairs.extend(_collect_qk_clip_pairs(module))
         seen = set()
         factor = math.sqrt(tau / float(peak))
         for targets in pairs:
@@ -505,7 +607,7 @@ def _eigenbasis(x):
     return torch.linalg.eigh(source).eigenvectors.to(x.device)
 
 
-class _ReferenceOptimizer(torch.optim.Optimizer):
+class _ReferenceOptimizer(_FP32StateOptimizer):
     """Shared dense-gradient/FP32 state handling for portable reference updates."""
     def __init__(self, params, lr, weight_decay, **options):
         if not math.isfinite(lr) or lr < 0 or not math.isfinite(weight_decay) or weight_decay < 0:
@@ -740,8 +842,9 @@ class GaLoreOptimizer(_ReferenceOptimizer):
 class ScheduleFreeAdamW(_ReferenceOptimizer):
     """Schedule-free AdamW with training iterate y and averaged evaluation x.
 
-    Call eval() before validation/checkpointing evaluation weights and train()
-    before continuing optimization. Mode and z are serialized in optimizer state.
+    Call eval() or use ``with opt.eval_mode():`` before validation/checkpointing
+    evaluation weights, and train() before continuing optimization. Mode, x, and
+    z are serialized in FP32 inside optimizer state.
     """
     def __init__(self, params, lr=1e-3, betas=(0.9, 0.999), eps=1e-8,
                  weight_decay=0.01, warmup_steps=0):
@@ -750,26 +853,47 @@ class ScheduleFreeAdamW(_ReferenceOptimizer):
         super().__init__(params, lr, weight_decay, betas=betas, eps=eps,
                          warmup_steps=warmup_steps, train_mode=True, k=0, weight_sum=0., lr_max=0.)
 
+    def _switch_group_mode(self, group: dict, *, train_mode: bool) -> None:
+        if bool(group.get('train_mode', True)) == train_mode:
+            return
+        beta = group['betas'][0]
+        for p in group['params']:
+            s = self.state[p]
+            if 'x' in s and 'z' in s:
+                x_fp32 = s['x'].to(device=p.device, dtype=torch.float32)
+                z_fp32 = s['z'].to(device=p.device, dtype=torch.float32)
+                if train_mode:
+                    p.copy_(z_fp32.lerp(x_fp32, beta).to(p.dtype))
+                else:
+                    p.copy_(x_fp32.to(p.dtype))
+            elif 'z' in s:
+                alpha = 1 - beta if train_mode else 1 - 1 / beta
+                p.lerp_(s['z'].to(device=p.device, dtype=p.dtype), alpha)
+        group['train_mode'] = train_mode
+
     @torch.no_grad()
     def eval(self):
         for group in self.param_groups:
-            if group['train_mode']:
-                beta = group['betas'][0]
-                for p in group['params']:
-                    if 'z' in self.state[p]:
-                        p.lerp_(self.state[p]['z'].to(p.dtype), 1 - 1 / beta)
-                group['train_mode'] = False
+            self._switch_group_mode(group, train_mode=False)
         return self
 
     @torch.no_grad()
     def train(self):
         for group in self.param_groups:
-            if not group['train_mode']:
-                for p in group['params']:
-                    if 'z' in self.state[p]:
-                        p.lerp_(self.state[p]['z'].to(p.dtype), 1 - group['betas'][0])
-                group['train_mode'] = True
+            self._switch_group_mode(group, train_mode=True)
         return self
+
+    @contextlib.contextmanager
+    def eval_mode(self):
+        prev_modes = [bool(group.get('train_mode', True)) for group in self.param_groups]
+        self.eval()
+        try:
+            yield self
+        finally:
+            with torch.no_grad():
+                for group, was_train in zip(self.param_groups, prev_modes):
+                    if was_train:
+                        self._switch_group_mode(group, train_mode=True)
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -793,16 +917,23 @@ class ScheduleFreeAdamW(_ReferenceOptimizer):
                 if p.grad.is_sparse:
                     raise ValueError("Dense gradients required")
                 s, g = self.state[p], p.grad.float()
-                s['z'] = s.get('z', p.detach().float().clone()).float()
-                s['exp_avg_sq'] = s.get('exp_avg_sq', torch.zeros_like(g)).float()
+                if 'z' not in s:
+                    s['z'] = p.detach().float().clone()
+                else:
+                    s['z'] = s['z'].to(device=p.device, dtype=torch.float32)
+                if 'x' not in s:
+                    s['x'] = p.detach().float().clone()
+                else:
+                    s['x'] = s['x'].to(device=p.device, dtype=torch.float32)
+                s['exp_avg_sq'] = s.get('exp_avg_sq', torch.zeros_like(g)).to(device=p.device, dtype=torch.float32)
                 s['step'] = s.get('step', 0) + 1
                 s['exp_avg_sq'].lerp_(g.square(), 1 - beta2)
+                y_cur = s['z'].lerp(s['x'], beta)
                 update = g / ((s['exp_avg_sq'] / (1 - beta2 ** s['step'])).sqrt() + group['eps'])
-                update.add_(p.float(), alpha=group['weight_decay'])
-                y = p.float().lerp(s['z'], c)
-                y.add_(update, alpha=lr * (beta * (1 - c) - 1))
+                update.add_(y_cur, alpha=group['weight_decay'])
                 s['z'].add_(update, alpha=-lr)
-                p.copy_(y.to(p.dtype))
+                s['x'].lerp_(s['z'], c)
+                p.copy_(s['z'].lerp(s['x'], beta).to(p.dtype))
         return loss
 
 
@@ -904,6 +1035,18 @@ class HybridOptimizer:
                 optimizer.eval()
         return self
 
+    @contextlib.contextmanager
+    def eval_mode(self):
+        with contextlib.ExitStack() as stack:
+            for optimizer in self.optimizers:
+                if hasattr(optimizer, "eval_mode"):
+                    stack.enter_context(optimizer.eval_mode())
+                elif hasattr(optimizer, "eval"):
+                    optimizer.eval()
+                    if hasattr(optimizer, "train"):
+                        stack.callback(optimizer.train)
+            yield self
+
     def state_dict(self):
         return {"version": 1, "optimizers": [o.state_dict() for o in self.optimizers],
                 "types": [type(o).__name__ for o in self.optimizers]}
@@ -916,55 +1059,200 @@ class HybridOptimizer:
             optimizer.load_state_dict(state)
 
 
+def _default_qk_clip_tau(model: nn.Module) -> float:
+    """Compute a realistic default QK-clip threshold scaled to head geometry."""
+    layers = getattr(model, "layers", getattr(model, "blocks", ()))
+    head_dims: list[int] = []
+    for layer in layers:
+        for module in layer.modules():
+            hd = getattr(module, "head_dim", None)
+            if isinstance(hd, int) and not isinstance(hd, bool) and hd > 0:
+                rd = getattr(module, "rope_dim", 0)
+                head_dims.append(hd + (rd if isinstance(rd, int) and not isinstance(rd, bool) and rd > 0 else 0))
+    if not head_dims:
+        cfg_hd = getattr(getattr(model, "config", None), "head_dim", 8)
+        ref_hd = cfg_hd if isinstance(cfg_hd, int) and not isinstance(cfg_hd, bool) and cfg_hd > 0 else 8
+    else:
+        ref_hd = max(head_dims)
+    return round(max(2.85, 1.01 * math.sqrt(ref_hd)), 4)
+
+
+def _per_head_norm_peaks(
+    output: Tensor,
+    *,
+    head_dim: int,
+    num_heads: int | None = None,
+    slice_start: int = 0,
+    slice_len: int | None = None,
+    head_stride: int | None = None,
+) -> Tensor:
+    """Compute per-head L2 norm maxima without inflating across concatenated heads."""
+    out_f = output.detach().float()
+    if not bool(torch.isfinite(out_f).all()):
+        raise ValueError("Cannot bound nonfinite Q/K outputs")
+    last = out_f.shape[-1]
+    if head_stride is not None and head_stride > 0 and last % head_stride == 0:
+        h_cnt = last // head_stride
+        reshaped = out_f.reshape(-1, h_cnt, head_stride)
+        if slice_len is not None:
+            reshaped = reshaped[..., slice_start:slice_start + slice_len]
+        return reshaped.norm(dim=-1).amax(dim=0)
+    if out_f.ndim == 4 and last == head_dim:
+        # Post-QKNorm layout is [batch, heads, seq_len, head_dim].
+        return out_f.norm(dim=-1).amax(dim=(0, 2))
+    if isinstance(num_heads, int) and not isinstance(num_heads, bool) and num_heads >= 1 and last % num_heads == 0:
+        eff_d = last // num_heads
+        return out_f.reshape(-1, num_heads, eff_d).norm(dim=-1).amax(dim=0)
+    if head_dim > 1 and last >= head_dim and last % head_dim == 0:
+        h_cnt = last // head_dim
+        return out_f.reshape(-1, h_cnt, head_dim).norm(dim=-1).amax(dim=0)
+    return out_f.reshape(-1, 1, last).norm(dim=-1).amax(dim=0)
+
+
+def _ensure_qk_clip_monitor(model: nn.Module) -> dict[tuple[int, int], dict[str, Any]]:
+    """Attach per-head Q/K norm forward hooks once per model for QK-clipping."""
+    if hasattr(model, "_muon_clip_monitor"):
+        return model._muon_clip_monitor
+    records: dict[tuple[int, int], dict[str, Any]] = {}
+    layers = getattr(model, "layers", getattr(model, "blocks", []))
+    cfg_hd = getattr(getattr(model, "config", None), "head_dim", 1)
+    for index, layer in enumerate(layers):
+        for module in layer.modules():
+            for qname, kname in (("q_proj", "k_proj"), ("W_q", "W_k"), ("wq", "wk"), ("q_up", "k_up"), ("q_b_proj", "kv_b_proj")):
+                q, k = getattr(module, qname, None), getattr(module, kname, None)
+                if not isinstance(q, nn.Module) or not isinstance(k, nn.Module):
+                    continue
+                key = (index, id(module))
+                if qname == "q_up":
+                    d = getattr(module, "head_dim", cfg_hd)
+                    r = getattr(module, "rope_dim", 0)
+                    n_h = getattr(module, "n_heads", None)
+                    eff_hd = max(1, d + r)
+                    q_norm = getattr(module, "q_norm", None)
+                    k_norm = getattr(module, "k_norm", None)
+                    has_qn = q_norm is not None and not isinstance(q_norm, nn.Identity)
+                    has_kn = k_norm is not None and not isinstance(k_norm, nn.Identity)
+                    if has_qn:
+                        def cap_qn(mod, args, output, key=key, d=d, n_h=n_h, eff_hd=eff_hd):
+                            if mod.training and isinstance(output, Tensor) and output.numel():
+                                vec = _per_head_norm_peaks(output, head_dim=d, num_heads=n_h)
+                                row = records.setdefault(key, {"head_dim": eff_hd})
+                                row["q_nope"] = torch.maximum(row["q_nope"], vec) if "q_nope" in row else vec
+                        q_norm.register_forward_hook(cap_qn)
+                    if not has_qn or r > 0:
+                        def cap_qup(mod, args, output, key=key, d=d, r=r, n_h=n_h, has_qn=has_qn, eff_hd=eff_hd):
+                            if mod.training and isinstance(output, Tensor) and output.numel():
+                                row = records.setdefault(key, {"head_dim": eff_hd})
+                                if not has_qn:
+                                    vec = _per_head_norm_peaks(output, head_dim=d + r, num_heads=n_h, head_stride=d + r)
+                                    row["q"] = torch.maximum(row["q"], vec) if "q" in row else vec
+                                else:
+                                    vec_r = _per_head_norm_peaks(output, head_dim=r, num_heads=n_h, slice_start=d, slice_len=r, head_stride=d + r)
+                                    row["qr"] = torch.maximum(row["qr"], vec_r) if "qr" in row else vec_r
+                        q.register_forward_hook(cap_qup)
+                    k_hook = k_norm if has_kn else k
+                    def cap_k(mod, args, output, key=key, d=d, n_h=n_h, eff_hd=eff_hd):
+                        if mod.training and isinstance(output, Tensor) and output.numel():
+                            vec = _per_head_norm_peaks(output, head_dim=d, num_heads=n_h)
+                            row = records.setdefault(key, {"head_dim": eff_hd})
+                            row["k_nope"] = torch.maximum(row["k_nope"], vec) if "k_nope" in row else vec
+                    k_hook.register_forward_hook(cap_k)
+                    kv_ln = getattr(module, "kv_latent_norm", None)
+                    if isinstance(kv_ln, nn.Module):
+                        def cap_ckv(mod, args, output, key=key, k_mod=k, d=d, n_h=n_h, eff_hd=eff_hd):
+                            if mod.training and isinstance(output, Tensor) and output.numel():
+                                out_f = output.detach().float()
+                                if not bool(torch.isfinite(out_f).all()):
+                                    raise ValueError("Cannot bound nonfinite Q/K outputs")
+                                peak_ckv = out_f.norm(dim=-1).amax()
+                                row = records.setdefault(key, {"head_dim": eff_hd})
+                                row["ckv"] = torch.maximum(row["ckv"], peak_ckv) if "ckv" in row else peak_ckv
+                                row["k_up_mod"] = k_mod
+                                row["k_nope_dim"] = d
+                                row["mla_n_heads"] = n_h
+                        kv_ln.register_forward_hook(cap_ckv)
+                    k_rope = getattr(module, "k_rope", None)
+                    if isinstance(k_rope, nn.Module):
+                        def cap_kr(mod, args, output, key=key, r=r, eff_hd=eff_hd):
+                            if mod.training and isinstance(output, Tensor) and output.numel():
+                                vec = _per_head_norm_peaks(output, head_dim=max(1, r), num_heads=1)
+                                row = records.setdefault(key, {"head_dim": eff_hd})
+                                row["kr"] = torch.maximum(row["kr"], vec) if "kr" in row else vec
+                        k_rope.register_forward_hook(cap_kr)
+                else:
+                    head_dim = getattr(module, "head_dim", cfg_hd)
+                    n_q_heads = getattr(module, "query_heads", getattr(module, "n_heads", None))
+                    n_k_heads = getattr(module, "n_kv_heads", getattr(module, "n_heads", None))
+                    for kind, projection, norm_name, nh in (
+                        ("q", q, "q_norm", n_q_heads),
+                        ("k", k, "k_norm", n_k_heads),
+                    ):
+                        norm_mod = getattr(module, norm_name, None)
+                        hook_mod = norm_mod if (norm_mod is not None and not isinstance(norm_mod, nn.Identity)) else projection
+                        def capture(mod, args, output, key=key, kind=kind, head_dim=head_dim, nh=nh):
+                            if mod.training and isinstance(output, Tensor) and output.numel():
+                                vec = _per_head_norm_peaks(output, head_dim=head_dim, num_heads=nh)
+                                row = records.setdefault(key, {"head_dim": head_dim})
+                                row[kind] = torch.maximum(row[kind], vec) if kind in row else vec
+                        hook_mod.register_forward_hook(capture)
+                break
+    model._muon_clip_monitor = records
+    return records
+
+
+def _collect_qk_clip_bounds(records: dict[tuple[int, int], dict[str, Any]]) -> dict[int, float]:
+    """Reduce recorded per-head Q/K norm peaks into layerwise logit bounds."""
+    peaks: dict[int, float] = {}
+    for (index, _), row in records.items():
+        q_vec = row.get("q")
+        if q_vec is None and "q_nope" in row:
+            q_vec = torch.hypot(row["q_nope"], row["qr"]) if "qr" in row else row["q_nope"]
+        k_vec = row.get("k")
+        if k_vec is None:
+            k_nope = row.get("k_nope")
+            if k_nope is None and "ckv" in row and "k_up_mod" in row:
+                kw = _unwrap_weight(row["k_up_mod"])
+                if isinstance(kw, Tensor):
+                    h_cnt = row.get("mla_n_heads") or 1
+                    d_nope = row.get("k_nope_dim") or 1
+                    k_nope = row["ckv"] * kw.detach().float().reshape(h_cnt, d_nope, -1).flatten(1).norm(dim=-1)
+            if k_nope is not None:
+                k_vec = torch.hypot(k_nope, row["kr"].expand_as(k_nope)) if "kr" in row else k_nope
+        if q_vec is not None and k_vec is not None:
+            hq, hk = q_vec.numel(), k_vec.numel()
+            if hq != hk and hk > 0 and hq % hk == 0:
+                k_vec = k_vec.repeat_interleave(hq // hk)
+            if q_vec.shape == k_vec.shape:
+                bound = float((q_vec * k_vec).amax().item() / math.sqrt(row["head_dim"]))
+            else:
+                bound = float(q_vec.amax().item() * k_vec.amax().item() / math.sqrt(row["head_dim"]))
+            peaks[index] = max(peaks.get(index, 0.0), bound)
+    return peaks
+
+
 class MuonClip(HybridOptimizer):
     """Muon/AdamW facade applying QK clipping after every optimizer step.
 
-    Projection output norms provide conservative Cauchy-Schwarz logit bounds
-    for ordinary scaled dot-product attention. Callers with transformed Q/K
-    (for example learned QK normalization) should supply measured logit peaks
-    through ``step(max_logits_by_layer=...)``. Hooks are shared per model.
+    Projection output norms provide per-head Cauchy-Schwarz logit bounds for
+    ordinary scaled dot-product and MLA attention without head-concatenation
+    inflation, and synchronize peak bounds across DDP ranks. Callers with
+    custom Q/K transforms may supply measured peaks via
+    ``step(max_logits_by_layer=...)``. Hooks are shared per model.
     """
-    def __init__(self, optimizers, model, tau=100.0):
+    def __init__(self, optimizers, model, tau: float | str | None = 100.0):
         super().__init__(optimizers)
-        if not math.isfinite(tau) or tau <= 0:
+        if tau is None:
+            tau = 100.0
+        elif tau == "auto":
+            tau = _default_qk_clip_tau(model)
+        if isinstance(tau, bool) or not isinstance(tau, (int, float)) or not math.isfinite(tau) or tau <= 0:
             raise ValueError("tau must be finite and positive")
-        self.model, self.tau = model, tau
-        if not hasattr(model, '_muon_clip_monitor'):
-            records = {}
-            layers = getattr(model, 'layers', getattr(model, 'blocks', []))
-            for index, layer in enumerate(layers):
-                for module in layer.modules():
-                    for qname, kname in (("q_proj", "k_proj"), ("W_q", "W_k"), ("wq", "wk")):
-                        q, k = getattr(module, qname, None), getattr(module, kname, None)
-                        if not isinstance(q, nn.Module) or not isinstance(k, nn.Module):
-                            continue
-                        key = (index, id(module))
-                        head_dim = getattr(module, 'head_dim', getattr(getattr(model, 'config', None), 'head_dim', 1))
-                        for kind, projection, norm_name in (("q", q, "q_norm"), ("k", k, "k_norm")):
-                            norm_mod = getattr(module, norm_name, None)
-                            hook_mod = norm_mod if (norm_mod is not None and not isinstance(norm_mod, nn.Identity)) else projection
-                            def capture(mod, args, output, key=key, kind=kind, head_dim=head_dim):
-                                if mod.training and isinstance(output, Tensor) and output.numel():
-                                    peak = float(output.detach().float().norm(dim=-1).amax())
-                                    if not math.isfinite(peak):
-                                        raise ValueError("Cannot bound nonfinite Q/K outputs")
-                                    row = records.setdefault(key, {"head_dim": head_dim})
-                                    row[kind] = max(row.get(kind, 0.), peak)
-                            hook_mod.register_forward_hook(capture)
-                        break
-            model._muon_clip_monitor = records
-        self._bounds = model._muon_clip_monitor
+        self.model, self.tau = model, float(tau)
+        self._bounds = _ensure_qk_clip_monitor(model)
 
     def step(self, closure=None, step_fraction=None, max_logits_by_layer=None):
         loss = super().step(closure=closure, step_fraction=step_fraction)
-        peaks = {}
-        if max_logits_by_layer is None:
-            for (index, _), row in self._bounds.items():
-                if 'q' in row and 'k' in row:
-                    bound = row['q'] * row['k'] / math.sqrt(row['head_dim'])
-                    peaks[index] = max(peaks.get(index, 0.), bound)
-        else:
-            peaks = max_logits_by_layer
+        peaks = _collect_qk_clip_bounds(self._bounds) if max_logits_by_layer is None else max_logits_by_layer
         apply_qk_clip(self.model, peaks, self.tau)
         self._bounds.clear()
         return loss
@@ -974,10 +1262,10 @@ class MuonClip(HybridOptimizer):
 
     def load_state_dict(self, state_dict):
         tau = state_dict.get("qk_clip_tau", self.tau)
-        if not math.isfinite(tau) or tau <= 0:
+        if isinstance(tau, bool) or not isinstance(tau, (int, float)) or not math.isfinite(tau) or tau <= 0:
             raise ValueError("Invalid clipping threshold in checkpoint")
         super().load_state_dict(state_dict)
-        self.tau = tau
+        self.tau = float(tau)
         self._bounds.clear()
 
 
@@ -997,7 +1285,7 @@ def _apply_muon_scaled_update(
     p.add_(update.to(p.dtype), alpha=-lr * scale)
 
 
-class PSGDKron(torch.optim.Optimizer):
+class PSGDKron(_FP32StateOptimizer):
     """Kronecker-factored Preconditioned SGD on 2D matrices with diagonal fallback."""
     def __init__(self, params: Iterable, lr: float = 1e-3, momentum: float = 0.9,
                  lr_q: float = 0.05, weight_decay: float = 0.01, eps: float = 1e-8,
@@ -1075,7 +1363,7 @@ def _inv_fourth_root(mat: Tensor, eps: float) -> Tensor:
     return ((evecs * inv_quarter) @ evecs.T).to(device=mat.device, dtype=torch.float32)
 
 
-class Shampoo(torch.optim.Optimizer):
+class Shampoo(_FP32StateOptimizer):
     """Kronecker second-moment preconditioning via FP64 inverse fourth roots."""
     def __init__(self, params: Iterable, lr: float = 1e-3, momentum: float = 0.9,
                  beta2: float = 0.99, eps: float = 1e-6, weight_decay: float = 0.01,
@@ -1134,7 +1422,7 @@ class Shampoo(torch.optim.Optimizer):
         return loss
 
 
-class NewtonMuon(torch.optim.Optimizer):
+class NewtonMuon(_FP32StateOptimizer):
     """Elementwise Adam-preconditioned gradient orthogonalized via Polar Express."""
     def __init__(self, params: Iterable, lr: float = 1e-3,
                  betas: tuple[float, float] = (0.95, 0.999), eps: float = 1e-8,
@@ -1184,12 +1472,254 @@ class NewtonMuon(torch.optim.Optimizer):
         return loss
 
 
+def _hyperball_step(
+    w: Tensor, direction: Tensor, radius: Tensor, lr: float, eps: float,
+    *, per_slice: bool = False,
+) -> Tensor:
+    """Apply Frobenius hyperball step scaled to ||W_0||_F and retract onto radius."""
+    if lr == 0:
+        return w
+    dim = (-2, -1) if per_slice else None
+    u_norm = direction.norm(dim=dim, keepdim=per_slice)
+    safe_u = torch.where(u_norm > 0, u_norm.clamp_min(eps), torch.ones_like(u_norm))
+    step_scale = torch.where((u_norm > 0) & (radius > 0), radius / safe_u, torch.zeros_like(u_norm))
+    w_prime = w - lr * direction * step_scale
+    wp_norm = w_prime.norm(dim=dim, keepdim=per_slice)
+    safe_wp = torch.where(wp_norm > 0, wp_norm.clamp_min(eps), torch.ones_like(wp_norm))
+    projected = w_prime * (radius / safe_wp)
+    return torch.where((wp_norm > 0) & (u_norm > 0) & (radius > 0), projected, w)
+
+
+class MuonH(_FP32StateOptimizer):
+    """Marin MuonH: Frobenius-hyperball Muon + AdamH + Adam.
+
+    Parameter groups use ``group_type`` in ``{"adam", "adamh", "muonh", "auto"}``:
+    - ``adam``: AdamW for embeddings, MoE routers, head gates, and 1D/scalar parameters.
+    - ``adamh``: Frobenius-hyperball Adam for ``lm_head``/unembed projections.
+    - ``muonh``: Frobenius-hyperball Muon (Nesterov momentum + 5-step quintic NS) for 2D
+      matrices and per-expert slices of 3D routed expert tensors.
+    """
+
+    def __init__(
+        self,
+        params: Iterable,
+        lr: float = 1e-3,
+        momentum: float = 0.95,
+        nesterov: bool = True,
+        ns_steps: int = 5,
+        ns_mode: str = "quintic",
+        betas: tuple[float, float] = (0.9, 0.999),
+        eps: float = 1e-8,
+        weight_decay: float = 0.01,
+        adam_lr: float | None = None,
+        adamh_lr: float | None = None,
+        group_type: str = "auto",
+    ):
+        if (isinstance(ns_steps, bool) or not isinstance(ns_steps, int) or ns_steps < 1
+                or ns_mode not in ("quintic", "polar_express")
+                or not math.isfinite(lr) or lr < 0
+                or not math.isfinite(weight_decay) or weight_decay < 0
+                or not math.isfinite(momentum) or not 0 <= momentum < 1
+                or not math.isfinite(eps) or eps <= 0
+                or len(betas) != 2 or not all(math.isfinite(b) and 0 <= b < 1 for b in betas)
+                or group_type not in ("auto", "adam", "adamh", "muonh")):
+            raise ValueError("Invalid MuonH hyperparameters")
+        for extra_lr in (adam_lr, adamh_lr):
+            if extra_lr is not None and (not math.isfinite(extra_lr) or extra_lr < 0):
+                raise ValueError("Invalid MuonH group learning rate")
+        super().__init__(
+            params,
+            dict(
+                lr=float(lr),
+                momentum=float(momentum),
+                nesterov=bool(nesterov),
+                ns_steps=ns_steps,
+                ns_mode=ns_mode,
+                betas=tuple(float(b) for b in betas),
+                eps=float(eps),
+                weight_decay=float(weight_decay),
+                group_type=group_type,
+            ),
+        )
+        for group in self.param_groups:
+            gtype = self._resolve_group_type(group)
+            group["group_type"] = gtype
+            if gtype in ("adamh", "muonh"):
+                group["weight_decay"] = 0.0
+            elif gtype == "adam" and adam_lr is not None and group.get("lr") == lr:
+                group["lr"] = float(adam_lr)
+            if gtype == "adamh" and adamh_lr is not None and group.get("lr") == lr:
+                group["lr"] = float(adamh_lr)
+        self.refresh_radii()
+
+    @staticmethod
+    def _resolve_group_type(group: dict[str, Any]) -> str:
+        gtype = group.get("group_type", "auto")
+        if gtype not in ("auto", "adam", "adamh", "muonh"):
+            raise ValueError(f"Unknown MuonH group_type: {gtype!r}")
+        if gtype != "auto":
+            return gtype
+        role = group.get("role")
+        if role == "lm_head":
+            return "adamh"
+        if role == "matrix_muon":
+            return "muonh"
+        if role is not None:
+            return "adam"
+        return "auto"
+
+    @staticmethod
+    def _effective_mode(group: dict[str, Any], p: Tensor) -> str:
+        gtype = group.get("group_type", "auto")
+        if gtype == "auto":
+            return "muonh" if p.ndim in (2, 3) else "adam"
+        if gtype == "muonh" and p.ndim not in (2, 3):
+            raise ValueError("MuonH 'muonh' group requires 2D or 3D parameters")
+        return gtype
+
+    @staticmethod
+    def _compute_radius(p: Tensor, *, per_slice: bool) -> Tensor:
+        pf = p.detach().float()
+        return pf.norm(dim=(-2, -1), keepdim=True) if per_slice else pf.norm()
+
+    def _param_radius(self, p: Tensor, state: dict[str, Any], *, per_slice: bool) -> Tensor:
+        if "radius" not in state:
+            state["radius"] = self._compute_radius(p, per_slice=per_slice)
+        else:
+            r = torch.as_tensor(state["radius"], device=p.device, dtype=torch.float32)
+            if per_slice and r.ndim != p.ndim:
+                r = r.reshape(p.shape[0], 1, 1)
+            state["radius"] = r
+        return state["radius"]
+
+    def add_param_group(self, param_group: dict):
+        super().add_param_group(param_group)
+        group = self.param_groups[-1]
+        gtype = self._resolve_group_type(group)
+        group["group_type"] = gtype
+        if gtype in ("adamh", "muonh"):
+            group["weight_decay"] = 0.0
+        for p in group["params"]:
+            mode = self._effective_mode(group, p)
+            if mode in ("adamh", "muonh") and "radius" not in self.state[p]:
+                self.state[p]["radius"] = self._compute_radius(p, per_slice=(mode == "muonh" and p.ndim == 3))
+
+    @torch.no_grad()
+    def refresh_radii(self) -> None:
+        """Recompute stored FP32 Frobenius sphere radii from current parameter weights."""
+        for group in self.param_groups:
+            for p in group["params"]:
+                mode = self._effective_mode(group, p)
+                if mode in ("adamh", "muonh"):
+                    self.state[p]["radius"] = self._compute_radius(p, per_slice=(mode == "muonh" and p.ndim == 3))
+
+    def non_hyperball_parameters(self) -> list[Tensor]:
+        """Return parameters updated by Adam (excluding hyperball matrices)."""
+        return [
+            p for group in self.param_groups for p in group["params"]
+            if self._effective_mode(group, p) == "adam"
+        ]
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+        for group in self.param_groups:
+            b1, b2 = group["betas"]
+            eps = group["eps"]
+            lr = group["lr"]
+            for p in group["params"]:
+                if p.grad is None or p.numel() == 0:
+                    continue
+                if p.grad.is_sparse:
+                    raise ValueError("MuonH requires dense gradients")
+                mode = self._effective_mode(group, p)
+                state = self.state[p]
+                for key, val in list(state.items()):
+                    if isinstance(val, Tensor) and val.is_floating_point():
+                        state[key] = val.to(device=p.device, dtype=torch.float32)
+                with torch.autocast(device_type=p.device.type, enabled=False):
+                    g = p.grad.float()
+                    w = p.float()
+                    if mode == "muonh":
+                        per_slice = p.ndim == 3
+                        radius = self._param_radius(p, state, per_slice=per_slice)
+                        buf = state.setdefault("momentum_buffer", torch.zeros_like(g)).float()
+                        buf.lerp_(g, 1.0 - group["momentum"])
+                        direction = g.lerp(buf, group["momentum"]) if group["nesterov"] else buf
+                        ortho = newton_schulz_5(direction, steps=group["ns_steps"], mode=group["ns_mode"])
+                        candidate = _hyperball_step(w, ortho, radius, lr, eps, per_slice=per_slice)
+                        p.copy_(candidate.to(p.dtype))
+                    elif mode == "adamh":
+                        radius = self._param_radius(p, state, per_slice=False)
+                        state["step"] = state.get("step", 0) + 1
+                        m_buf = state.setdefault("exp_avg", torch.zeros_like(g)).float()
+                        v_buf = state.setdefault("exp_avg_sq", torch.zeros_like(g)).float()
+                        m_buf.lerp_(g, 1.0 - b1)
+                        v_buf.lerp_(g.square(), 1.0 - b2)
+                        m_hat = m_buf / (1.0 - b1 ** state["step"])
+                        v_hat = v_buf / (1.0 - b2 ** state["step"])
+                        u = m_hat / (v_hat.sqrt() + eps)
+                        candidate = _hyperball_step(w, u, radius, lr, eps, per_slice=False)
+                        p.copy_(candidate.to(p.dtype))
+                    else:
+                        state["step"] = state.get("step", 0) + 1
+                        m_buf = state.setdefault("exp_avg", torch.zeros_like(g)).float()
+                        v_buf = state.setdefault("exp_avg_sq", torch.zeros_like(g)).float()
+                        m_buf.lerp_(g, 1.0 - b1)
+                        v_buf.lerp_(g.square(), 1.0 - b2)
+                        m_hat = m_buf / (1.0 - b1 ** state["step"])
+                        v_hat = v_buf / (1.0 - b2 ** state["step"])
+                        u = m_hat / (v_hat.sqrt() + eps)
+                        wd = group["weight_decay"]
+                        if wd != 0.0:
+                            w = w * (1.0 - lr * wd)
+                        w = w - lr * u
+                        p.copy_(w.to(p.dtype))
+        return loss
+
+
+def _infer_roles_from_named_parameters(model: nn.Module) -> dict[str, list[nn.Parameter]]:
+    """Infer parameter roles for plain nn.Modules lacking parameter_groups_by_role()."""
+    groups: dict[str, list[nn.Parameter]] = {
+        key: [] for key in (
+            "matrix_muon", "embedding", "lm_head", "router", "norm_1d", "gate_1d", "memory_no_wd",
+        )
+    }
+    embedding_ids = {id(m.weight) for m in model.modules() if isinstance(m, nn.Embedding)}
+    seen: set[int] = set()
+    for pname, p in model.named_parameters():
+        if id(p) in seen:
+            continue
+        seen.add(id(p))
+        low = pname.lower()
+        tag = getattr(p, "_lmhub_role", None)
+        if tag in groups:
+            role = tag
+        elif id(p) in embedding_ids or ("embed" in low and "unembed" not in low) or "tok_emb" in low or "wte" in low:
+            role = "embedding"
+        elif "lm_head" in low or "unembed" in low or low == "head.weight" or low.endswith(".head.weight"):
+            role = "lm_head"
+        elif "router" in low or "head_gate" in low:
+            role = "router" if p.ndim >= 2 else "gate_1d"
+        elif p.ndim < 2:
+            role = "norm_1d" if "norm" in low else "gate_1d"
+        elif p.ndim in (2, 3):
+            role = "matrix_muon"
+        else:
+            role = "gate_1d"
+        groups[role].append(p)
+    return groups
+
+
 SUPPORTED_OPTIMIZERS = ("adamw", "muon_hybrid", "normuon_hybrid", "anvil_hybrid", "streaming_muon", "cautious_adamw", "hyperball_hybrid",
                  "soap_hybrid", "dion_hybrid", "mars_hybrid", "sso_hybrid",
                  "galore_hybrid", "lion", "schedule_free", "contra_soft_muon",
                  "transport_muon", "muonr_hybrid", "polar_adamw", "scion_hybrid",
                  "echelon_hybrid", "adam_atan2", "muon_clip", "cautious_muon", "ademamix",
-                 "psgd_kron", "shampoo_hybrid", "polar_express_hybrid", "newton_muon")
+                 "psgd_kron", "shampoo_hybrid", "polar_express_hybrid", "newton_muon", "muonh")
 
 
 def build_optimizer(model, name="muon_hybrid", lr=1e-3, weight_decay=0.01, group_mode="matrix", **kwargs):
@@ -1199,7 +1729,57 @@ def build_optimizer(model, name="muon_hybrid", lr=1e-3, weight_decay=0.01, group
         raise ValueError(f"Unknown optimizer {name!r}; expected one of {supported}")
     if group_mode not in {"matrix", "headwise", "joint_qk"}:
         raise ValueError("Unknown matrix group_mode")
-    roles = model.parameter_groups_by_role()
+    roles = model.parameter_groups_by_role() if hasattr(model, "parameter_groups_by_role") else _infer_roles_from_named_parameters(model)
+    param_names = {id(p): pname.lower() for pname, p in model.named_parameters()}
+    if name == "muonh":
+        import inspect
+        allowed = set(inspect.signature(MuonH.__init__).parameters) - {"self", "params", "lr", "weight_decay", "group_type"}
+        selected = {k: v for k, v in kwargs.items() if k in allowed}
+        seen: set[int] = set()
+        non_muonh_groups: list[dict[str, Any]] = []
+        matrix: list[Tensor] = []
+        expert_3d = [
+            p for p in roles.get("gate_1d", [])
+            if p.requires_grad and p.ndim == 3 and getattr(p, "_lmhub_role", None) is None
+            and "expert" in param_names.get(id(p), "")
+        ]
+        for p in roles.get("matrix_muon", []) + expert_3d:
+            if p.requires_grad and id(p) not in seen and p.ndim in (2, 3):
+                seen.add(id(p))
+                matrix.append(p)
+        for role in ("memory_no_wd", "norm_1d", "gate_1d", "embedding", "lm_head", "router"):
+            params = []
+            for p in roles.get(role, []):
+                if p.requires_grad and id(p) not in seen:
+                    seen.add(id(p))
+                    params.append(p)
+            if not params:
+                continue
+            if role == "lm_head":
+                non_muonh_groups.append({"params": params, "group_type": "adamh", "weight_decay": 0.0, "role": role})
+            else:
+                no_wd_roles = ("memory_no_wd", "norm_1d", "gate_1d")
+                non_muonh_groups.append({
+                    "params": params,
+                    "group_type": "adam",
+                    "weight_decay": 0.0 if role in no_wd_roles else weight_decay,
+                    "role": role,
+                })
+        remaining = [p for p in model.parameters() if p.requires_grad and id(p) not in seen]
+        if remaining:
+            non_muonh_groups.append({"params": remaining, "group_type": "adam", "weight_decay": weight_decay, "role": "unclassified"})
+        if group_mode != "matrix" and matrix:
+            proxies, layout = _matrix_group_layout(model, matrix, group_mode)
+            muonh_part = _GroupedMatrixOptimizer(
+                MuonH([{"params": proxies, "group_type": "muonh", "weight_decay": 0.0, "role": "matrix_muon"}],
+                      lr=lr, weight_decay=0.0, **selected),
+                layout,
+            )
+            if not non_muonh_groups:
+                return HybridOptimizer([muonh_part])
+            return HybridOptimizer([muonh_part, MuonH(non_muonh_groups, lr=lr, weight_decay=weight_decay, **selected)])
+        all_groups = ([{"params": matrix, "group_type": "muonh", "weight_decay": 0.0, "role": "matrix_muon"}] if matrix else []) + non_muonh_groups
+        return MuonH(all_groups, lr=lr, weight_decay=weight_decay, **selected)
     protected = ("embedding", "lm_head", "router", "norm_1d", "gate_1d", "memory_no_wd")
     seen, adam_groups, matrix = set(), [], []
     # No-decay exclusions take priority even for parameters with multiple roles.
@@ -1271,6 +1851,7 @@ def build_optimizer(model, name="muon_hybrid", lr=1e-3, weight_decay=0.01, group
             optimizers.append(Muon(matrix, lr=lr, weight_decay=weight_decay, **selected))
         else:
             selected = {k: v for k, v in kwargs.items() if k in {"momentum", "nesterov", "ns_steps", "ns_mode", "scale_mode", "row_beta", "eps"}}
+            selected.setdefault("ns_mode", "quintic")
             cls = CautiousMuon if name == "cautious_muon" else Muon
             optimizers.append(cls(matrix, lr=lr, weight_decay=weight_decay,
                                    row_norm=name == "normuon_hybrid", **selected))
@@ -1279,7 +1860,7 @@ def build_optimizer(model, name="muon_hybrid", lr=1e-3, weight_decay=0.01, group
     if adam_groups:
         optimizers.append(torch.optim.AdamW(adam_groups, lr=lr, **adam_kwargs))
     if name == "muon_clip":
-        return MuonClip(optimizers, model, tau=kwargs.get("tau", 100.0))
+        return MuonClip(optimizers, model, tau=kwargs.get("tau"))
     return HybridOptimizer(optimizers)
 
 
@@ -1697,13 +2278,34 @@ class _GroupedMatrixOptimizer:
                     p.grad.zero_()
 
     @torch.no_grad()
+    def _sync_from_params(self) -> None:
+        for proxy, parts in self.layout:
+            if proxy.numel() == 0:
+                continue
+            proxy.copy_(torch.cat([p[start:end] for p, start, end in parts], dim=0))
+
+    @torch.no_grad()
+    def _sync_to_params(self) -> None:
+        for proxy, parts in self.layout:
+            offset = 0
+            for p, start, end in parts:
+                p[start:end].copy_(proxy[offset:offset + end - start])
+                offset += end - start
+
+    def _sync_group_meta(self, *, outer_to_inner: bool = False) -> None:
+        for outer, inner in zip(self.param_groups, self.optimizer.param_groups):
+            if outer_to_inner:
+                inner.update({k: v for k, v in outer.items() if k != 'params'})
+            else:
+                outer.update({k: v for k, v in inner.items() if k != 'params'})
+
+    @torch.no_grad()
     def step(self, closure=None, step_fraction=None):
         loss = None
         if closure is not None:
             with torch.enable_grad():
                 loss = closure()
-        for outer, inner in zip(self.param_groups, self.optimizer.param_groups):
-            inner.update({k: v for k, v in outer.items() if k != 'params'})
+        self._sync_group_meta(outer_to_inner=True)
         for proxy, parts in self.layout:
             if proxy.numel() == 0:
                 proxy.grad = None
@@ -1722,11 +2324,8 @@ class _GroupedMatrixOptimizer:
             self.optimizer.step(step_fraction=step_fraction)
         else:
             self.optimizer.step()
-        for proxy, parts in self.layout:
-            offset = 0
-            for p, start, end in parts:
-                p[start:end].copy_(proxy[offset:offset + end - start])
-                offset += end - start
+        self._sync_to_params()
+        self._sync_group_meta(outer_to_inner=False)
         return loss
 
     def state_dict(self):
@@ -1738,15 +2337,42 @@ class _GroupedMatrixOptimizer:
         if state_dict['layout'] != expected or state_dict.get('type') != type(self.optimizer).__name__:
             raise ValueError("Matrix grouping checkpoint layout mismatch")
         self.optimizer.load_state_dict(state_dict['optimizer'])
-        for outer, inner in zip(self.param_groups, self.optimizer.param_groups):
-            outer.update({k: v for k, v in inner.items() if k != 'params'})
+        self._sync_group_meta(outer_to_inner=False)
+        self._sync_from_params()
 
+    @torch.no_grad()
     def train(self):
+        self._sync_from_params()
         if hasattr(self.optimizer, 'train'):
             self.optimizer.train()
+        self._sync_to_params()
+        self._sync_group_meta(outer_to_inner=False)
         return self
 
+    @torch.no_grad()
     def eval(self):
+        self._sync_from_params()
         if hasattr(self.optimizer, 'eval'):
             self.optimizer.eval()
+        self._sync_to_params()
+        self._sync_group_meta(outer_to_inner=False)
         return self
+
+    @contextlib.contextmanager
+    def eval_mode(self):
+        if hasattr(self.optimizer, 'eval_mode'):
+            self._sync_from_params()
+            try:
+                with self.optimizer.eval_mode():
+                    self._sync_to_params()
+                    self._sync_group_meta(outer_to_inner=False)
+                    yield self
+            finally:
+                self._sync_to_params()
+                self._sync_group_meta(outer_to_inner=False)
+        else:
+            self.eval()
+            try:
+                yield self
+            finally:
+                self.train()

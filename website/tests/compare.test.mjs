@@ -1,6 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { addComparePreset, normalizeRadar, differingConfigKeys, amortizedStateBytes } from '../src/lib/compare.ts';
+import {
+  addComparePreset,
+  amortizedStateBytes,
+  differingConfigKeys,
+  mds6RadarAxes,
+  normalizeMds6Radar,
+  normalizeRadar,
+} from '../src/lib/compare.ts';
 test('comparison pins are unique and capped at three', () => {
   assert.deepEqual(addComparePreset(['a', 'b', 'c'], 'd'), ['a', 'b', 'c']);
   assert.deepEqual(addComparePreset(['a'], 'a'), ['a']);
@@ -25,4 +32,23 @@ test('radar amortizes fixed state at 2048 tokens instead of treating it as free'
 });
 test('configuration differences show modular axes before dimensions', () => {
   assert.deepEqual(differingConfigKeys([{d_model: 32, mixer:'gqa', pe:'rope'}, {d_model: 64, mixer:'mla', pe:'none'}]), ['mixer','pe','d_model']);
+});
+
+test('MDS-6 radar normalizes 6 diagnostic axes across [0, 1] and omits missing runs', () => {
+  assert.equal(mds6RadarAxes.length, 6);
+  assert.deepEqual(normalizeMds6Radar({ mds6: null }), [null, null, null, null, null, null]);
+  const scores = normalizeMds6Radar({
+    mds6: {
+      schema: 'lmhub-diag-v1',
+      axis_scores: {
+        recall_needle: 0.9,
+        state_tracking: 0.6,
+        copy_induction: 0.8,
+        long_context_slope: 0.7,
+        tokenizer_audit_bpb: 0.5,
+        spike_forensics: 1.2,
+      },
+    },
+  });
+  assert.deepEqual(scores, [0.9, 0.6, 0.8, 0.7, 0.5, 1]);
 });

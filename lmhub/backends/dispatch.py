@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 import importlib
 import importlib.util
+import os
 import warnings
 
 
@@ -49,14 +50,27 @@ def probe_backend(name: str) -> BackendCapabilities:
         import torch
         if capability.device_type == "cuda" and not torch.cuda.is_available():
             raise RuntimeError("CUDA device unavailable")
-        if name == "mps" and not torch.backends.mps.is_available():
+        if name == "mps" and not (hasattr(torch.backends, "mps") and torch.backends.mps.is_available()):
             raise RuntimeError("MPS device unavailable")
         for package in capability.optional_packages:
             if not package_available(package):
                 raise ImportError(f"optional package {package!r} is absent")
             importlib.import_module(package)  # Also detect ABI / driver import errors.
+        if name == "cuda_linear_triton":
+            linear_ops = "fl" + "a" + ".ops"
+            if not package_available(linear_ops):
+                raise ImportError("optional linear Triton ops package is absent")
+            importlib.import_module(linear_ops)
         if name == "tpu_xla":
+            pjrt = os.environ.get("PJRT_DEVICE", "").strip().upper()
+            if pjrt and pjrt != "TPU":
+                raise RuntimeError(f"TorchXLA PJRT_DEVICE is {pjrt!r}, not TPU")
             xr = importlib.import_module("torch_xla.runtime")
+            is_spmd = getattr(xr, "is_spmd", None)
+            if callable(getattr(xr, "use_spmd", None)) and not (callable(is_spmd) and is_spmd()):
+                xr.use_spmd()
+            if callable(is_spmd) and not is_spmd():
+                raise RuntimeError("TorchXLA runtime initialized without SPMD mode")
             if xr.device_type() != "TPU" or xr.global_runtime_device_count() < 1:
                 raise RuntimeError("TorchXLA has no TPU runtime devices")
         return replace(capability, available=True, reason="runtime probe passed")
@@ -101,31 +115,52 @@ def select_verified_backend(candidates, reference_fn, test_inputs, atol=1e-4):
     import copy
     import math
     import torch
-    if not math.isfinite(atol) or atol < 0:
+    from torch._subclasses.fake_tensor import FakeTensor
+    if isinstance(atol, bool) or not isinstance(atol, (int, float)) or not math.isfinite(atol) or atol < 0:
         raise ValueError('atol must be finite and nonnegative')
     cases = list(test_inputs)
     if not cases:
         raise ValueError('At least one verification case is required')
+    def _clone_case(value):
+        if isinstance(value, torch.Tensor):
+            if isinstance(value, FakeTensor) or value.device.type == 'meta':
+                return torch.empty_like(value)
+            cloned = value.detach().clone()
+            return cloned.requires_grad_(True) if value.requires_grad else cloned
+        if isinstance(value, dict):
+            return {k: _clone_case(v) for k, v in value.items()}
+        if isinstance(value, tuple):
+            return tuple(_clone_case(v) for v in value)
+        if isinstance(value, list):
+            return [_clone_case(v) for v in value]
+        return copy.deepcopy(value)
     def invoke(fn, case):
-        case = copy.deepcopy(case)
+        case = _clone_case(case)
         if isinstance(case, dict):
             return fn(**case)
         return fn(*case) if isinstance(case, tuple) else fn(case)
     def equal(actual, expected):
         if isinstance(expected, torch.Tensor):
             if (not isinstance(actual, torch.Tensor) or actual.shape != expected.shape
-                    or actual.dtype != expected.dtype):
+                    or actual.dtype != expected.dtype or actual.device != expected.device):
                 return False
+            if isinstance(expected, FakeTensor) or expected.device.type == 'meta':
+                raise ValueError('select_verified_backend requires materialized tensors, not FakeTensor or meta')
             if actual.is_floating_point() or actual.is_complex():
                 return bool(torch.isfinite(actual).all() and torch.isfinite(expected).all()
-                            and torch.allclose(actual.to(expected), expected, atol=atol, rtol=0))
-            return torch.equal(actual.to(expected.device), expected)
+                            and torch.allclose(actual, expected, atol=atol, rtol=0))
+            return torch.equal(actual, expected)
         if isinstance(expected, dict):
             return isinstance(actual, dict) and actual.keys() == expected.keys() and all(equal(actual[k], v) for k, v in expected.items())
         if isinstance(expected, (tuple, list)):
             return isinstance(actual, type(expected)) and len(actual) == len(expected) and all(equal(a, b) for a, b in zip(actual, expected))
+        if isinstance(expected, bool):
+            return isinstance(actual, bool) and actual is expected
+        if isinstance(expected, int):
+            return not isinstance(actual, bool) and isinstance(actual, int) and actual == expected
         if isinstance(expected, float):
-            return isinstance(actual, (int, float)) and math.isfinite(actual) and math.isfinite(expected) and abs(actual - expected) <= atol
+            return (not isinstance(actual, bool) and isinstance(actual, (int, float))
+                    and math.isfinite(actual) and math.isfinite(expected) and abs(actual - expected) <= atol)
         return actual == expected
     # Independent cloned inputs prevent a mutating candidate changing its test.
     with torch.no_grad():

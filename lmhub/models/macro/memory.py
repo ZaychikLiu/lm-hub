@@ -151,7 +151,21 @@ class CartridgePrefix(nn.Module):
             return self.values.weight.mean(0).expand(*token_ids.shape, -1)
         with torch.autocast(device_type=hidden.device.type, enabled=False):
             scores = F.linear(hidden.float(), self.keys.weight.float()) / hidden.shape[-1] ** .5
-            return (scores.softmax(-1) @ self.values.weight.float()).to(hidden.dtype)
+            out = scores.softmax(-1) @ self.values.weight.float()
+            nh, hd, _ = self.state.shape
+            width = nh * hd
+            proj_in = hidden.float()
+            if proj_in.shape[-1] < width:
+                proj_in = F.pad(proj_in, (0, width - proj_in.shape[-1]))
+            else:
+                proj_in = proj_in[..., :width]
+            head_in = proj_in.view(*hidden.shape[:-1], nh, hd)
+            state_out = torch.einsum("...hd,hdv->...hv", head_in, self.state.float()).reshape(*hidden.shape[:-1], width)
+            if state_out.shape[-1] < out.shape[-1]:
+                state_out = F.pad(state_out, (0, out.shape[-1] - state_out.shape[-1]))
+            else:
+                state_out = state_out[..., :out.shape[-1]]
+            return (out + state_out).to(hidden.dtype)
 
 
 class OverEmbeddingMemory(nn.Module):
@@ -173,3 +187,90 @@ class OverEmbeddingMemory(nn.Module):
             hashes = (hashes * 65599 + shifted).remainder(self.table_size)
             values.append(table(hashes))
         return self.proj(torch.cat(values, -1))
+
+
+def _is_prime(n: int) -> bool:
+    if n < 2:
+        return False
+    if n % 2 == 0:
+        return n == 2
+    d = 3
+    while d * d <= n:
+        if n % d == 0:
+            return False
+        d += 2
+    return True
+
+
+def _distinct_primes_le(cap: int, count: int) -> list[int]:
+    """Select distinct primes <= cap (falling back to distinct odds >= 3 if cap is tiny)."""
+    primes: list[int] = []
+    cand = cap
+    while cand >= 2 and len(primes) < count:
+        if _is_prime(cand):
+            primes.append(cand)
+        cand -= 1
+    fallback = cap if cap % 2 == 1 else max(3, cap - 1)
+    while len(primes) < count:
+        if fallback not in primes and fallback >= 2:
+            primes.append(fallback)
+        fallback = max(2, fallback - 2) if fallback > 2 else primes[-1]
+        if len(primes) < count and fallback == primes[-1]:
+            primes.append(max(2, cap))
+    return primes
+
+
+class HashedNgramMemory(nn.Module):
+    """Causal multi-order hashed n-gram memory with distinct prime tables and optional signed lookup."""
+
+    def __init__(self, config: LMConfig) -> None:
+        super().__init__()
+        self.orders = tuple(config.ngram_orders)
+        self.heads = int(config.ngram_heads)
+        self.dim = int(config.ngram_dim)
+        self.sign = bool(config.ngram_sign)
+        self.gain = float(config.ngram_gain)
+        self.eps = float(config.norm_eps)
+        self.inject = config.ngram_inject
+        cap = min(int(config.ngram_rows), max(257, int(config.vocab_size) * 2))
+        num_tables = len(self.orders) * self.heads
+        self.table_primes = tuple(_distinct_primes_le(cap, num_tables))
+        self.tables = nn.ModuleList(
+            nn.Embedding(p, self.dim) for p in self.table_primes
+        )
+        for table in self.tables:
+            nn.init.normal_(table.weight, std=config.init_std)
+            table.weight._lmhub_role = 'memory_no_wd'
+        out_dim = config.n_kv_heads * config.head_dim if self.inject == 'none' else config.d_model
+        self.proj = nn.Linear(num_tables * self.dim, out_dim, bias=False)
+        nn.init.normal_(self.proj.weight, std=config.init_std)
+
+    def forward(self, token_ids: Tensor) -> Tensor:
+        if token_ids.ndim != 2:
+            raise ValueError('HashedNgramMemory expects token IDs shaped [batch, time]')
+        length = token_ids.shape[1]
+        lookups: list[Tensor] = []
+        idx = 0
+        for order_idx, n in enumerate(self.orders):
+            for head_idx in range(self.heads):
+                table = self.tables[idx]
+                prime = self.table_primes[idx]
+                idx += 1
+                mult = 65599 + 2 * (order_idx * self.heads + head_idx)
+                hashes = torch.zeros_like(token_ids)
+                for lag in range(n):
+                    shifted = F.pad(token_ids + 1, (lag, 0))[:, :length]
+                    hashes = (hashes * mult + shifted).remainder(prime)
+                val = table(hashes)
+                if self.sign:
+                    sign_mult = 1103515245 + 2 * (order_idx * self.heads + head_idx)
+                    sh = torch.zeros_like(token_ids)
+                    for lag in range(n):
+                        shifted = F.pad(token_ids + 1, (lag, 0))[:, :length]
+                        sh = (sh * sign_mult + shifted).remainder(2147483647)
+                    sign = (1 - 2 * (sh & 1)).to(val.dtype).unsqueeze(-1)
+                    val = val * sign
+                lookups.append(val)
+        cat = torch.cat(lookups, dim=-1)
+        normed = _rms(cat, self.eps)
+        return self.proj(normed) * self.gain

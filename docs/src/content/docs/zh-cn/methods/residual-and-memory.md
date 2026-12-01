@@ -1,6 +1,6 @@
 ---
 title: 残差路径、归一化与记忆
-description: 残差路径、归一化与记忆 reference mechanisms, interfaces, and evidence boundaries.
+description: 残差路径、归一化与记忆的参考机制、接口设计与证据边界。
 ---
 
 深度路由、数值变换和外部记忆属于不同配置轴，组合后会同时改变参数与激活存储。实现位于 `lmhub/models/macro/residual.py`、`macro/memory.py`、`norms.py` 和 `lm.py`。[比较残差路径](https://zaychikliu.github.io/lm-hub/#ablations?suite=residual_highways)。

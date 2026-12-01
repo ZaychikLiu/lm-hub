@@ -5,16 +5,18 @@ The randomized Hadamard transform has deterministic signs and an explicit invers
 """
 from __future__ import annotations
 
+import contextlib
 import math
+from typing import Any
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
 
 def stochastic_round(x: Tensor, scale: Tensor, generator=None) -> Tensor:
-    """Unbiased rounding to the lattice ``scale * Z`` (positive scales only)."""
+    """Unbiased rounding to the lattice ``scale * Z`` (positive finite scales only)."""
     scale = torch.as_tensor(scale, device=x.device, dtype=torch.float32)
-    if bool((scale <= 0).any()):
+    if not bool(torch.isfinite(scale).all()) or bool((scale <= 0).any()):
         raise ValueError("scale must be positive")
     y = x.float() / scale
     lo = y.floor()
@@ -200,8 +202,67 @@ def _logits(output) -> Tensor:
     return output["logits"] if isinstance(output, dict) else output
 
 
+def _candidate_quant_linears(model: nn.Module) -> list[tuple[str, nn.Linear]]:
+    protected = set()
+    if hasattr(model, "parameter_groups_by_role"):
+        roles = model.parameter_groups_by_role()
+        for role in ("embedding", "lm_head", "router", "norm_1d", "gate_1d", "memory_no_wd"):
+            protected.update(id(p) for p in roles.get(role, []))
+    islands = ("norm", "router", "lm_head", "beta", "decay", "dt_proj")
+    return [
+        (name, module)
+        for name, module in model.named_modules()
+        if isinstance(module, nn.Linear)
+        and id(module.weight) not in protected
+        and not any(word in name.lower() for word in islands)
+        and not ("gate" in name.lower() and any(word in name.lower() for word in ("mixer", "attn", "attention")))
+    ]
+
+
+def _ste_qdq(x: Tensor, mode: str, *, stochastic_rounding: bool = False) -> Tensor:
+    q = (_four_over_six(x.float(), stochastic=stochastic_rounding, master=False)
+         if mode == "four_over_six"
+         else quantize_dequantize(x.float(), mode, stochastic_rounding=stochastic_rounding))
+    return x.float() + (q - x.float()).detach()
+
+
+@contextlib.contextmanager
+def precision_sim_context(
+    model: nn.Module,
+    mode: str | None = None,
+    *,
+    stochastic_rounding: bool | None = None,
+):
+    """Temporarily simulate low-precision Linear ops via STE hooks without mutating weights."""
+    cfg = getattr(model, "config", None)
+    eff_mode = getattr(cfg, "precision_sim", "fp32") if mode is None else mode
+    if eff_mode == "fp32":
+        yield
+        return
+    valid = {"bf16", "fp16", "fp8_tensor", "fp8_block", "mxfp8", "mxfp4_rht", "nvfp4", "four_over_six"}
+    if eff_mode not in valid:
+        raise ValueError(f"Unknown precision mode: {eff_mode}")
+    stochastic = bool(getattr(cfg, "stochastic_rounding", False)) if stochastic_rounding is None else bool(stochastic_rounding)
+    candidates = _candidate_quant_linears(model)
+    handles = []
+
+    def simulate(module, args, output, precision=eff_mode, sr=stochastic):
+        inputs = _ste_qdq(args[0], precision, stochastic_rounding=sr)
+        weight = _ste_qdq(module.weight, precision, stochastic_rounding=sr)
+        bias = module.bias.float() if module.bias is not None else None
+        return F.linear(inputs, weight, bias).to(output.dtype)
+
+    try:
+        handles = [module.register_forward_hook(simulate) for _, module in candidates]
+        yield
+    finally:
+        for handle in handles:
+            handle.remove()
+
+
 def measure_precision_distortion(model, input_ids,
-                                 modes=("bf16", "fp8_tensor", "fp8_block", "mxfp8", "mxfp4_rht", "nvfp4", "four_over_six")) -> dict[str, dict[str, float]]:
+                                 modes=("bf16", "fp8_tensor", "fp8_block", "mxfp8", "mxfp4_rht", "nvfp4", "four_over_six"),
+                                 *, stochastic_rounding: bool | None = None) -> dict[str, dict[str, float]]:
     """Evaluate quantized Linear inputs/weights without mutating any parameters.
 
     Norms, routers, output head, and linear-attention gates remain FP32 islands.
@@ -209,18 +270,9 @@ def measure_precision_distortion(model, input_ids,
     """
     from .parity import compute_logit_parity
     training = [(module, module.training) for module in model.modules()]
-    protected = set()
-    if hasattr(model, "parameter_groups_by_role"):
-        roles = model.parameter_groups_by_role()
-        for role in ("embedding", "lm_head", "router", "norm_1d", "gate_1d", "memory_no_wd"):
-            protected.update(id(p) for p in roles.get(role, []))
-    islands = ("norm", "router", "lm_head", "beta", "decay", "dt_proj")
-    candidates = [(name, module) for name, module in model.named_modules()
-                  if isinstance(module, nn.Linear)
-                  and id(module.weight) not in protected
-                  and not any(word in name.lower() for word in islands)
-                  and not ("gate" in name.lower() and any(
-                      word in name.lower() for word in ("mixer", "attn", "attention")))]
+    stochastic = (bool(getattr(getattr(model, "config", None), "stochastic_rounding", False))
+                  if stochastic_rounding is None else bool(stochastic_rounding))
+    candidates = _candidate_quant_linears(model)
     results = {}
     try:
         model.eval()
@@ -228,11 +280,11 @@ def measure_precision_distortion(model, input_ids,
             reference = _logits(model(input_ids)).float()
             for mode in modes:
                 handles = []
-                def simulate(module, args, output, precision=mode):
-                    inputs = (_four_over_six(args[0].float(), master=False)
+                def simulate(module, args, output, precision=mode, sr=stochastic):
+                    inputs = (_four_over_six(args[0].float(), stochastic=sr, master=False)
                               if precision == "four_over_six"
-                              else quantize_dequantize(args[0].float(), precision))
-                    weight = quantize_dequantize(module.weight.float(), precision)
+                              else quantize_dequantize(args[0].float(), precision, stochastic_rounding=sr))
+                    weight = quantize_dequantize(module.weight.float(), precision, stochastic_rounding=sr)
                     bias = module.bias.float() if module.bias is not None else None
                     return F.linear(inputs, weight, bias).to(output.dtype)
                 try:
@@ -369,8 +421,35 @@ def _asym_int_quant_axis(x: Tensor, bits: int, group_size: int, axis: int) -> Te
     return deq.movedim(-1, axis).to(x.dtype)
 
 
+def _asym_int_quant_causal_seq(x: Tensor, bits: int, group_size: int) -> Tensor:
+    """Asymmetric integer quant-dequant along sequence axis -2 using causal prefix min/max."""
+    qmax = (1 << bits) - 1
+    tiny = torch.finfo(torch.float32).tiny
+    xf = x.float()
+    seq_len = xf.shape[-2]
+    eff_group = max(1, min(group_size, seq_len))
+    pieces = []
+    for start in range(0, seq_len, eff_group):
+        block = xf[..., start:start + eff_group, :]
+        z_min = block.cummin(dim=-2).values
+        z_max = block.cummax(dim=-2).values
+        scale = ((z_max - z_min) / qmax).clamp_min(tiny)
+        q = torch.round((block - z_min) / scale).clamp(0, qmax)
+        pieces.append(q * scale + z_min)
+    return torch.cat(pieces, dim=-2).to(x.dtype)
+
+
+def _causal_prefix_mean(x: Tensor) -> Tensor:
+    """Running prefix mean along sequence axis -2 so token t never sees t' > t."""
+    seq_len = x.shape[-2]
+    counts_shape = [1] * x.ndim
+    counts_shape[-2] = seq_len
+    counts = torch.arange(1, seq_len + 1, device=x.device, dtype=x.dtype).reshape(counts_shape)
+    return x.cumsum(dim=-2) / counts
+
+
 def _quantize_kv_single(
-    x: Tensor, mode: str, is_key: bool, group_size: int, seed: int,
+    x: Tensor, mode: str, is_key: bool, group_size: int, seed: int, *, causal: bool = True,
 ) -> Tensor:
     xf = x.float()
     tiny = torch.finfo(torch.float32).tiny
@@ -379,7 +458,7 @@ def _quantize_kv_single(
         return (_e4m3(xf / scale) * scale).to(x.dtype)
     if mode == "k_smooth_fp8":
         if is_key:
-            mu = xf.mean(dim=-2, keepdim=True)
+            mu = _causal_prefix_mean(xf) if causal else xf.mean(dim=-2, keepdim=True)
             res = xf - mu
             scale = (res.abs().amax(dim=-1, keepdim=True) / 448.0).clamp_min(tiny)
             return (mu + _e4m3(res / scale) * scale).to(x.dtype)
@@ -387,14 +466,17 @@ def _quantize_kv_single(
         return (_e4m3(xf / scale) * scale).to(x.dtype)
     if mode in ("kivi_int4", "kivi_int2"):
         bits = 4 if mode == "kivi_int4" else 2
-        # KIVI quantizes K per-channel (along sequence axis -2) and V per-token (axis -1).
-        axis = -2 if is_key else -1
-        return _asym_int_quant_axis(xf, bits=bits, group_size=group_size, axis=axis).to(x.dtype)
+        # KIVI quantizes K per-channel (sequence axis -2) and V per-token (feature axis -1).
+        if is_key:
+            if causal:
+                return _asym_int_quant_causal_seq(xf, bits=bits, group_size=group_size).to(x.dtype)
+            return _asym_int_quant_axis(xf, bits=bits, group_size=group_size, axis=-2).to(x.dtype)
+        return _asym_int_quant_axis(xf, bits=bits, group_size=group_size, axis=-1).to(x.dtype)
     d = xf.shape[-1]
     n = 1 << (d - 1).bit_length()
     signs = _seeded_signs(n, xf.device, seed + (0 if is_key else 17))
     if mode == "qjl_1bit":
-        mu = xf.mean(dim=-2, keepdim=True) if is_key else 0.0
+        mu = (_causal_prefix_mean(xf) if causal else xf.mean(dim=-2, keepdim=True)) if is_key else 0.0
         centered = xf - mu
         norm = centered.norm(dim=-1, keepdim=True)
         padded = F.pad(centered, (0, n - d))
@@ -425,11 +507,13 @@ def quantize_kv_cache(
     *,
     group_size: int = 32,
     seed: int = 0,
+    causal: bool = True,
 ) -> tuple[Tensor, Tensor] | Tensor:
     """Quantize/dequantize KV cache tensors under KV compression algorithms.
 
-    Supports ``fp8_e4m3``, ``k_smooth_fp8``, ``kivi_int4``, ``kivi_int2``,
-    ``qjl_1bit``, and ``turboquant_3bit``.
+    When ``causal=True`` (the default), sequence-axis statistics for keys
+    (K-smoothing means and KIVI channel min/max) use strictly causal prefix
+    statistics so future tokens ``t' > t`` never leak into past tokens.
     """
     if isinstance(v, str):
         mode = v
@@ -442,14 +526,14 @@ def quantize_kv_cache(
         raise ValueError("group_size must be a positive integer")
     if not k.is_floating_point() or k.ndim < 2 or k.numel() == 0:
         raise ValueError("k must be a nonempty floating-point tensor with ndim >= 2")
-    kq = _quantize_kv_single(k, mode, is_key=True, group_size=group_size, seed=seed)
+    kq = _quantize_kv_single(k, mode, is_key=True, group_size=group_size, seed=seed, causal=causal)
     if v_tensor is None:
         return kq
     if not v_tensor.is_floating_point() or v_tensor.ndim < 2 or v_tensor.numel() == 0:
         raise ValueError("v must be a nonempty floating-point tensor with ndim >= 2")
     if k.shape[:-1] != v_tensor.shape[:-1]:
         raise ValueError("k and v must share batch/head/sequence leading dimensions")
-    vq = _quantize_kv_single(v_tensor, mode, is_key=False, group_size=group_size, seed=seed)
+    vq = _quantize_kv_single(v_tensor, mode, is_key=False, group_size=group_size, seed=seed, causal=causal)
     return kq, vq
 
 
@@ -487,7 +571,7 @@ def measure_kv_quant_distortion(
         v_norm = vf.norm().clamp_min(1e-12)
         results: dict[str, dict[str, float]] = {}
         for mode in modes:
-            kq, vq = quantize_kv_cache(kf, vf, mode=mode, group_size=group_size, seed=seed)
+            kq, vq = quantize_kv_cache(kf, vf, mode=mode, group_size=group_size, seed=seed, causal=causal)
             kqf, vqf = kq.float(), vq.float()
             scores_q = (qf @ kqf.mT) * scale
             probs_q = scores_q.masked_fill(~mask, -torch.inf).softmax(-1)
@@ -553,8 +637,14 @@ def simulate_ptq_linear(
     *,
     group_size: int = 128,
     alpha: float | None = None,
+    calib_x: Tensor | None = None,
 ) -> dict[str, Any]:
-    """Simulate linear-layer PTQ under RTN W4A16, AWQ W4A16, SmoothQuant W8A8, or QuaRot W4A4."""
+    """Simulate linear-layer PTQ under RTN W4A16, AWQ W4A16, SmoothQuant W8A8, or QuaRot W4A4.
+
+    When ``calib_x`` is supplied, activation scales and AWQ alpha selection are
+    computed strictly from ``calib_x`` so the evaluation input ``x`` never leaks
+    into calibration scales.
+    """
     if isinstance(x_or_linear, nn.Linear):
         x = weight_or_x
         weight = x_or_linear.weight
@@ -572,6 +662,13 @@ def simulate_ptq_linear(
         raise TypeError("PTQ simulation requires floating-point tensors")
     if x.ndim < 1 or weight.ndim != 2 or x.shape[-1] != weight.shape[1] or x.numel() == 0 or weight.numel() == 0:
         raise ValueError("Incompatible x and weight shapes for linear projection")
+    if calib_x is not None:
+        if not isinstance(calib_x, Tensor) or not calib_x.is_floating_point():
+            raise TypeError("calib_x must be a floating-point tensor")
+        if calib_x.ndim < 1 or calib_x.shape[-1] != weight.shape[1] or calib_x.numel() == 0:
+            raise ValueError("Incompatible calib_x shape for linear projection")
+        if calib_x.device != x.device:
+            raise ValueError("calib_x must share x device")
     if alpha is not None and (not math.isfinite(alpha) or not 0.0 <= alpha <= 1.0):
         raise ValueError("alpha must be finite and in [0, 1]")
 
@@ -579,6 +676,7 @@ def simulate_ptq_linear(
         xf = x.float()
         wf = weight.float()
         bf = bias.float() if bias is not None else None
+        calib_xf = calib_x.float() if calib_x is not None else xf
         ref = F.linear(xf, wf, bf)
         in_features = wf.shape[1]
 
@@ -586,23 +684,24 @@ def simulate_ptq_linear(
             wq = quantize_int_group(wf, bits=4, group_size=group_size, symmetric=False)
             out = F.linear(xf, wq, bf)
         elif mode == "awq_w4a16":
-            s_x = xf.reshape(-1, in_features).abs().mean(dim=0).clamp_min(1e-5)
+            s_x = calib_xf.reshape(-1, in_features).abs().mean(dim=0).clamp_min(1e-5)
+            calib_ref = F.linear(calib_xf, wf, bf)
             alphas = (float(alpha),) if alpha is not None else (0.0, 0.25, 0.5, 0.75, 1.0)
-            best_out = None
+            best_wq = None
             best_mse = float("inf")
             for cand_alpha in alphas:
                 s = s_x.pow(cand_alpha).clamp(1e-4, 1e4)
                 wq_scaled = quantize_int_group(wf * s, bits=4, group_size=group_size, symmetric=False) / s
-                cand_out = F.linear(xf, wq_scaled, bf)
-                cand_mse = float((ref - cand_out).square().mean())
+                cand_calib = F.linear(calib_xf, wq_scaled, bf)
+                cand_mse = float((calib_ref - cand_calib).square().mean())
                 if cand_mse < best_mse:
                     best_mse = cand_mse
-                    best_out = cand_out
-            assert best_out is not None
-            out = best_out
+                    best_wq = wq_scaled
+            assert best_wq is not None
+            out = F.linear(xf, best_wq, bf)
         elif mode == "smoothquant_w8a8":
             eff_alpha = 0.5 if alpha is None else float(alpha)
-            s_x = xf.reshape(-1, in_features).abs().amax(dim=0).clamp_min(1e-5)
+            s_x = calib_xf.reshape(-1, in_features).abs().amax(dim=0).clamp_min(1e-5)
             s_w = wf.abs().amax(dim=0).clamp_min(1e-5)
             s = (s_x.pow(eff_alpha) / s_w.pow(1.0 - eff_alpha)).clamp(1e-4, 1e4)
             xq = quantize_int_group(xf / s, bits=8, group_size=in_features, symmetric=True)
@@ -629,4 +728,184 @@ def simulate_ptq_linear(
             "rel_error": rel_err,
             "cosine_sim": cos,
             "mode": mode,
+            "scale_source": "calib" if calib_x is not None else "eval_fallback",
         }
+
+
+def _ptq_batch_inputs(batch, device: torch.device) -> tuple[Tensor, Tensor | None]:
+    if isinstance(batch, dict):
+        x = torch.as_tensor(batch["input_ids"], device=device)
+        y = batch.get("targets", batch.get("labels"))
+        y_t = torch.as_tensor(y, device=device) if y is not None else None
+        return x, y_t
+    if isinstance(batch, (tuple, list)) and len(batch) >= 2:
+        return torch.as_tensor(batch[0], device=device), torch.as_tensor(batch[1], device=device)
+    return torch.as_tensor(batch, device=device), None
+
+
+@torch.no_grad()
+def eval_quantized_model(
+    model: nn.Module,
+    eval_batches,
+    *,
+    calib_batches=None,
+    mode: str = "rtn_w4a16",
+    group_size: int = 128,
+    alpha: float | None = None,
+) -> dict[str, Any]:
+    """Evaluate PTQ-simulated model cleanly without eval-set calibration leakage or weight mutation.
+
+    Data-dependent PTQ modes (``awq_w4a16`` and ``smoothquant_w8a8``) require
+    ``calib_batches`` separate from ``eval_batches``. Caller model parameters,
+    training flags, and forward hooks are never permanently modified.
+    """
+    from .parity import compute_logit_parity
+
+    if mode not in PTQ_LINEAR_MODES:
+        raise ValueError(f"Unknown PTQ mode: {mode!r}; expected one of {PTQ_LINEAR_MODES}")
+    if isinstance(group_size, bool) or not isinstance(group_size, int) or group_size < 1:
+        raise ValueError("group_size must be a positive integer")
+    if alpha is not None and (not math.isfinite(alpha) or not 0.0 <= alpha <= 1.0):
+        raise ValueError("alpha must be finite and in [0, 1]")
+    if mode in ("awq_w4a16", "smoothquant_w8a8") and calib_batches is None:
+        raise ValueError(f"PTQ mode {mode!r} requires calib_batches separate from eval_batches")
+
+    eval_list = [eval_batches] if isinstance(eval_batches, (Tensor, dict)) else list(eval_batches)
+    if not eval_list:
+        raise ValueError("eval_batches must be nonempty")
+    calib_list = (
+        None if calib_batches is None
+        else ([calib_batches] if isinstance(calib_batches, (Tensor, dict)) else list(calib_batches))
+    )
+    if calib_list is not None and not calib_list:
+        raise ValueError("calib_batches must be nonempty when provided")
+
+    device = next((p.device for p in model.parameters()), torch.device("cpu"))
+    training_flags = [(module, module.training) for module in model.modules()]
+    candidates = _candidate_quant_linears(model)
+    calibrated_layers: dict[int, dict[str, Tensor]] = {}
+
+    try:
+        model.eval()
+        # 1) Collect activation statistics strictly on calib_batches (never eval_batches).
+        if calib_list is not None and mode in ("awq_w4a16", "smoothquant_w8a8"):
+            stats: dict[int, dict[str, Any]] = {}
+            calib_handles = []
+            for _, mod in candidates:
+                def capture_calib(m, args, output, mod_id=id(mod)):
+                    xf = args[0].detach().float().reshape(-1, m.weight.shape[1])
+                    if xf.numel() == 0:
+                        return
+                    entry = stats.setdefault(mod_id, {
+                        "abs_sum": torch.zeros(xf.shape[1], device=xf.device, dtype=torch.float32),
+                        "abs_max": torch.zeros(xf.shape[1], device=xf.device, dtype=torch.float32),
+                        "count": 0,
+                        "samples": [],
+                    })
+                    entry["abs_sum"].add_(xf.abs().sum(dim=0))
+                    entry["abs_max"] = torch.maximum(entry["abs_max"], xf.abs().amax(dim=0))
+                    entry["count"] += xf.shape[0]
+                    if mode == "awq_w4a16" and sum(s.shape[0] for s in entry["samples"]) < 256:
+                        entry["samples"].append(xf[:max(1, 256 - sum(s.shape[0] for s in entry["samples"]))].clone())
+                calib_handles.append(mod.register_forward_hook(capture_calib))
+            try:
+                for batch in calib_list:
+                    bx, _ = _ptq_batch_inputs(batch, device)
+                    model(bx)
+            finally:
+                for handle in calib_handles:
+                    handle.remove()
+
+            for _, mod in candidates:
+                wf = mod.weight.detach().float()
+                bf = mod.bias.detach().float() if mod.bias is not None else None
+                in_features = wf.shape[1]
+                entry = stats.get(id(mod))
+                if entry is None or entry["count"] == 0:
+                    wq = quantize_int_group(wf, bits=4 if mode == "awq_w4a16" else 8, group_size=group_size, symmetric=(mode != "awq_w4a16"))
+                    calibrated_layers[id(mod)] = {"wq": wq}
+                elif mode == "awq_w4a16":
+                    s_x = (entry["abs_sum"] / entry["count"]).clamp_min(1e-5)
+                    calib_xf = torch.cat(entry["samples"], dim=0)
+                    calib_ref = F.linear(calib_xf, wf, bf)
+                    alphas = (float(alpha),) if alpha is not None else (0.0, 0.25, 0.5, 0.75, 1.0)
+                    best_wq = None
+                    best_mse = float("inf")
+                    for cand_alpha in alphas:
+                        s = s_x.pow(cand_alpha).clamp(1e-4, 1e4)
+                        wq_scaled = quantize_int_group(wf * s, bits=4, group_size=group_size, symmetric=False) / s
+                        cand_mse = float((calib_ref - F.linear(calib_xf, wq_scaled, bf)).square().mean())
+                        if cand_mse < best_mse:
+                            best_mse = cand_mse
+                            best_wq = wq_scaled
+                    assert best_wq is not None
+                    calibrated_layers[id(mod)] = {"wq": best_wq}
+                else:  # smoothquant_w8a8
+                    eff_alpha = 0.5 if alpha is None else float(alpha)
+                    s_x = entry["abs_max"].clamp_min(1e-5)
+                    s_w = wf.abs().amax(dim=0).clamp_min(1e-5)
+                    s = (s_x.pow(eff_alpha) / s_w.pow(1.0 - eff_alpha)).clamp(1e-4, 1e4)
+                    wq = quantize_int_group(wf * s, bits=8, group_size=in_features, symmetric=True)
+                    calibrated_layers[id(mod)] = {"wq": wq, "s": s}
+        else:
+            for _, mod in candidates:
+                wf = mod.weight.detach().float()
+                if mode == "rtn_w4a16":
+                    calibrated_layers[id(mod)] = {"wq": quantize_int_group(wf, bits=4, group_size=group_size, symmetric=False)}
+                elif mode == "quarot_w4a4":
+                    w_rot = fast_hadamard_transform(wf)
+                    g_sz = min(group_size, w_rot.shape[-1])
+                    calibrated_layers[id(mod)] = {"wq": quantize_int_group(w_rot, bits=4, group_size=g_sz, symmetric=True)}
+
+        # 2) Run unquantized reference evaluation on eval_batches.
+        ref_logits_list: list[Tensor] = []
+        for batch in eval_list:
+            bx, _ = _ptq_batch_inputs(batch, device)
+            ref_logits_list.append(_logits(model(bx)).float().cpu())
+
+        # 3) Run frozen PTQ evaluation via temporary forward hooks (never modifying module weights).
+        eval_handles = []
+        for _, mod in candidates:
+            layer_spec = calibrated_layers[id(mod)]
+
+            def apply_ptq(m, args, output, spec=layer_spec):
+                xf = args[0].float()
+                bf = m.bias.float() if m.bias is not None else None
+                if mode == "smoothquant_w8a8" and "s" in spec:
+                    in_features = m.weight.shape[1]
+                    xq = quantize_int_group(xf / spec["s"], bits=8, group_size=in_features, symmetric=True)
+                    return F.linear(xq, spec["wq"], bf).to(output.dtype)
+                if mode == "quarot_w4a4":
+                    x_rot = fast_hadamard_transform(xf)
+                    g_sz = min(group_size, x_rot.shape[-1])
+                    xq = quantize_int_group(x_rot, bits=4, group_size=g_sz, symmetric=True)
+                    return F.linear(xq, spec["wq"], bf).to(output.dtype)
+                return F.linear(xf, spec["wq"], bf).to(output.dtype)
+
+            eval_handles.append(mod.register_forward_hook(apply_ptq))
+
+        cand_logits_list: list[Tensor] = []
+        try:
+            for batch in eval_list:
+                bx, _ = _ptq_batch_inputs(batch, device)
+                cand_logits_list.append(_logits(model(bx)).float().cpu())
+        finally:
+            for handle in eval_handles:
+                handle.remove()
+
+        ref_cat = torch.cat([t.reshape(-1, t.shape[-1]) for t in ref_logits_list], dim=0)
+        cand_cat = torch.cat([t.reshape(-1, t.shape[-1]) for t in cand_logits_list], dim=0)
+        parity = compute_logit_parity(ref_cat, cand_cat)
+        return {
+            "mode": mode,
+            "max_abs_diff": parity["max_abs_diff"],
+            "cosine_sim": parity["cosine_sim"],
+            "top20_kl": parity["top20_kl"],
+            "top1_flip_rate": parity["top1_flip_rate"],
+            "mse": float((ref_cat - cand_cat).square().mean()),
+            "num_quantized_layers": len(candidates),
+            "calibrated_from_calib_batches": calib_list is not None,
+        }
+    finally:
+        for module, flag in training_flags:
+            module.training = flag

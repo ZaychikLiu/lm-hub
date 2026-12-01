@@ -7,6 +7,21 @@ import math
 from pathlib import Path
 
 
+AUDIT_SCHEMAS = frozenset({'lmhub-run-audit-v1', 'lmhub-audit-v1'})
+
+
+def normalize_audit_record(record: dict) -> dict:
+    """Normalize run-audit schema aliases ('lmhub-audit-v1' <-> 'lmhub-run-audit-v1')."""
+    if not isinstance(record, dict):
+        return record
+    out = dict(record)
+    schema = out.get('schema') or out.get('schema_version')
+    if schema in AUDIT_SCHEMAS and 'checks' in out and 'artifact_fingerprint' in out:
+        out['schema'] = 'lmhub-run-audit-v1'
+        out.pop('schema_version', None)
+    return out
+
+
 def read_json(path):
     def reject(value):
         raise ValueError('Non-finite JSON number')
@@ -39,7 +54,7 @@ def audit_run(run_dir):
         p, status, budget, final = [read_json(root / name) for name in
             ('provenance.json', 'run_status.json', 'budget.json', 'bpb_final.json')]
         events = [json.loads(line, parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
-                  for line in (root / 'metrics.jsonl').read_text().splitlines() if line.strip()]
+                  for line in (root / 'metrics.jsonl').read_text(encoding='utf-8').splitlines() if line.strip()]
         json.dumps(events, allow_nan=False)
         config = LMConfig.from_dict(p['config'])
         protocol = p['protocol']

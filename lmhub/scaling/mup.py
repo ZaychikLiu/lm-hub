@@ -19,7 +19,17 @@ from ..optim.parity import check_chunk_vs_recurrent_parity
 from ..optim.optimizers import (build_optimizer, HybridOptimizer, Muon, HyperballOptimizer,
                                 SUPPORTED_OPTIMIZERS, SSO, MuonR, Scion, Anvil, StreamingMuon,
                                 ScheduledMuon, TransportMuon, Dion, Echelon, PolarAdamW,
-                                PSGDKron, Shampoo, NewtonMuon)
+                                PSGDKron, Shampoo, NewtonMuon, SOAP, GaLoreOptimizer,
+                                ScheduleFreeAdamW)
+
+
+_MATRIX_ONLY_OPTIMIZERS = (
+    Muon, Anvil, StreamingMuon, HyperballOptimizer, PSGDKron, Shampoo, NewtonMuon,
+    SOAP, Dion, SSO, GaLoreOptimizer, ScheduledMuon, TransportMuon, MuonR, PolarAdamW, Scion, Echelon,
+)
+_PRE_SCALED_SPECTRAL_OPTIMIZERS = (Muon, Anvil, StreamingMuon, PSGDKron, Shampoo, NewtonMuon)
+_UNIT_SPECTRAL_REFERENCE_OPTIMIZERS = (ScheduledMuon, TransportMuon, Dion, Echelon, PolarAdamW, SSO)
+_DIRECT_SPECTRAL_REFERENCE_OPTIMIZERS = (Scion, MuonR)
 
 
 def _apply_parameterized_mup(
@@ -70,7 +80,7 @@ def _apply_parameterized_mup(
     if isinstance(optimizer, HybridOptimizer):
         nonmatrix = []
         for child in list(children):
-            if isinstance(child, (Muon, Anvil, StreamingMuon, HyperballOptimizer, PSGDKron, Shampoo, NewtonMuon)):
+            if isinstance(child, _MATRIX_ONLY_OPTIMIZERS):
                 for group in child.param_groups:
                     moved = [p for p in group["params"] if p.ndim != 2]
                     nonmatrix.extend(moved)
@@ -92,20 +102,27 @@ def _apply_parameterized_mup(
                     decay = 0.0
                     if base_eps is not None and role in {"norm_1d", "gate_1d", "router"}:
                         lr *= depth_lr_mult
-                elif role in {"matrix_muon", "lm_head"}:
+                elif role in {"matrix_muon", "lm_head", "router"}:
+                    # 2D router/gate projections have width fan-in and scale LR as 1/width under Adam.
                     lr *= base_width / width
-                    if role == "matrix_muon":
+                    if role in {"matrix_muon", "router"}:
                         lr *= depth_lr_mult
                     decay *= math.sqrt(width / base_width)
-                if isinstance(child, (Muon, Anvil, StreamingMuon, PSGDKron, Shampoo, NewtonMuon)):
+                if isinstance(child, _PRE_SCALED_SPECTRAL_OPTIMIZERS):
                     ratio = p.shape[0] / p.reshape(p.shape[0], -1).shape[1]
-                    # Muon already multiplies by sqrt(max(1, ratio)).
+                    # These optimizers already multiply by sqrt(max(1, ratio)) under spectral_mup.
                     lr = base_lr * depth_lr_mult * math.sqrt(ratio / max(1.0, ratio))
-                if isinstance(child, (Muon, Anvil, StreamingMuon, ScheduledMuon, TransportMuon, Dion, Echelon, PolarAdamW, PSGDKron, Shampoo, NewtonMuon)):
-                    # Polar steps carry their own matrix scaling. Their decay
-                    # must not acquire the Adam-specific sqrt(width) factor.
                     decay = weight_decay
-                if isinstance(child, (HyperballOptimizer, SSO, MuonR, Scion)):
+                elif isinstance(child, _UNIT_SPECTRAL_REFERENCE_OPTIMIZERS):
+                    ratio = p.shape[0] / p.reshape(p.shape[0], -1).shape[1]
+                    # Unit spectral-norm references need the full sqrt(out/in) width-transfer factor.
+                    lr = base_lr * depth_lr_mult * math.sqrt(ratio)
+                    decay = 0.0 if isinstance(child, SSO) else weight_decay
+                elif isinstance(child, _DIRECT_SPECTRAL_REFERENCE_OPTIMIZERS):
+                    # Scion applies sqrt(out/in) internally; MuonR rotates orthogonally in place.
+                    lr = base_lr * depth_lr_mult
+                    decay = 0.0
+                if isinstance(child, HyperballOptimizer):
                     decay = 0.0
                 if base_eps is not None and "eps" in group:
                     if role == "matrix_muon":
@@ -316,7 +333,14 @@ def verify_hp_transfer_grid(
 
     b_width = widths[0] if base_width is None else base_width
     b_depth = depths[0] if base_depth is None else base_depth
+    if isinstance(b_width, bool) or b_width <= 0 or isinstance(b_depth, bool) or b_depth < 1:
+        raise ValueError("base_width and base_depth must be positive integers")
     base = get_preset(preset)
+    n_kv_heads = (
+        base.n_kv_heads
+        if base.n_kv_heads <= 4 and 4 % base.n_kv_heads == 0
+        else (4 if base.mixer == "mha" else 2)
+    )
     grid_rows: list[dict[str, Any]] = []
     old_threads = torch.get_num_threads()
     try:
@@ -331,7 +355,7 @@ def verify_hp_transfer_grid(
                 for width in widths:
                     config = base.with_updates(
                         d_model=width, n_layers=depth, n_heads=4,
-                        n_kv_heads=base.n_kv_heads, head_dim=width // 4,
+                        n_kv_heads=n_kv_heads, head_dim=width // 4,
                         d_ff=max(16, round(2.75 * width / 16) * 16),
                         seq_len=32, tie_embeddings=False, dropout=0.0,
                         kv_lora_rank=max(8, width // 4), q_lora_rank=max(8, width // 2),
@@ -366,6 +390,9 @@ def verify_hp_transfer_grid(
                             out["loss"].backward()
                             optimizer.step()
                             model.update_moe_biases()
+                        for child in (optimizer.optimizers if isinstance(optimizer, HybridOptimizer) else [optimizer]):
+                            if isinstance(child, ScheduleFreeAdamW):
+                                child.eval()
                         model.eval()
                         with torch.no_grad():
                             eval_out = model(probe[:, :-1], probe[:, 1:])

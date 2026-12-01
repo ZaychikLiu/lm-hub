@@ -4,10 +4,15 @@ import { t } from '../lib/i18n';
 import {
   buildSyntheticSmokeSample,
   CORE_22_CATALOG,
+  isMds6Payload,
   parseCoreEvalPayload,
+  parseMds6Payload,
   type CoreCategory,
   type ParsedCoreEval,
+  type ParsedMds6Report,
 } from '../lib/coreTasks';
+import { extractMds6Scores, MDS6_AXES } from '../lib/tracks';
+import { fmtNum } from '../lib/math';
 
 interface CoreBreakdownPanelProps {
   runs: IsoFlopRow[];
@@ -16,7 +21,7 @@ interface CoreBreakdownPanelProps {
   theme: Theme;
 }
 
-type PanelView = 'spec' | 'pair' | 'matrix';
+type PanelView = 'spec' | 'pair' | 'matrix' | 'mds6';
 type ScoreMode = 'centered' | 'raw';
 type SortMode = 'category' | 'gap';
 type CategoryFilter = 'all' | CoreCategory;
@@ -33,13 +38,18 @@ export const CoreBreakdownPanel: React.FC<CoreBreakdownPanelProps> = ({
     () => runs.filter((r) => r.core_tasks && Object.keys(r.core_tasks).length > 0),
     [runs],
   );
-  const [open, setOpen] = useState(true);
+  const mds6Runs = useMemo(
+    () => runs.filter((r) => Boolean(extractMds6Scores(r.mds6))),
+    [runs],
+  );
+  const [open, setOpen] = useState(false);
   const [view, setView] = useState<PanelView>(realTaskRuns.length >= 2 ? 'pair' : 'spec');
   const [scoreMode, setScoreMode] = useState<ScoreMode>('centered');
   const [sortMode, setSortMode] = useState<SortMode>('category');
   const [category, setCategory] = useState<CategoryFilter>('all');
   const [showSmoke, setShowSmoke] = useState(false);
   const [imported, setImported] = useState<ParsedCoreEval | null>(null);
+  const [importedMds6, setImportedMds6] = useState<ParsedMds6Report | null>(null);
   const [importOpen, setImportOpen] = useState(false);
   const [pasteText, setPasteText] = useState('');
   const [importError, setImportError] = useState<string | null>(null);
@@ -148,15 +158,38 @@ export const CoreBreakdownPanel: React.FC<CoreBreakdownPanelProps> = ({
     return out;
   }, [refScores, candScores, imported, runs, activeRef, activeCand, refRun, candRun, smokeBundle]);
 
+  const candMds6Report = useMemo<ParsedMds6Report | null>(() => {
+    if (importedMds6) return importedMds6;
+    if (candRun?.mds6) {
+      try {
+        return parseMds6Payload(candRun.mds6, candRun.preset);
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }, [importedMds6, candRun]);
+
   const handleImportJson = (raw: string) => {
     try {
-      const parsed = parseCoreEvalPayload(JSON.parse(raw), activeCand);
+      const jsonObj = JSON.parse(raw);
+      if (isMds6Payload(jsonObj)) {
+        const parsedMds = parseMds6Payload(jsonObj, activeCand);
+        setImportedMds6(parsedMds);
+        setImported(null);
+        setImportError(null);
+        setImportOpen(false);
+        setView('mds6');
+        return;
+      }
+      const parsed = parseCoreEvalPayload(jsonObj, activeCand);
       setImported(parsed);
+      setImportedMds6(null);
       setImportError(null);
       setImportOpen(false);
-      if (view === 'spec') setView('pair');
+      if (view === 'spec' || view === 'mds6') setView('pair');
     } catch (err) {
-      setImportError(err instanceof Error ? err.message : 'Invalid CORE-22 JSON payload');
+      setImportError(err instanceof Error ? err.message : 'Invalid CORE-22 / lmhub-diag-v1 JSON payload');
     }
   };
 
@@ -217,12 +250,13 @@ export const CoreBreakdownPanel: React.FC<CoreBreakdownPanelProps> = ({
       {open && (
         <div className="core-panel-body">
           <div className="core-toolbar">
-            <div className="seg-group" role="tablist" aria-label="CORE breakdown view">
+            <div className="seg-group" role="tablist" aria-label={lang === 'zh' ? 'CORE / MDS-6 视图' : 'CORE / MDS-6 breakdown view'}>
               {(
                 [
                   ['spec', t(lang, 'coreViewSpec')],
                   ['pair', t(lang, 'coreViewPair')],
                   ['matrix', t(lang, 'coreViewMatrix')],
+                  ['mds6', lang === 'zh' ? `MDS-6 六维诊断${mds6Runs.length ? ` (${mds6Runs.length})` : ''}` : `MDS-6 Breakdown${mds6Runs.length ? ` (${mds6Runs.length})` : ''}`],
                 ] as Array<[PanelView, string]>
               ).map(([id, label]) => (
                 <button
@@ -253,18 +287,21 @@ export const CoreBreakdownPanel: React.FC<CoreBreakdownPanelProps> = ({
 
               <button
                 type="button"
-                className={`suite-chip ${importOpen || imported ? 'active' : ''}`}
+                className={`suite-chip ${importOpen || imported || importedMds6 ? 'active' : ''}`}
                 onClick={() => setImportOpen((v) => !v)}
               >
-                {imported ? t(lang, 'coreImportedBtn') : t(lang, 'coreImportBtn')}
+                {imported || importedMds6 ? t(lang, 'coreImportedBtn') : t(lang, 'coreImportBtn')}
               </button>
 
-              {imported && (
+              {(imported || importedMds6) && (
                 <button
                   type="button"
                   className="btn-secondary"
                   style={{ fontSize: 12, padding: '5px 10px' }}
-                  onClick={() => setImported(null)}
+                  onClick={() => {
+                    setImported(null);
+                    setImportedMds6(null);
+                  }}
                 >
                   {lang === 'zh' ? '清除导入' : 'Clear JSON'}
                 </button>
@@ -277,8 +314,8 @@ export const CoreBreakdownPanel: React.FC<CoreBreakdownPanelProps> = ({
               <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', gap: 8, marginBottom: 8 }}>
                 <span style={{ fontSize: 12.5, color: 'var(--ink-soft)' }}>
                   {lang === 'zh'
-                    ? '粘贴或上传 `python3 -m lmhub core-eval --preset <name> --tasks-dir <dir>` 输出 JSON（仅在浏览器本地解析）：'
-                    : 'Paste or upload JSON emitted by `python3 -m lmhub core-eval --preset <name> --tasks-dir <dir>` (parsed locally in browser):'}
+                    ? '粘贴或上传 `lmhub core-eval`（CORE-22）或 `lmhub diagnose`（`lmhub-diag-v1` MDS-6）输出 JSON（仅在浏览器本地解析）：'
+                    : 'Paste or upload JSON from `lmhub core-eval` (CORE-22) or `lmhub diagnose` (`lmhub-diag-v1` MDS-6), parsed locally in browser:'}
                 </span>
                 <input
                   type="file"
@@ -286,7 +323,7 @@ export const CoreBreakdownPanel: React.FC<CoreBreakdownPanelProps> = ({
                   onChange={(e) => {
                     const file = e.target.files?.[0];
                     if (!file) return;
-                    file.text().then(handleImportJson).catch(() => setImportError('Failed to read file'));
+                    file.text().then(handleImportJson).catch(() => setImportError(lang === 'zh' ? '文件读取失败' : 'Failed to read file'));
                   }}
                 />
               </div>
@@ -294,7 +331,7 @@ export const CoreBreakdownPanel: React.FC<CoreBreakdownPanelProps> = ({
                 rows={4}
                 value={pasteText}
                 onChange={(e) => setPasteText(e.target.value)}
-                placeholder='{"preset": "dense_gqa", "source": "jsonl", "tasks": {"piqa": {"raw_acc": 0.72, "centered_score": 0.44}}}'
+                placeholder='{"schema": "lmhub-diag-v1", "composite_score": 0.71, "axes": {"recall_needle": {"score": 0.8}, ...}}  OR  {"preset": "dense_gqa", "tasks": {"piqa": {"raw_acc": 0.72, "centered_score": 0.44}}}'
                 className="mono"
                 style={{ width: '100%', padding: 8, fontSize: 12 }}
               />
@@ -342,24 +379,26 @@ export const CoreBreakdownPanel: React.FC<CoreBreakdownPanelProps> = ({
             {view !== 'spec' && (
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
                 <select
-                  aria-label="CORE reference preset"
+                  aria-label={lang === 'zh' ? 'CORE 基准预设' : 'CORE reference preset'}
                   value={activeRef}
                   onChange={(e) => setRefPreset(e.target.value)}
                 >
-                  {runs.slice(0, 24).map((r) => (
+                  {runs.map((r) => (
                     <option key={r.preset} value={r.preset}>
-                      Ref: {presetTitle(r.preset)}
+                      {lang === 'zh' ? '基准: ' : 'Ref: '}
+                      {presetTitle(r.preset)}
                     </option>
                   ))}
                 </select>
                 <select
-                  aria-label="CORE candidate preset"
+                  aria-label={lang === 'zh' ? 'CORE 候选预设' : 'CORE candidate preset'}
                   value={activeCand}
                   onChange={(e) => setCandPreset(e.target.value)}
                 >
-                  {runs.slice(0, 24).map((r) => (
+                  {runs.map((r) => (
                     <option key={r.preset} value={r.preset}>
-                      Cand: {presetTitle(r.preset)}
+                      {lang === 'zh' ? '候选: ' : 'Cand: '}
+                      {presetTitle(r.preset)}
                     </option>
                   ))}
                 </select>
@@ -506,10 +545,12 @@ export const CoreBreakdownPanel: React.FC<CoreBreakdownPanelProps> = ({
 
               <div className="core-legend">
                 <span>
-                  <i className="core-dot-swatch ref" /> Ref: {presetTitle(activeRef)}
+                  <i className="core-dot-swatch ref" /> {lang === 'zh' ? '基准: ' : 'Ref: '}
+                  {presetTitle(activeRef)}
                 </span>
                 <span>
-                  <i className="core-dot-swatch cand" /> Cand: {imported ? `${presetTitle(imported.preset)} (JSON)` : presetTitle(activeCand)}
+                  <i className="core-dot-swatch cand" /> {lang === 'zh' ? '候选: ' : 'Cand: '}
+                  {imported ? `${presetTitle(imported.preset)} (JSON)` : presetTitle(activeCand)}
                 </span>
               </div>
             </div>
@@ -526,7 +567,7 @@ export const CoreBreakdownPanel: React.FC<CoreBreakdownPanelProps> = ({
                       <th key={m.id} className="num">
                         {m.label}
                         <div className="mono" style={{ fontSize: 10.5, fontWeight: 400, color: 'var(--muted)' }}>
-                          {m.id === activeRef ? 'Ref' : `Δ vs Ref`}
+                          {m.id === activeRef ? (lang === 'zh' ? '基准' : 'Ref') : (lang === 'zh' ? '相对基准差值' : 'Δ vs Ref')}
                         </div>
                       </th>
                     ))}
@@ -569,6 +610,100 @@ export const CoreBreakdownPanel: React.FC<CoreBreakdownPanelProps> = ({
                   })}
                 </tbody>
               </table>
+            </div>
+          )}
+
+          {view === 'mds6' && (
+            <div className="mds6-breakdown-shell">
+              {candMds6Report ? (
+                <>
+                  <div className="kv-grid" style={{ marginBottom: 14 }}>
+                    <div className="kv-item">
+                      <span>{t(lang, 'modelWord')} / {t(lang, 'evalModeWord')}</span>
+                      <strong className="mono">
+                        {presetTitle(candMds6Report.preset)} · {candMds6Report.schema}
+                      </strong>
+                    </div>
+                    <div className="kv-item">
+                      <span>{lang === 'zh' ? 'MDS-6 综合得分' : 'MDS-6 Composite'}</span>
+                      <strong className="mono">{fmtNum(candMds6Report.compositeScore, 4)}</strong>
+                    </div>
+                    <div className="kv-item">
+                      <span>{lang === 'zh' ? '过噪维度' : 'Axes > Noise Floor'}</span>
+                      <strong className="mono">
+                        {candMds6Report.axesAboveNoiseFloor.length} / {MDS6_AXES.length}
+                      </strong>
+                    </div>
+                    <div className="kv-item">
+                      <span>{lang === 'zh' ? '数值有限性' : 'All Finite'}</span>
+                      <strong>
+                        <span className={`status-badge ${candMds6Report.allFinite ? 'ok' : 'bad'}`}>
+                          {candMds6Report.allFinite ? t(lang, 'passLabel') : t(lang, 'checkLabel')}
+                        </span>
+                      </strong>
+                    </div>
+                  </div>
+
+                  <div className="table-wrap">
+                    <table className="ed-table">
+                      <thead>
+                        <tr>
+                          <th>{lang === 'zh' ? '诊断维度' : 'MDS-6 Axis'}</th>
+                          <th className="num">{lang === 'zh' ? '得分' : 'Score'}</th>
+                          <th>{lang === 'zh' ? '可视化分布' : 'Profile'}</th>
+                          <th className="num hide-mobile">{lang === 'zh' ? '随机基准' : 'Random Floor'}</th>
+                          <th className="num hide-mobile">95% CI</th>
+                          <th>{lang === 'zh' ? '噪声判据' : 'Noise Check'}</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {MDS6_AXES.map((ax) => {
+                          const entry = candMds6Report.axes[ax.key];
+                          const pct = Math.max(0, Math.min(100, entry.score * 100));
+                          return (
+                            <tr key={ax.key}>
+                              <td>
+                                <strong>{lang === 'zh' ? ax.zh : ax.en}</strong>
+                                <div className="mono" style={{ fontSize: 11, color: 'var(--muted)' }}>{ax.key}</div>
+                              </td>
+                              <td className="num mono" style={{ fontWeight: 650 }}>{fmtNum(entry.score, 3)}</td>
+                              <td style={{ minWidth: 140 }}>
+                                <div className="mds6-bar-track">
+                                  <div className="mds6-bar-fill" style={{ width: `${pct.toFixed(1)}%` }} />
+                                </div>
+                              </td>
+                              <td className="num mono hide-mobile">
+                                {entry.randomChanceFloor !== null ? fmtNum(entry.randomChanceFloor, 3) : '—'}
+                              </td>
+                              <td className="num mono hide-mobile">
+                                {entry.ciLow !== null && entry.ciHigh !== null
+                                  ? `[${fmtNum(entry.ciLow, 3)}, ${fmtNum(entry.ciHigh, 3)}]`
+                                  : '—'}
+                              </td>
+                              <td>
+                                {entry.aboveNoiseFloor !== null ? (
+                                  <span className={`status-badge ${entry.aboveNoiseFloor ? 'ok' : 'warn'}`}>
+                                    {entry.aboveNoiseFloor ? t(lang, 'aboveNoiseLabel') : t(lang, 'withinNoiseLabel')}
+                                  </span>
+                                ) : (
+                                  '—'
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
+              ) : (
+                <div className="scope-banner" style={{ margin: 0 }}>
+                  <strong>{t(lang, 'mds6Word')} (`lmhub-diag-v1`):</strong>{' '}
+                  {lang === 'zh'
+                    ? `当前候选 ${presetTitle(activeCand)} 尚未附带 MDS-6 诊断数据。请切换至已导出 T0-v2 MDS-6 的候选模型，或点击上方「${t(lang, 'coreImportBtn')}」导入本地 \`python3 -m lmhub diagnose --preset ${activeCand}\` 输出的 JSON。`
+                    : `Candidate ${presetTitle(activeCand)} has no attached MDS-6 breakdown yet. Pick a T0-v2 candidate or click "${t(lang, 'coreImportBtn')}" to inspect a local \`lmhub-diag-v1\` JSON from \`python3 -m lmhub diagnose\`.`}
+                </div>
+              )}
             </div>
           )}
         </div>

@@ -72,7 +72,9 @@ return (
                   );
                 })}
                 <text x={spad.l} y={sh - 8} fontSize={12} fill="var(--muted)">{fmtCount(minN)}</text>
-                <text x={sw / 2} y={sh - 8} textAnchor="middle" fontSize={12} fill="var(--muted)">Parameters N (log)</text>
+                <text x={sw / 2} y={sh - 8} textAnchor="middle" fontSize={12} fill="var(--muted)">
+                  {lang === 'zh' ? '参数量 N（对数）' : 'Parameters N (log)'}
+                </text>
                 <text x={sw - spad.r} y={sh - 8} textAnchor="end" fontSize={12} fill="var(--muted)">{fmtCount(maxN)}</text>
                 <text x={spad.l - 8} y={spad.t + 10} textAnchor="end" fontSize={12} fill="var(--muted)">{fmtNum(maxL, 2)}</text>
                 <text x={spad.l - 8} y={sh - spad.b - 4} textAnchor="end" fontSize={12} fill="var(--muted)">{fmtNum(minL, 2)}</text>
@@ -100,9 +102,9 @@ return (
                 <table className="ed-table">
                   <thead>
                     <tr>
-                      <th>Activation / Grad</th>
-                      <th className="num">SP Slope</th>
-                      <th className="num">μP Slope</th>
+                      <th>{lang === 'zh' ? '激活 / 梯度项' : 'Activation / Grad'}</th>
+                      <th className="num">{lang === 'zh' ? 'SP 斜率' : 'SP Slope'}</th>
+                      <th className="num">{lang === 'zh' ? 'μP 斜率' : 'μP Slope'}</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -124,11 +126,11 @@ return (
                   <table className="ed-table">
                     <thead>
                       <tr>
-                        <th className="num">Width</th>
+                        <th className="num">{lang === 'zh' ? '宽度' : 'Width'}</th>
                         <th className="num">SP act_rms</th>
                         <th className="num">μP act_rms</th>
-                        <th className="num">SP loss</th>
-                        <th className="num">μP loss</th>
+                        <th className="num">{lang === 'zh' ? 'SP 损失' : 'SP loss'}</th>
+                        <th className="num">{lang === 'zh' ? 'μP 损失' : 'μP loss'}</th>
                       </tr>
                     </thead>
                     <tbody>

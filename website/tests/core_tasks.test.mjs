@@ -4,7 +4,9 @@ import {
   buildSyntheticSmokeSample,
   CORE_22_CATALOG,
   centerCoreScore,
+  isMds6Payload,
   parseCoreEvalPayload,
+  parseMds6Payload,
 } from '../src/lib/coreTasks.ts';
 
 test('CORE_22_CATALOG defines 22 unique tasks across all 4 categories', () => {
@@ -50,4 +52,30 @@ test('buildSyntheticSmokeSample flags non-benchmark smoke origin explicitly', ()
   assert.equal(sample.isSyntheticSmoke, true);
   assert.equal(Object.keys(sample.reference).length, 22);
   assert.equal(Object.keys(sample.candidate).length, 22);
+});
+
+test('isMds6Payload and parseMds6Payload validate lmhub-diag-v1 diagnostic JSON', () => {
+  const payload = {
+    schema: 'lmhub-diag-v1',
+    preset: 'kda',
+    composite_score: 0.71,
+    all_finite: true,
+    axes_above_noise_floor: ['recall_needle', 'copy_induction', 'spike_forensics'],
+    axes: {
+      recall_needle: { score: 0.82, above_noise_floor: true, random_chance_floor: 0.25 },
+      state_tracking: { score: 0.55, above_noise_floor: false },
+      copy_induction: { score: 0.88, above_noise_floor: true },
+      long_context_slope: { score: 0.65 },
+      tokenizer_audit_bpb: { score: 0.60 },
+      spike_forensics: { score: 0.76, above_noise_floor: true },
+    },
+  };
+  assert.equal(isMds6Payload(payload), true);
+  assert.equal(isMds6Payload({ tasks: { piqa: { raw_acc: 0.5, centered_score: 0 } } }), false);
+  const report = parseMds6Payload(payload);
+  assert.equal(report.preset, 'kda');
+  assert.equal(report.compositeScore, 0.71);
+  assert.equal(report.axesAboveNoiseFloor.length, 3);
+  assert.equal(report.axes.recall_needle.randomChanceFloor, 0.25);
+  assert.throws(() => parseMds6Payload({ schema: 'lmhub-diag-v1', axes: { recall_needle: { score: 0.5 } } }));
 });

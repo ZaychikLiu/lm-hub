@@ -7,7 +7,7 @@ body:
     id: cell_id
     attributes:
       label: T3 Cell ID (from configs/scaling/t3.json)
-      placeholder: "e.g. dense-T3-L16 or kda-dsa-T3-L20"
+      placeholder: "e.g. dense_L16 or kda-dsa_L20"
     validations:
       required: true
   - type: input

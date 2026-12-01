@@ -44,7 +44,7 @@ return (
                   {lang === 'zh' ? 'T3 开放扩展计划（10²⁰ FLOPs · 16 单元）' : 'T3 Open Scaling Sweep (10²⁰ FLOPs · 16 Planned Cells)'}
                 </h2>
                 <div style={{ fontSize: 12.5, color: 'var(--muted)' }}>
-                  {t3.protocol} · seq={t3.seq_len} · head_dim={t3.head_dim} · {t3.cells.filter((c) => c.status === 'open').length} / {t3.cells.length} open
+                  {t3.protocol} · seq={t3.seq_len} · head_dim={t3.head_dim} · {t3.cells.filter((c) => c.status === 'open').length} / {t3.cells.length} {lang === 'zh' ? '开放认领' : 'open'}
                 </div>
               </div>
 
@@ -56,19 +56,19 @@ return (
                     </button>
                   ))}
                 </div>
-                <div className="seg-group" role="group" aria-label="T3 throughput assumption">
+                <div className="seg-group" role="group" aria-label={lang === 'zh' ? 'T3 吞吐假设' : 'T3 throughput assumption'}>
                   {(['lower', 'central', 'higher'] as const).map((s) => (
                     <button key={s} type="button" className={`seg-btn ${t3Scenario === s ? 'active' : ''}`} onClick={() => setT3Scenario(s)}>
-                      {s}
+                      {lang === 'zh' ? ({ lower: '保守下界', central: '中性基准', higher: '乐观上界' }[s]) : s}
                     </button>
                   ))}
                 </div>
-                <div className="seg-group" role="group" aria-label="T3 unit">
+                <div className="seg-group" role="group" aria-label={lang === 'zh' ? 'T3 单位' : 'T3 unit'}>
                   <button type="button" className={`seg-btn ${t3Unit === 'days' ? 'active' : ''}`} onClick={() => setT3Unit('days')}>
-                    8-GPU days
+                    {lang === 'zh' ? '8 卡节点日' : '8-GPU days'}
                   </button>
                   <button type="button" className={`seg-btn ${t3Unit === 'hours' ? 'active' : ''}`} onClick={() => setT3Unit('hours')}>
-                    GPU-hours
+                    {lang === 'zh' ? '卡时 (GPU-hours)' : 'GPU-hours'}
                   </button>
                 </div>
               </div>
@@ -81,7 +81,7 @@ return (
                     const spec = cell.planned_budgets?.[t3Hw]?.[t3Scenario];
                     const budgetStr = spec
                       ? t3Unit === 'days'
-                        ? `${spec.eight_gpu_days.toFixed(2)} d`
+                        ? `${spec.eight_gpu_days.toFixed(2)} ${lang === 'zh' ? '天' : 'd'}`
                         : `${Math.round(spec.gpu_hours)} h`
                       : '—';
                     return (
@@ -106,9 +106,11 @@ return (
                   })}
                 </div>
                 <div className="scope-banner">
-                  <strong>Sweep total (16 cells):</strong>{' '}
+                  <strong>{lang === 'zh' ? '16 单元总预算：' : 'Sweep total (16 cells):'}</strong>{' '}
                   <span className="mono nowrap-num">
-                    {t3Unit === 'days' ? `${totalT3Value.toFixed(1)} × 8-GPU node-days` : `${Math.round(totalT3Value).toLocaleString()} GPU-hours`}
+                    {t3Unit === 'days'
+                      ? `${totalT3Value.toFixed(1)} × ${lang === 'zh' ? '8 卡节点日' : '8-GPU node-days'}`
+                      : `${Math.round(totalT3Value).toLocaleString()} ${lang === 'zh' ? 'GPU 卡时' : 'GPU-hours'}`}
                   </span>{' '}
                   · {t3.budget_scope}
                 </div>
@@ -131,23 +133,23 @@ return (
                   </div>
                   <div className="kv-grid" style={{ marginBottom: 12 }}>
                     <div className="kv-item">
-                      <span>Family / Depth</span>
+                      <span>{lang === 'zh' ? '家族 / 深度' : 'Family / Depth'}</span>
                       <strong className="mono">{selectedCell.family} · {selectedCell.depth_label}</strong>
                     </div>
                     <div className="kv-item">
-                      <span>Width / Head dim</span>
+                      <span>{lang === 'zh' ? '宽度 / 头维度' : 'Width / Head dim'}</span>
                       <strong className="mono">{selectedCell.width} / {selectedCell.head_dim}</strong>
                     </div>
                     <div className="kv-item">
-                      <span>Effective TFLOP/s</span>
+                      <span>{lang === 'zh' ? '单卡有效算力 (TFLOP/s)' : 'Effective TFLOP/s'}</span>
                       <strong className="mono">{selectedBudget?.effective_tflops_per_gpu ?? '—'}</strong>
                     </div>
                     <div className="kv-item">
-                      <span>Estimated {t3Unit === 'days' ? '8-GPU days' : 'GPU-hours'}</span>
+                      <span>{lang === 'zh' ? (t3Unit === 'days' ? '预计 8 卡节点日' : '预计卡时') : `Estimated ${t3Unit === 'days' ? '8-GPU days' : 'GPU-hours'}`}</span>
                       <strong className="mono nowrap-num">
                         {selectedBudget
                           ? t3Unit === 'days'
-                            ? `${selectedBudget.eight_gpu_days.toFixed(2)} d`
+                            ? `${selectedBudget.eight_gpu_days.toFixed(2)} ${lang === 'zh' ? '天' : 'd'}`
                             : `${Math.round(selectedBudget.gpu_hours)} h`
                           : '—'}
                       </strong>

@@ -5,11 +5,12 @@ not the full RULER benchmark or a proof of a model's circuit complexity class.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 import itertools
 import math
 import random
+from typing import Any
 
 import torch
 import torch.nn.functional as F
@@ -520,4 +521,78 @@ def min_k_percent_pp(
         "k_tokens": k,
         "num_valid_tokens": int(valid_z.numel()),
         "per_sequence_scores": per_seq,
+    }
+
+
+def _coerce_noise_scores(values: Sequence[float] | float, name: str) -> list[float]:
+    seq = [values] if isinstance(values, (int, float)) and not isinstance(values, bool) else list(values)
+    if not seq:
+        raise ValueError(f"{name} must be nonempty")
+    out: list[float] = []
+    for item in seq:
+        if isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(item):
+            raise ValueError(f"{name} entries must be finite numbers")
+        out.append(float(item))
+    return out
+
+
+def compare_against_noise_floor(
+    candidate_scores: Sequence[float] | float,
+    baseline_scores: Sequence[float] | float,
+    *,
+    lower_is_better: bool = True,
+    z_threshold: float = 2.0,
+) -> dict[str, Any]:
+    """Evaluate whether candidate scores clear the multi-seed baseline noise floor."""
+    if isinstance(z_threshold, bool) or not math.isfinite(z_threshold) or z_threshold < 0:
+        raise ValueError("z_threshold must be finite and nonnegative")
+    if not isinstance(lower_is_better, bool):
+        raise ValueError("lower_is_better must be a boolean")
+    cand = _coerce_noise_scores(candidate_scores, "candidate_scores")
+    base = _coerce_noise_scores(baseline_scores, "baseline_scores")
+
+    base_mean = sum(base) / len(base)
+    cand_mean = sum(cand) / len(cand)
+    base_var = sum((x - base_mean) ** 2 for x in base) / (len(base) - 1) if len(base) >= 2 else 0.0
+    cand_var = sum((x - cand_mean) ** 2 for x in cand) / (len(cand) - 1) if len(cand) >= 2 else 0.0
+    base_std = math.sqrt(base_var)
+    cand_std = math.sqrt(cand_var)
+    if len(base) >= 2 and len(cand) >= 2:
+        standard_error = math.sqrt(base_var / len(base) + cand_var / len(cand))
+    else:
+        standard_error = base_std
+
+    improvement = (base_mean - cand_mean) if lower_is_better else (cand_mean - base_mean)
+    if standard_error > 0:
+        z_score = improvement / standard_error
+    elif improvement == 0.0:
+        z_score = 0.0
+    else:
+        z_score = 1e9 if improvement > 0 else -1e9
+
+    clears = bool(improvement > 0 and (z_score > z_threshold if standard_error > 0 else len(base) >= 2))
+    if clears:
+        verdict = "significant_improvement"
+    elif improvement < 0 and abs(z_score) > z_threshold and (standard_error > 0 or len(base) >= 2):
+        verdict = "regression"
+    else:
+        verdict = "within_noise"
+
+    rel_pct = (100.0 * improvement / abs(base_mean)) if base_mean != 0.0 else 0.0
+    return {
+        "candidate_mean": cand_mean,
+        "candidate_std": cand_std,
+        "candidate_count": len(cand),
+        "baseline_mean": base_mean,
+        "baseline_std": base_std,
+        "baseline_count": len(base),
+        "noise_floor": base_std,
+        "standard_error": standard_error,
+        "improvement": improvement,
+        "relative_improvement_pct": rel_pct,
+        "z_score": z_score,
+        "z_threshold": float(z_threshold),
+        "lower_is_better": lower_is_better,
+        "clears_noise_floor": clears,
+        "verdict": verdict,
     }

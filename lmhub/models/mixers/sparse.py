@@ -25,6 +25,25 @@ from .attention import (
 from .modifiers import CausalShortConv1d, OutputGate, _safe_float
 
 
+SPARSE_MIXER_TYPES = frozenset({
+    "nsa", "moba", "dsa", "qsa", "seer", "cobs", "cat_attn", "dosa", "infllm_v2", "twilight",
+})
+
+
+def effective_sparse_topk(config: LMConfig, total_choices: int) -> int:
+    """Resolve effective top-k so micro-sequences stay sparse without altering large-context topk."""
+    if total_choices <= 1:
+        return max(1, total_choices)
+    ratio = getattr(config, "sparsity_ratio", None)
+    if ratio is not None:
+        cap = total_choices - 1 if float(ratio) < 1.0 else total_choices
+        return max(1, min(cap, round(total_choices * float(ratio))))
+    topk = int(config.sparse_topk)
+    if topk >= total_choices:
+        return max(1, min(total_choices - 1, math.ceil(total_choices * 0.5)))
+    return max(1, topk)
+
+
 def _fp32_matmul(a: Tensor, b: Tensor) -> Tensor:
     with torch.autocast(device_type=a.device.type, enabled=False):
         return a.float() @ b.float()
@@ -40,7 +59,7 @@ def _masked_probs(scores: Tensor, mask: Tensor) -> Tensor:
 class SparseAttentionMixer(nn.Module):
     def __init__(self, config: LMConfig, layer_idx: int, mixer_type: str, pe_type: str):
         super().__init__()
-        if mixer_type not in {"nsa", "moba", "dsa", "qsa", "seer", "cobs", "cat_attn", "dosa", "infllm_v2", "twilight"}:
+        if mixer_type not in SPARSE_MIXER_TYPES:
             raise ValueError(f"Unknown sparse mixer: {mixer_type}")
         if config.sparse_block_size < 1 or config.sparse_topk < 1:
             raise ValueError("Sparse block size and top-k must be positive")
@@ -81,11 +100,24 @@ class SparseAttentionMixer(nn.Module):
             idim = config.dsa_indexer_dim
             self.dosa_q = nn.Linear(config.d_model, self.n_heads * idim, bias=False)
             self.dosa_k = nn.Linear(config.d_model, self.n_kv_heads * idim, bias=False)
+        self.is_shared_indexer_consumer = False
         if mixer_type == "dsa":
-            index_width = config.dsa_indexer_heads * config.dsa_indexer_dim
-            self.index_q = nn.Linear(config.d_model, index_width, bias=False)
-            self.index_k = nn.Linear(config.d_model, config.dsa_indexer_dim, bias=False)
-            self.index_weights = nn.Linear(config.d_model, config.dsa_indexer_heads)
+            resolved = config.resolved_layer_mixers()
+            first_dsa = resolved.index("dsa") if "dsa" in resolved else layer_idx
+            self.is_shared_indexer_consumer = (
+                bool(getattr(config, "dsa_share_indexer", False))
+                and layer_idx > first_dsa
+                and not (config.loop_mode == "circle" and not config.loop_share_global_kv)
+            )
+            if self.is_shared_indexer_consumer:
+                self.index_q = None
+                self.index_k = None
+                self.index_weights = None
+            else:
+                index_width = config.dsa_indexer_heads * config.dsa_indexer_dim
+                self.index_q = nn.Linear(config.d_model, index_width, bias=False)
+                self.index_k = nn.Linear(config.d_model, config.dsa_indexer_dim, bias=False)
+                self.index_weights = nn.Linear(config.d_model, config.dsa_indexer_heads)
         # LMConfig has no dedicated DSA loss field; expose the coefficient for
         # callers to set to zero when indexer distillation is unwanted.
         self.indexer_aux_loss_coef = float(getattr(config, "dsa_aux_loss_coef", 0.01))
@@ -119,22 +151,23 @@ class SparseAttentionMixer(nn.Module):
             return z / sizes.to(z.dtype)[None, None, :, None]
         return pool(k), pool(v)
 
-    def _block_mask(self, q: Tensor, block_k: Tensor, length: int, scale_dim: int | None = None):
+    def _block_mask(self, q: Tensor, block_k: Tensor, t: int, s: int, scale_dim: int | None = None):
         block = self.block_size
-        pos = torch.arange(length, device=q.device)
+        q_pos = torch.arange(t, device=q.device) + (s - t)
+        k_pos = torch.arange(s, device=q.device)
         block_ids = torch.arange(block_k.shape[-2], device=q.device)
-        completed = (block_ids[None, :] + 1) * block - 1 <= pos[:, None]
+        completed = (block_ids[None, :] + 1) * block - 1 <= q_pos[:, None]
         dim = self.head_dim if scale_dim is None else scale_dim
         routing = _fp32_matmul(q, block_k.transpose(-1, -2)) / math.sqrt(dim)
         routing = routing.masked_fill(~completed, -torch.finfo(routing.dtype).max)
-        selected = routing.topk(min(self.config.sparse_topk, block_k.shape[-2]), dim=-1).indices
+        selected = routing.topk(effective_sparse_topk(self.config, block_k.shape[-2]), dim=-1).indices
         chosen = torch.zeros_like(routing, dtype=torch.bool).scatter(-1, selected, True)
         chosen = chosen & completed
-        token_mask = chosen.index_select(-1, pos // block)
+        token_mask = chosen.index_select(-1, k_pos // block)
         # The unfinished current block uses only its causal token prefix. Its
         # full mean must never route an earlier query (that would leak future).
-        token_mask = token_mask | ((pos[:, None] // block) == (pos[None, :] // block))
-        return token_mask & (pos[None, :] <= pos[:, None]), completed, routing
+        token_mask = token_mask | ((q_pos[:, None] // block) == (k_pos[None, :] // block))
+        return token_mask & (k_pos[None, :] <= q_pos[:, None]), completed, routing
 
     def _cumulant_mask(self, q: Tensor, k: Tensor) -> Tensor:
         """Route top-k blocks using moments of each query's causal prefix.
@@ -158,7 +191,7 @@ class SparseAttentionMixer(nn.Module):
             routing = (count.clamp_min(1).log() + (query * mean).sum(-1)
                        + 0.5 * (query.square() * variance).sum(-1))
             routing = routing.masked_fill(count == 0, -torch.inf)
-            indices = routing.topk(min(self.config.sparse_topk, blocks.numel()), -1).indices
+            indices = routing.topk(effective_sparse_topk(self.config, blocks.numel()), -1).indices
             selected = torch.zeros_like(routing, dtype=torch.bool).scatter(-1, indices, True)
             selected = selected & (count > 0)
             return selected.index_select(-1, block_ids) & (positions[None, :] <= positions[:, None])
@@ -176,7 +209,17 @@ class SparseAttentionMixer(nn.Module):
         else:
             k, v = shared_kv
         q, k = _apply_position(self.rope, q, k, shared_kv is not None)
-        q = _apply_attn_temp(q, k.shape[-2], self.config, self.pe_type, self.ssmax_scale)
+        t, s = q.shape[-2], k.shape[-2]
+        if t > s:
+            raise ValueError("Query length cannot exceed key/value length")
+        if t != s:
+            if self.mixer_type in {"cobs", "cat_attn", "dosa", "seer"}:
+                raise NotImplementedError(f"{self.mixer_type} does not support t != s incremental decode")
+            if self.mixer_type == "moba" and not isinstance(self.k_conv, nn.Identity):
+                raise NotImplementedError("moba with k_conv does not support un-cached t != s incremental decode")
+            if self.mixer_type == "dsa" and shared_indexer_logits is None:
+                raise NotImplementedError("dsa incremental decode requires shared_indexer_logits when t != s")
+        q = _apply_attn_temp(q, s, self.config, self.pe_type, self.ssmax_scale)
         base_kv = (k, v)
         k = k.repeat_interleave(self.n_heads // k.shape[1], dim=1)
         v = v.repeat_interleave(self.n_heads // v.shape[1], dim=1)
@@ -188,9 +231,10 @@ class SparseAttentionMixer(nn.Module):
         scores = _fp32_matmul(q, k.transpose(-1, -2)) / math.sqrt(self.head_dim)
         scores = _apply_softcap(scores, self.config)
         if self.pe_type == "alibi":
-            scores = scores + build_alibi_bias(self.n_heads, length, x.device, scores.dtype)
-        positions = torch.arange(length, device=x.device)
-        causal = positions[None, :] <= positions[:, None]
+            scores = scores + build_alibi_bias(self.n_heads, s, x.device, scores.dtype)[..., -t:, :]
+        q_pos = torch.arange(t, device=x.device) + (s - t)
+        k_pos = torch.arange(s, device=x.device)
+        causal = k_pos[None, :] <= q_pos[:, None]
         aux = scores.new_zeros(())
         index_scores = None
         if shared_indexer_logits is not None and not (self.mixer_type == "dsa" and self.config.dsa_share_indexer):
@@ -200,15 +244,15 @@ class SparseAttentionMixer(nn.Module):
             probs = _masked_probs(scores, selected_mask)
             out = _fp32_matmul(F.dropout(probs, self.config.dropout, self.training), v)
         elif self.mixer_type == "cat_attn":
-            c_sz = max(2, min(self.block_size, length))
+            c_sz = max(2, min(self.block_size, s))
             raw_bk, raw_bv = self._block_data(k, v, block=c_sz)
             comp_k = self.cat_k(raw_bk.to(_param_dtype(self.cat_k)))
             comp_v = self.cat_v(raw_bv.to(_param_dtype(self.cat_v)))
             comp_scores = _fp32_matmul(q, comp_k.transpose(-1, -2)) / math.sqrt(self.head_dim)
             comp_scores = _apply_softcap(comp_scores, self.config)
             block_ids = torch.arange(comp_k.shape[-2], device=x.device)
-            past_block_mask = block_ids[None, :] < (positions // c_sz)[:, None]
-            in_chunk_mask = ((positions[:, None] // c_sz) == (positions[None, :] // c_sz)) & causal
+            past_block_mask = block_ids[None, :] < (q_pos // c_sz)[:, None]
+            in_chunk_mask = ((q_pos[:, None] // c_sz) == (k_pos[None, :] // c_sz)) & causal
             cat_scores = torch.cat((comp_scores, scores), dim=-1)
             cat_mask = torch.cat((past_block_mask, in_chunk_mask), dim=-1)
             probs = _masked_probs(cat_scores, cat_mask)
@@ -217,18 +261,27 @@ class SparseAttentionMixer(nn.Module):
             selected_mask = cat_mask
         elif self.mixer_type == "dosa":
             idim = self.config.dsa_indexer_dim
-            dq = self.dosa_q(x).view(batch, length, self.n_heads, idim).transpose(1, 2)
-            dk = self.dosa_k(x).view(batch, length, self.n_kv_heads, idim).transpose(1, 2)
+            dq = self.dosa_q(x).view(batch, t, self.n_heads, idim).transpose(1, 2)
+            dk = self.dosa_k(x).view(batch, s, self.n_kv_heads, idim).transpose(1, 2)
             dk = dk.repeat_interleave(self.n_heads // dk.shape[1], dim=1)
             block_dk, _ = self._block_data(dk, dk)
-            selected_mask, _, _ = self._block_mask(dq, block_dk, length, scale_dim=idim)
+            selected_mask, completed, routing = self._block_mask(dq, block_dk, t, s, scale_dim=idim)
             probs = _masked_probs(scores, selected_mask)
+            completed_tok = completed.index_select(-1, k_pos // self.block_size) & causal
+            if self.block_size > 0 and s >= self.block_size:
+                route_gate = routing.sigmoid().index_select(-1, k_pos // self.block_size)
+                ste_gate = torch.where(completed_tok & selected_mask, 1.0 + route_gate - route_gate.detach(), 1.0)
+            else:
+                tok_gate = (_fp32_matmul(dq, dk.transpose(-1, -2)) / math.sqrt(idim)).sigmoid()
+                ste_gate = torch.where(causal, 1.0 + tok_gate - tok_gate.detach(), 1.0)
+            probs = probs * ste_gate.to(probs.dtype)
             out = _fp32_matmul(F.dropout(probs, self.config.dropout, self.training), v)
         elif self.mixer_type == "infllm_v2":
             block_k, _ = self._block_data(k, v)
-            selected_mask, _, _ = self._block_mask(q, block_k, length)
-            sink_mask = causal & (positions[None, :] < min(4, length))
-            local_mask = causal & ((positions[:, None] - positions[None, :]) < max(1, self.config.window_size))
+            selected_mask, _, _ = self._block_mask(q, block_k, t, s)
+            sink_mask = causal & (k_pos[None, :] < min(4, s))
+            w = max(1, min(int(self.config.window_size), s))
+            local_mask = causal & ((q_pos[:, None] - k_pos[None, :]) < w)
             selected_mask = selected_mask | sink_mask | local_mask
             probs = _masked_probs(scores, selected_mask)
             out = _fp32_matmul(F.dropout(probs, self.config.dropout, self.training), v)
@@ -240,7 +293,7 @@ class SparseAttentionMixer(nn.Module):
             keep_sorted = cum < top_p
             keep_sorted[..., 0] = True
             keep = torch.zeros_like(keep_sorted).scatter(-1, sorted_idx, keep_sorted)
-            local_floor = causal & ((positions[:, None] - positions[None, :]) < min(4, length))
+            local_floor = causal & ((q_pos[:, None] - k_pos[None, :]) < min(4, s))
             selected_mask = (keep & causal) | local_floor
             probs = probs * selected_mask.to(probs.dtype)
             probs = probs / probs.sum(-1, keepdim=True).clamp_min(1e-20)
@@ -250,7 +303,7 @@ class SparseAttentionMixer(nn.Module):
             if self.mixer_type == "seer":
                 gate_q = self._heads(self.seer_q(x))
                 gate_k, _ = self._block_data(self._heads(self.seer_k(x)), v)
-                selected_mask, completed, routing = self._block_mask(gate_q, gate_k, length)
+                selected_mask, completed, routing = self._block_mask(gate_q, gate_k, t, s)
                 # Distill causal block attention into the discrete selection gate.
                 # Incomplete blocks never participate in either side of this loss.
                 teacher_logits = _fp32_matmul(q, block_k.transpose(-1, -2)) / math.sqrt(self.head_dim)
@@ -259,7 +312,7 @@ class SparseAttentionMixer(nn.Module):
                 kl = teacher * (teacher.clamp_min(1e-20).log() - student.clamp_min(1e-20).log())
                 aux = self.indexer_aux_loss_coef * kl.sum(-1).mean()
             else:
-                selected_mask, completed, _ = self._block_mask(q, block_k, length)
+                selected_mask, completed, _ = self._block_mask(q, block_k, t, s)
             selected_probs = _masked_probs(scores, selected_mask)
             probs = selected_probs
             selected_out = _fp32_matmul(F.dropout(selected_probs, self.config.dropout, self.training), v)
@@ -269,27 +322,30 @@ class SparseAttentionMixer(nn.Module):
                 compressed_scores = _fp32_matmul(q, block_k.transpose(-1, -2)) / math.sqrt(self.head_dim)
                 compressed_probs = _masked_probs(compressed_scores, completed)
                 compressed_out = _fp32_matmul(F.dropout(compressed_probs, self.config.dropout, self.training), block_v)
-                local_mask = causal & (positions[:, None] - positions[None, :] < max(1, self.config.window_size))
+                w = max(1, min(int(self.config.window_size), s))
+                local_mask = causal & (q_pos[:, None] - k_pos[None, :] < w)
                 local_probs = _masked_probs(scores, local_mask)
                 local_out = _fp32_matmul(F.dropout(local_probs, self.config.dropout, self.training), v)
-                gates = self.branch_gate(x).view(batch, length, self.n_heads, 3).transpose(1, 2).sigmoid().float()
+                gates = self.branch_gate(x).view(batch, t, self.n_heads, 3).transpose(1, 2).sigmoid().float()
                 out = (gates[..., 0, None] * compressed_out + gates[..., 1, None] * selected_out
                        + gates[..., 2, None] * local_out)
         else:
             if shared_indexer_logits is not None:
-                if shared_indexer_logits.shape != (batch, length, length):
-                    raise ValueError("Shared indexer logits must have shape (B, T, T)")
+                if shared_indexer_logits.shape != (batch, t, s):
+                    raise ValueError("Shared indexer logits must have shape (B, T, S)")
                 index_scores = shared_indexer_logits.float()
+            elif self.is_shared_indexer_consumer:
+                raise ValueError(f"Shared indexer consumer layer {self.layer_idx} requires shared_indexer_logits")
             else:
                 ih, idim = self.config.dsa_indexer_heads, self.config.dsa_indexer_dim
                 index_x = x.detach() if getattr(self.config, "sparse_detach_indexer", True) else x
-                iq = self.index_q(index_x).view(batch, length, ih, idim).transpose(1, 2)
+                iq = self.index_q(index_x).view(batch, t, ih, idim).transpose(1, 2)
                 ik = self.index_k(index_x)
                 weights = self.index_weights(index_x).transpose(1, 2).float()
                 index_scores = ((_fp32_matmul(iq, ik.transpose(-1, -2).unsqueeze(1)) / math.sqrt(idim)).relu()
                                 * weights.unsqueeze(-1)).sum(1)
             routed = index_scores.masked_fill(~causal, -torch.finfo(index_scores.dtype).max)
-            indices = routed.topk(min(self.config.sparse_topk, length), dim=-1).indices
+            indices = routed.topk(effective_sparse_topk(self.config, s), dim=-1).indices
             mask = torch.zeros_like(routed, dtype=torch.bool).scatter(-1, indices, True) & causal
             probs = _masked_probs(scores, mask[:, None])
             out = _fp32_matmul(F.dropout(probs, self.config.dropout, self.training), v)
@@ -302,7 +358,7 @@ class SparseAttentionMixer(nn.Module):
                 aux = self.indexer_aux_loss_coef * kl.sum(-1).mean()
             selected_mask = mask[:, None]
         out = self.output_gate(x, out.to(v.dtype))
-        out = self.out_proj(out.transpose(1, 2).reshape(batch, length, -1))
+        out = self.out_proj(out.transpose(1, 2).reshape(batch, t, -1))
         with torch.no_grad():
             entropy = -(probs * probs.clamp_min(1e-20).log()).sum(-1).mean()
             self.last_telemetry = {"attn_entropy": _safe_float(entropy),

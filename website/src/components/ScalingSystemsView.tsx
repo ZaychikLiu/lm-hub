@@ -15,10 +15,12 @@ interface ScalingSystemsViewProps {
   t3: T3ScalingManifest;
   kernelCapabilities?: KernelCapabilities;
   presets: PresetRecord[];
+  atlasLoaded?: boolean;
   composerPreset: PresetRecord | null;
   initialHardwareId?: string | null;
   initialSubTab?: 't3' | 't2' | 'systems' | 'composer';
   lang: Lang;
+  onOpenComposer?: () => void;
   onNavigateContribute: (cellId?: string) => void;
 }
 
@@ -58,10 +60,12 @@ export const ScalingSystemsView: React.FC<ScalingSystemsViewProps> = ({
   t3,
   kernelCapabilities,
   presets,
+  atlasLoaded = true,
   composerPreset,
   initialSubTab,
   initialHardwareId,
   lang,
+  onOpenComposer,
   onNavigateContribute,
 }) => {
   const resolveSub = (sub?: ScalingSystemsViewProps['initialSubTab']): SubTab =>
@@ -119,7 +123,10 @@ export const ScalingSystemsView: React.FC<ScalingSystemsViewProps> = ({
             role="tab"
             aria-selected={subTab === 'composer'}
             className={`seg-btn ${subTab === 'composer' ? 'active' : ''}`}
-            onClick={() => setSubTab('composer')}
+            onClick={() => {
+              setSubTab('composer');
+              onOpenComposer?.();
+            }}
           >
             {t(lang, 'subComposer')}
           </button>
@@ -189,7 +196,13 @@ export const ScalingSystemsView: React.FC<ScalingSystemsViewProps> = ({
           initialHardwareId={initialHardwareId}
         />
       )}
-      {subTab === 'composer' && <FiveAxisComposer presets={presets} composerPreset={composerPreset} lang={lang} />}
+      {subTab === 'composer' && (!atlasLoaded && presets.length === 0 ? (
+        <div className="card" role="status" style={{ padding: 32, textAlign: 'center', color: 'var(--muted)' }}>
+          {lang === 'zh' ? '正在加载 5 轴架构组合器与全部预设…' : 'Loading 5-Axis Composer & preset catalog…'}
+        </div>
+      ) : (
+        <FiveAxisComposer presets={presets} composerPreset={composerPreset} lang={lang} />
+      ))}
     </section>
   );
 };

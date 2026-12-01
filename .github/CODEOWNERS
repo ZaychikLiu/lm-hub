@@ -1,6 +1,7 @@
 # Protect immutable protocol, security, CI, and scaling contracts
 /lmhub/protocol/        @ZaychikLiu
 /lmhub/checks/          @ZaychikLiu
+/configs/scaling/t2_50b.json @ZaychikLiu
 /configs/scaling/t3.json @ZaychikLiu
 /results/runs/          @ZaychikLiu
 /evidence/              @ZaychikLiu

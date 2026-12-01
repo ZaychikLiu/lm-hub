@@ -8,6 +8,99 @@ export type TabId =
   | 'scaling'
   | 'atlas';
 
+export type TrackId =
+  | 'all'
+  | 'dense'
+  | 'moe_240_tpp'
+  | 'hybrid'
+  | 'looped'
+  | 'sparse'
+  | 'residual';
+
+export type EvalMode = 'unweighted_bpb_probe' | 'oracle' | 'loss_only';
+
+export type Mds6AxisKey =
+  | 'recall_needle'
+  | 'state_tracking'
+  | 'copy_induction'
+  | 'long_context_slope'
+  | 'tokenizer_audit_bpb'
+  | 'spike_forensics';
+
+export interface FairnessLedger {
+  schema?: string;
+  admitted: boolean;
+  badge: string;
+  eval_mode?: EvalMode | string;
+  triple_aligned?: boolean;
+  rel_flops_err?: number | null;
+  cumulative_flops_err?: number | null;
+  rel_tokens_err?: number | null;
+  rel_params_err?: number | null;
+  health_passed?: boolean;
+  max_grad_norm?: number | null;
+  statistically_significant?: boolean;
+  above_noise_floor?: boolean;
+  hpo_budget_matched?: boolean;
+  disqualification_reasons?: string[];
+  details?: Record<string, unknown>;
+}
+
+export interface Mds6AxisResult {
+  score: number;
+  raw?: Record<string, unknown>;
+  random_chance_floor?: number;
+  above_noise_floor?: boolean;
+  noise_floor_stats?: Record<string, unknown>;
+  paired_stats?: {
+    mean_diff?: number;
+    ci_low?: number;
+    ci_high?: number;
+    significant?: boolean;
+    [k: string]: unknown;
+  };
+}
+
+export interface Mds6Diagnostics {
+  schema?: string;
+  seed?: number;
+  vocab_size?: number;
+  seq_len?: number;
+  axes?: Partial<Record<Mds6AxisKey, Mds6AxisResult>>;
+  axis_scores?: Partial<Record<Mds6AxisKey, number>>;
+  composite_score?: number;
+  axes_above_noise_floor?: string[];
+  all_finite?: boolean;
+  elapsed_ms?: number;
+  recall_needle?: number;
+  state_tracking?: number;
+  copy_induction?: number;
+  long_context_slope?: number;
+  tokenizer_audit_bpb?: number;
+  spike_forensics?: number;
+}
+
+export interface CiBounds {
+  low?: number;
+  high?: number;
+  ci_low?: number;
+  ci_high?: number;
+}
+
+export type Ci95Value =
+  | [number, number]
+  | CiBounds
+  | Record<string, [number, number] | CiBounds>;
+
+export interface NoiseFloorInfo {
+  floor?: number;
+  noise_floor?: number;
+  z_score?: number;
+  above_noise_floor?: boolean;
+  clears_noise_floor?: boolean;
+  [k: string]: unknown;
+}
+
 export interface LearningPoint {
   step: number;
   train_loss: number;
@@ -101,6 +194,34 @@ export interface ConfigSummary {
   kv_equal?: boolean;
   swiglu_clamp?: number;
   use_mtp_heads?: number | boolean;
+  use_pko?: boolean;
+  pko_long_layer_mod?: number;
+  qk_norm_param_free?: boolean;
+  q_scale?: number;
+  conv_on_attn_kv?: boolean;
+  conv_on_attn_out?: boolean;
+  conv_on_mlp_out?: boolean;
+  use_ngram_memory?: boolean;
+  ngram_orders?: number[];
+  ngram_rows?: number;
+  ngram_dim?: number;
+  ngram_heads?: number;
+  ngram_inject?: 'embed' | 'source' | 'none';
+  ngram_sign?: boolean;
+  ngram_gain?: number;
+  attnres_depth_heads?: number;
+  attnres_granularity?: 'sublayer' | 'layer';
+  attn_head_gate_zero_init?: boolean;
+  canon_abcd?: boolean;
+  canon_write?: boolean;
+  canon_embed?: boolean;
+  canon_readout?: boolean;
+  canon_ve?: boolean;
+  hydra_causal_capacity_moe?: boolean;
+  gated_norm_rank?: number;
+  swa_scale_to_seq?: boolean;
+  sparsity_ratio?: number | null;
+  window_pattern?: string;
   d_model: number;
   n_layers: number;
   n_heads: number;
@@ -164,6 +285,9 @@ export interface CoreTaskScore {
 
 export interface IsoFlopRow {
   preset: string;
+  title?: string;
+  family?: string;
+  track?: string;
   config_fingerprint: string;
   protocol_fingerprint?: string;
   config_summary?: Partial<ConfigSummary>;
@@ -171,15 +295,28 @@ export interface IsoFlopRow {
   steps: number;
   batch_size: number;
   seed: number;
+  seeds?: number[];
+  seed_std?: number | Record<string, number>;
   val_loss: number;
   val_bpb: number;
   mqar_acc: number;
   induction_acc: number;
+  copy_induction?: number | { score?: number; exact_acc?: number; overall_acc?: number; [k: string]: unknown };
+  state_tracking?: number | { score?: number; overall_acc?: number; accuracy?: number; [k: string]: unknown };
+  state_track_acc?: number;
   flops_per_token: number;
   actual_flops_per_token: number;
   rel_flops_err: number;
   cumulative_flops_err: number;
   admitted: boolean;
+  eval_mode?: EvalMode | string;
+  above_noise_floor?: boolean;
+  noise_floor?: number | NoiseFloorInfo;
+  ci_95?: Ci95Value;
+  ci_low?: number;
+  ci_high?: number;
+  fairness?: FairnessLedger | null;
+  mds6?: Mds6Diagnostics | null;
   params_total: number;
   params_active: number;
   params_effective: number;
@@ -487,12 +624,15 @@ export interface SystemsData {
 
 export interface AblationArm {
   arm: string;
+  track?: string;
   factor_settings: Record<string, unknown>;
   val_bpb: number;
   val_loss: number;
   mqar_acc: number;
   induction_acc: number;
+  copy_induction?: number | { score?: number; exact_acc?: number; overall_acc?: number; [k: string]: unknown };
   state_track_acc?: number;
+  state_tracking?: number | { score?: number; overall_acc?: number; accuracy?: number; [k: string]: unknown };
   delta_val_bpb: number;
   delta_mqar_acc: number;
   flops_per_token: number;
@@ -503,6 +643,15 @@ export interface AblationArm {
   kv_or_state_bytes_per_token: number;
   admitted: boolean;
   comparison_status: string;
+  eval_mode?: EvalMode | string;
+  above_noise_floor?: boolean;
+  noise_floor?: number | NoiseFloorInfo;
+  ci_95?: Ci95Value;
+  ci_low?: number;
+  ci_high?: number;
+  seed_std?: number | Record<string, number>;
+  fairness?: FairnessLedger | null;
+  mds6?: Mds6Diagnostics | null;
   calibration?: CalibrationInfo | null;
   triple_alignment?: TripleAlignmentSummary | null;
   core_tasks?: Record<string, CoreTaskScore>;
@@ -516,6 +665,8 @@ export interface AblationSuite {
   description: string;
   anchor_arm: string;
   source_provenance: string;
+  eval_mode?: EvalMode | string;
+  noise_floor?: number | NoiseFloorInfo;
   results: AblationArm[];
   single_factor_contrasts?: Array<Record<string, unknown>> | Record<string, unknown>;
   preflight_tolerance?: number;
@@ -585,6 +736,7 @@ export interface BenchmarkData {
   tiers?: Record<string, unknown> | Array<Record<string, unknown>>;
   isoflop: {
     tier?: string;
+    tier_label?: string;
     anchor?: string;
     anchor_flops_per_token?: number;
     batch_size?: number;
@@ -592,6 +744,8 @@ export interface BenchmarkData {
     preflight_tolerance?: number;
     cumulative_tolerance?: number;
     cost_scope?: string;
+    eval_mode?: EvalMode | string;
+    noise_floor?: number | NoiseFloorInfo;
     results: IsoFlopRow[];
     baseline?: string;
     scope?: string;
@@ -628,6 +782,7 @@ export interface BenchmarkData {
 export interface PresetRecord {
   public_url?: string;
   tier?: string;
+  track?: string;
   name: string;
   family: string;
   title: string;

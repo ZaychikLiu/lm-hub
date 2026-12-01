@@ -49,7 +49,8 @@ def validate_fsdp2_plan(plan: FSDP2Plan, config=None, protocol=None) -> dict:
             raise ValueError("config vocabulary differs from frozen protocol")
     return {"valid": True, "dry_run": True, "plan": asdict(plan),
             "global_batch_tokens": plan.global_batch_tokens,
-            "optimizer_after_sharding": True, "checkpoint_format": "torch.distributed.checkpoint"}
+            "optimizer_after_sharding": True, "compile_after_sharding": True,
+            "checkpoint_format": "torch.distributed.checkpoint"}
 
 
 def build_fsdp2_plan(config=None, protocol=None, **kwargs) -> FSDP2Plan:
@@ -72,12 +73,14 @@ def load_optional_runtime(name: str):
 
 
 def apply_fsdp2(model, plan: FSDP2Plan, *, dry_run: bool = False, block_names=None):
-    """Shard blocks bottom-up and then root; create optimizer only after this call.
+    """Shard blocks bottom-up and then root; create optimizer and compile only after this call.
 
     Model-owned FP32 recurrent/rotary/router math remains the model's obligation.
     Already-materialized model parameters are required (meta initialization is not
     silently performed). This function does not substitute attention kernels.
     """
+    if hasattr(model, "_orig_mod"):
+        raise ValueError("apply_fsdp2 must be called before torch.compile")
     report = validate_fsdp2_plan(plan)
     names = list(block_names) if block_names is not None else [
         name for name, _ in model.named_modules() if name.startswith("blocks.") and name.count(".") == 1

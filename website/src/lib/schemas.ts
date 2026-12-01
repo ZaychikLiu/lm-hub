@@ -1,5 +1,92 @@
 import { z } from 'zod';
-import type { LearningPoint, HealthSnapshot, CalibrationInfo, ParityCheckSummary, TripleAlignmentSummary, CoreTaskScore, IsoFlopRow, OptimizerRow, ParityRow, ScalingRung, ScalingModel, MuPWidthRow, MuPSlope, MuPData, RooflineRow, PrefillCrossoverRow, SpecDecodeRow, PdTurnRow, PdDisaggRow, ParallelismPlan, KvWallPoint, KvWallBlock, KernelCapabilities, T2WeightsCell, T2WeightsManifest, MultimodalDemo, SystemsData, AblationArm, AblationSuite, ConjectureLab, DlmCurveSeries, VerticalTracks, BenchmarkData, PresetRecord, PluginRecord, DomainInfo, DesignMilestone, EngineeringRule, ResearchAtlas, T3BudgetSpec, T3Cell, T3ScalingManifest, ArenaCard } from './types';
+import type { CiBounds, Ci95Value, FairnessLedger, Mds6AxisResult, Mds6Diagnostics, NoiseFloorInfo, LearningPoint, HealthSnapshot, CalibrationInfo, ParityCheckSummary, TripleAlignmentSummary, CoreTaskScore, IsoFlopRow, OptimizerRow, ParityRow, ScalingRung, ScalingModel, MuPWidthRow, MuPSlope, MuPData, RooflineRow, PrefillCrossoverRow, SpecDecodeRow, PdTurnRow, PdDisaggRow, ParallelismPlan, KvWallPoint, KvWallBlock, KernelCapabilities, T2WeightsCell, T2WeightsManifest, MultimodalDemo, SystemsData, AblationArm, AblationSuite, ConjectureLab, DlmCurveSeries, VerticalTracks, BenchmarkData, PresetRecord, PluginRecord, DomainInfo, DesignMilestone, EngineeringRule, ResearchAtlas, T3BudgetSpec, T3Cell, T3ScalingManifest, ArenaCard } from './types';
+
+export const FairnessLedgerSchema: z.ZodType<FairnessLedger> = z.object({
+  schema: z.string().optional(),
+  admitted: z.boolean(),
+  badge: z.string(),
+  eval_mode: z.string().optional(),
+  triple_aligned: z.boolean().optional(),
+  rel_flops_err: z.union([z.number().finite(), z.null()]).optional(),
+  cumulative_flops_err: z.union([z.number().finite(), z.null()]).optional(),
+  rel_tokens_err: z.union([z.number().finite(), z.null()]).optional(),
+  rel_params_err: z.union([z.number().finite(), z.null()]).optional(),
+  health_passed: z.boolean().optional(),
+  max_grad_norm: z.union([z.number().finite(), z.null()]).optional(),
+  statistically_significant: z.boolean().optional(),
+  above_noise_floor: z.boolean().optional(),
+  hpo_budget_matched: z.boolean().optional(),
+  disqualification_reasons: z.array(z.string()).optional(),
+  details: z.record(z.string(), z.unknown()).optional(),
+}).passthrough();
+
+export const Mds6AxisResultSchema: z.ZodType<Mds6AxisResult> = z.object({
+  score: z.number().finite(),
+  raw: z.record(z.string(), z.unknown()).optional(),
+  random_chance_floor: z.number().finite().optional(),
+  above_noise_floor: z.boolean().optional(),
+  noise_floor_stats: z.record(z.string(), z.unknown()).optional(),
+  paired_stats: z.object({
+    mean_diff: z.number().finite().optional(),
+    ci_low: z.number().finite().optional(),
+    ci_high: z.number().finite().optional(),
+    significant: z.boolean().optional(),
+  }).passthrough().optional(),
+}).passthrough();
+
+export const Mds6DiagnosticsSchema: z.ZodType<Mds6Diagnostics> = z.object({
+  schema: z.string().optional(),
+  seed: z.number().finite().optional(),
+  vocab_size: z.number().finite().optional(),
+  seq_len: z.number().finite().optional(),
+  axes: z.record(z.string(), z.lazy(() => Mds6AxisResultSchema)).optional(),
+  axis_scores: z.record(z.string(), z.number().finite()).optional(),
+  composite_score: z.number().finite().optional(),
+  axes_above_noise_floor: z.array(z.string()).optional(),
+  all_finite: z.boolean().optional(),
+  elapsed_ms: z.number().finite().optional(),
+  recall_needle: z.number().finite().optional(),
+  state_tracking: z.number().finite().optional(),
+  copy_induction: z.number().finite().optional(),
+  long_context_slope: z.number().finite().optional(),
+  tokenizer_audit_bpb: z.number().finite().optional(),
+  spike_forensics: z.number().finite().optional(),
+}).passthrough();
+
+const CiPairSchema = z.tuple([z.number().finite(), z.number().finite()]);
+const CiBoundsSchema: z.ZodType<CiBounds> = z.object({
+  low: z.number().finite().optional(),
+  high: z.number().finite().optional(),
+  ci_low: z.number().finite().optional(),
+  ci_high: z.number().finite().optional(),
+}).passthrough();
+
+export const Ci95Schema: z.ZodType<Ci95Value> = z.union([
+  CiPairSchema,
+  CiBoundsSchema,
+  z.record(z.string(), z.union([CiPairSchema, CiBoundsSchema])),
+]);
+
+export const NoiseFloorSchema: z.ZodType<number | NoiseFloorInfo> = z.union([
+  z.number().finite(),
+  z.object({
+    floor: z.number().finite().optional(),
+    noise_floor: z.number().finite().optional(),
+    z_score: z.number().finite().optional(),
+    above_noise_floor: z.boolean().optional(),
+    clears_noise_floor: z.boolean().optional(),
+  }).passthrough(),
+]);
+
+const MetricProbeValueSchema = z.union([
+  z.number().finite(),
+  z.object({
+    score: z.number().finite().optional(),
+    exact_acc: z.number().finite().optional(),
+    overall_acc: z.number().finite().optional(),
+    accuracy: z.number().finite().optional(),
+  }).passthrough(),
+]);
 
 export const LearningPointSchema: z.ZodType<LearningPoint> = z.object({
   step: z.number().finite(),
@@ -94,6 +181,34 @@ export const ConfigSummarySchema = z.object({
   kv_equal: z.boolean().optional(),
   swiglu_clamp: z.number().finite().optional(),
   use_mtp_heads: z.union([z.number().finite(), z.boolean()]).optional(),
+  use_pko: z.boolean().optional(),
+  pko_long_layer_mod: z.number().finite().optional(),
+  qk_norm_param_free: z.boolean().optional(),
+  q_scale: z.number().finite().optional(),
+  conv_on_attn_kv: z.boolean().optional(),
+  conv_on_attn_out: z.boolean().optional(),
+  conv_on_mlp_out: z.boolean().optional(),
+  use_ngram_memory: z.boolean().optional(),
+  ngram_orders: z.array(z.number().finite()).optional(),
+  ngram_rows: z.number().finite().optional(),
+  ngram_dim: z.number().finite().optional(),
+  ngram_heads: z.number().finite().optional(),
+  ngram_inject: z.enum(['embed', 'source', 'none']).optional(),
+  ngram_sign: z.boolean().optional(),
+  ngram_gain: z.number().finite().optional(),
+  attnres_depth_heads: z.number().finite().optional(),
+  attnres_granularity: z.enum(['sublayer', 'layer']).optional(),
+  attn_head_gate_zero_init: z.boolean().optional(),
+  canon_abcd: z.boolean().optional(),
+  canon_write: z.boolean().optional(),
+  canon_embed: z.boolean().optional(),
+  canon_readout: z.boolean().optional(),
+  canon_ve: z.boolean().optional(),
+  hydra_causal_capacity_moe: z.boolean().optional(),
+  gated_norm_rank: z.number().finite().optional(),
+  swa_scale_to_seq: z.boolean().optional(),
+  sparsity_ratio: z.union([z.number().finite(), z.null()]).optional(),
+  window_pattern: z.string().optional(),
   d_model: z.number().finite(),
   n_layers: z.number().finite(),
   n_heads: z.number().finite(),
@@ -156,6 +271,9 @@ export const CoreTaskScoreSchema: z.ZodType<CoreTaskScore> = z.object({
 
 export const IsoFlopRowSchema: z.ZodType<IsoFlopRow> = z.object({
   preset: z.string(),
+  title: z.string().optional(),
+  family: z.string().optional(),
+  track: z.string().optional(),
   config_fingerprint: z.string(),
   protocol_fingerprint: z.string().optional(),
   config_summary: ConfigSummarySchema.partial().optional(),
@@ -163,15 +281,28 @@ export const IsoFlopRowSchema: z.ZodType<IsoFlopRow> = z.object({
   steps: z.number().finite(),
   batch_size: z.number().finite(),
   seed: z.number().finite(),
+  seeds: z.array(z.number().finite()).optional(),
+  seed_std: z.union([z.number().finite(), z.record(z.string(), z.number().finite())]).optional(),
   val_loss: z.number().finite(),
   val_bpb: z.number().finite(),
   mqar_acc: z.number().finite(),
   induction_acc: z.number().finite(),
+  copy_induction: MetricProbeValueSchema.optional(),
+  state_tracking: MetricProbeValueSchema.optional(),
+  state_track_acc: z.number().finite().optional(),
   flops_per_token: z.number().finite(),
   actual_flops_per_token: z.number().finite(),
   rel_flops_err: z.number().finite(),
   cumulative_flops_err: z.number().finite(),
   admitted: z.boolean(),
+  eval_mode: z.string().optional(),
+  above_noise_floor: z.boolean().optional(),
+  noise_floor: NoiseFloorSchema.optional(),
+  ci_95: Ci95Schema.optional(),
+  ci_low: z.number().finite().optional(),
+  ci_high: z.number().finite().optional(),
+  fairness: z.union([z.lazy(() => FairnessLedgerSchema), z.null()]).optional(),
+  mds6: z.union([z.lazy(() => Mds6DiagnosticsSchema), z.null()]).optional(),
   params_total: z.number().finite(),
   params_active: z.number().finite(),
   params_effective: z.number().finite(),
@@ -486,12 +617,15 @@ export const SystemsDataSchema: z.ZodType<SystemsData> = z.object({
 
 export const AblationArmSchema: z.ZodType<AblationArm> = z.object({
   arm: z.string(),
+  track: z.string().optional(),
   factor_settings: z.record(z.string(), z.unknown()),
   val_bpb: z.number().finite(),
   val_loss: z.number().finite(),
   mqar_acc: z.number().finite(),
   induction_acc: z.number().finite(),
+  copy_induction: MetricProbeValueSchema.optional(),
   state_track_acc: z.number().finite().optional(),
+  state_tracking: MetricProbeValueSchema.optional(),
   delta_val_bpb: z.number().finite(),
   delta_mqar_acc: z.number().finite(),
   flops_per_token: z.number().finite(),
@@ -502,19 +636,30 @@ export const AblationArmSchema: z.ZodType<AblationArm> = z.object({
   kv_or_state_bytes_per_token: z.number().finite(),
   admitted: z.boolean(),
   comparison_status: z.string(),
+  eval_mode: z.string().optional(),
+  above_noise_floor: z.boolean().optional(),
+  noise_floor: NoiseFloorSchema.optional(),
+  ci_95: Ci95Schema.optional(),
+  ci_low: z.number().finite().optional(),
+  ci_high: z.number().finite().optional(),
+  seed_std: z.union([z.number().finite(), z.record(z.string(), z.number().finite())]).optional(),
+  fairness: z.union([z.lazy(() => FairnessLedgerSchema), z.null()]).optional(),
+  mds6: z.union([z.lazy(() => Mds6DiagnosticsSchema), z.null()]).optional(),
   calibration: z.union([z.lazy(() => CalibrationInfoSchema), z.null()]).optional(),
   triple_alignment: z.union([z.lazy(() => TripleAlignmentSummarySchema), z.null()]).optional(),
   core_tasks: z.record(z.string(), z.lazy(() => CoreTaskScoreSchema)).optional(),
 }).passthrough();
 
 export const AblationSuiteSchema: z.ZodType<AblationSuite> = z.object({
- comparison_basis: z.string().optional(),
+  comparison_basis: z.string().optional(),
   suite: z.string(),
   title: z.string(),
   axis: z.string(),
   description: z.string(),
   anchor_arm: z.string(),
   source_provenance: z.string(),
+  eval_mode: z.string().optional(),
+  noise_floor: NoiseFloorSchema.optional(),
   results: z.array(z.lazy(() => AblationArmSchema)),
   single_factor_contrasts: z.union([z.array(z.record(z.string(), z.unknown())), z.record(z.string(), z.unknown())]).optional(),
   preflight_tolerance: z.number().finite().optional(),
@@ -583,6 +728,7 @@ export const BenchmarkDataSchema: z.ZodType<BenchmarkData> = z.object({
   tiers: z.union([z.record(z.string(), z.unknown()), z.array(z.record(z.string(), z.unknown()))]).optional(),
   isoflop: z.object({
   tier: z.string().optional(),
+  tier_label: z.string().optional(),
   anchor: z.string().optional(),
   anchor_flops_per_token: z.number().finite().optional(),
   batch_size: z.number().finite().optional(),
@@ -590,6 +736,8 @@ export const BenchmarkDataSchema: z.ZodType<BenchmarkData> = z.object({
   preflight_tolerance: z.number().finite().optional(),
   cumulative_tolerance: z.number().finite().optional(),
   cost_scope: z.string().optional(),
+  eval_mode: z.string().optional(),
+  noise_floor: NoiseFloorSchema.optional(),
   results: z.array(z.lazy(() => IsoFlopRowSchema)),
   baseline: z.string().optional(),
   scope: z.string().optional(),
@@ -626,6 +774,7 @@ export const BenchmarkDataSchema: z.ZodType<BenchmarkData> = z.object({
 export const PresetRecordSchema: z.ZodType<PresetRecord> = z.object({
   public_url: z.string().optional(),
   tier: z.string().optional(),
+  track: z.string().optional(),
   name: z.string(),
   family: z.string(),
   title: z.string(),

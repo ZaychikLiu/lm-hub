@@ -23,10 +23,10 @@ python3 -m lmhub plugins --audit
 python3 -m lmhub conjectures --all --fast
 python3 -m lmhub conjectures --lab polar_express_vs_ns_and_psgd_shampoo
 
-# 14 single-axis controlled ablation suites
+# 16 single-axis & factorial controlled ablation suites (adds moe_residual_240tpp, canon_shortconv_ablation)
 python3 -m lmhub ablate --suite residual_highways --fast
 
-# Complete T0 benchmark suite (65 default IsoFLOP presets)
+# Complete T0 / T0-v2 benchmark suite (110 IsoFLOP candidates)
 python3 -m lmhub bench --fast --out results/bench.json
 ```
 

@@ -29,7 +29,7 @@ MUON_OPTIMIZERS = frozenset({
 })
 OPTIMIZER_COST_KEYS = {name: name for name in MUON_OPTIMIZERS}
 OPTIMIZER_COST_KEYS.update({name: name for name in ('adamw', 'adam_atan2',
-    'cautious_adamw', 'hyperball_hybrid', 'soap_hybrid', 'mars_hybrid',
+    'cautious_adamw', 'hyperball_hybrid', 'muonh', 'soap_hybrid', 'mars_hybrid',
     'galore_hybrid', 'lion', 'schedule_free', 'ademamix')})
 
 
@@ -350,7 +350,7 @@ def _optimizer_flops(model, name='adamw', *, roles=None):
                 # Reduced SVD plus reconstruction; factorization refreshes are
                 # conservatively charged on every optimizer update.
                 total += 8*m*m*n + 20*p.numel()
-        elif id(p) in matrix_ids and p.ndim == 2 and name in ('soap_hybrid', 'galore_hybrid', 'hyperball_hybrid'):
+        elif id(p) in matrix_ids and p.ndim == 2 and name in ('soap_hybrid', 'galore_hybrid', 'hyperball_hybrid', 'muonh'):
             m, n = sorted(p.shape)
             # Default-hyperparameter analytical proxies. Refresh factorizations
             # are charged every step, conservatively bounding periodic updates.
@@ -361,6 +361,8 @@ def _optimizer_flops(model, name='adamw', *, roles=None):
                 total += 4*n*m*m + 4*m*n*r + 20*n*r + 4*m*n
             else:
                 total += 5*(4*m*m*n+2*m*m*m+3*m*m+3*m*n)+20*m*n
+        elif id(p) in {id(q) for q in roles.get('lm_head', [])} and name == 'muonh':
+            total += 22 * p.numel()
         elif id(p) in matrix_ids and name in ('cautious_adamw', 'mars_hybrid', 'lion', 'schedule_free', 'ademamix'):
             total += {'cautious_adamw': 22, 'mars_hybrid': 23, 'lion': 10, 'schedule_free': 25, 'ademamix': 20}[name]*p.numel()
         else:
@@ -431,10 +433,14 @@ def _trace_model_cost(
         seen_experts = set()
         for module in model.modules():
             if isinstance(module, MoEFFN):
-                # Positive ReLU routing has no fixed cardinality. FakeTensor
-                # cannot observe its active fraction; retain the dense upper bound.
-                fraction = (0.0 if module.config.moe_balance == 'relu_routing' else
-                            (module.num_experts - module.top_k) / module.num_experts)
+                # Positive ReLU has no cardinality bound; zero-expert top-p uses its nucleus target
+                # as the FakeTensor prior, matching ModularLM.count_params() under FakeTensorMode.
+                if module.config.moe_balance == 'relu_routing':
+                    fraction = 0.0
+                elif module.config.moe_balance == 'zero_expert_top_p':
+                    fraction = 1.0 - float(module.config.moe_top_p)
+                else:
+                    fraction = (module.num_experts - module.top_k) / module.num_experts
                 for expert in module.experts:
                     if id(expert) in seen_experts:
                         continue
@@ -480,29 +486,16 @@ def _trace_model_cost(
     kv_bytes = state_bytes = 0
     cached_layers = set()
     mixers = config.resolved_layer_mixers()
-    kv_share_mode = getattr(config, 'kv_share_mode', 'none')
-    kv_share_tail_layers = max(0, int(getattr(config, 'kv_share_tail_layers', 0) or 0))
     kv_equal_global_only = bool(getattr(config, 'kv_equal_global_only', False))
-    n_blocks = len(model.blocks)
-    ced_cutoff = max(1, n_blocks - kv_share_tail_layers) if (kv_share_mode == 'ced' and kv_share_tail_layers > 0) else n_blocks // 2
-    tail_cutoff = max(1, n_blocks - kv_share_tail_layers) if kv_share_tail_layers > 0 else n_blocks
-    cla_kv_available = False
-    ced_kv_available = False
-    tail_kv_available = False
+    replay_mult = max(1, length) if getattr(config, 'replay_ssm', False) else 1
     hysparse2_full_cached = False
     previous_step = -1
     for layer_idx, step in model.loop.execution_plan():
         kind = mixers[layer_idx]
         mixer = model.blocks[layer_idx].mixer
         if step != previous_step:
-            if (not config.loop_share_global_kv or kind == 'swa') and not (
-                kind in {'yoco', 'yoco_pp'} and layer_idx >= config.n_layers // 2
-            ):
-                cla_kv_available = False
-                if layer_idx < n_blocks // 2:
-                    ced_kv_available = False
-                if layer_idx < tail_cutoff:
-                    tail_kv_available = False
+            if config.loop_mode != 'aabbcc' and not (config.loop_share_global_kv or config.loop_mode == 'plt'):
+                hysparse2_full_cached = False
             previous_step = step
         heads = getattr(mixer, 'n_heads', config.n_heads)
         dim = getattr(mixer, 'head_dim', config.head_dim)
@@ -538,37 +531,40 @@ def _trace_model_cost(
                 copies = {'titans': 2, 'lact': 3, 'ttt_mlp': 3, 'mesanet': 2}.get(kind, 1)
                 copies = getattr(mixer, 'num_memories', copies) if kind == 'mom' else copies
                 elements = heads * dim * dim * copies
-            state_bytes += 4 * elements
+            state_bytes += 4 * elements * replay_mult
             if config.use_short_conv:
-                state_bytes += 4 * heads * dim * max(0, config.conv_kernel_size - 1) * sum((config.conv_on_q, config.conv_on_k, config.conv_on_v))
+                state_bytes += 4 * heads * dim * max(0, config.conv_kernel_size - 1) * sum((config.conv_on_q, config.conv_on_k, config.conv_on_v)) * replay_mult
             continue
         if kind == 'lfm2_conv':
-            state_bytes += 4 * config.d_model * max(0, config.conv_kernel_size - 1)
+            state_bytes += 4 * config.d_model * max(0, config.conv_kernel_size - 1) * replay_mult
             continue
         if kind in {'yoco', 'yoco_u'} and layer_idx >= config.n_layers // 2:
             # The midpoint cache aliases the final self-decoder KV; yoco_pp materializes residual local KV.
             continue
         if kind == 'hymba':
             # Both branches execute; recurrent state persists independently of KV.
-            state_bytes += 4 * heads * dim * dim
+            state_bytes += 4 * heads * dim * dim * replay_mult
             if config.use_short_conv:
-                state_bytes += 4 * heads * dim * max(0, config.conv_kernel_size - 1) * sum((config.conv_on_q, config.conv_on_k, config.conv_on_v))
+                state_bytes += 4 * heads * dim * max(0, config.conv_kernel_size - 1) * sum((config.conv_on_q, config.conv_on_k, config.conv_on_v)) * replay_mult
+        if getattr(mixer, 'attn_out_conv', None) is not None:
+            state_bytes += 4 * config.d_model * max(0, config.conv_kernel_size - 1) * replay_mult
+        ffn_mod = getattr(model.blocks[layer_idx], 'ffn', None)
+        if getattr(ffn_mod, 'mlp_out_conv', None) is not None:
+            state_bytes += 4 * config.d_model * max(0, config.conv_kernel_size - 1) * replay_mult
         if getattr(mixer, 'is_shared_kv_consumer', False):
             continue
-        if kind not in {'yoco', 'yoco_pp', 'hysparse2', 'kv_mirror'}:
-            in_tail = (kv_share_tail_layers == 0) or (layer_idx >= tail_cutoff)
-            cla_consumer = (kv_share_mode == 'cla' and layer_idx % 2 == 1 and in_tail and cla_kv_available)
-            ced_consumer = (kv_share_mode == 'ced' and layer_idx >= ced_cutoff and ced_kv_available)
-            tail_consumer = (kv_share_mode == 'none' and kv_share_tail_layers > 0 and layer_idx >= tail_cutoff and tail_kv_available)
-            if cla_consumer or ced_consumer or tail_consumer:
-                continue
-        if kv_share_mode == 'cla' and layer_idx % 2 == 0:
-            cla_kv_available = True
-        if kv_share_mode == 'ced' and layer_idx == ced_cutoff - 1:
-            ced_kv_available = True
-        if kv_share_mode == 'none' and kv_share_tail_layers > 0 and layer_idx == tail_cutoff - 1:
-            tail_kv_available = True
-        share = (config.loop_share_global_kv or config.loop_mode in {'plt', 'yoco_u'}) and kind != 'swa'
+        if kind == 'hysparse2':
+            full_m, local_m = mixer.full, mixer.local
+            full_h = getattr(full_m, 'n_kv_heads', config.n_kv_heads)
+            local_h = getattr(local_m, 'n_kv_heads', config.n_kv_heads)
+            full_tied = bool(config.kv_equal or kv_equal_global_only) and getattr(full_m, 'k_proj', None) is None
+            local_tied = bool(config.kv_equal) and getattr(local_m, 'k_proj', None) is None
+            if not hysparse2_full_cached:
+                kv_bytes += (4 if full_tied else 8) * full_h * dim
+                hysparse2_full_cached = True
+            kv_bytes += (4 if local_tied else 8) * local_h * dim
+            continue
+        share = (config.loop_share_global_kv or config.loop_mode == 'plt') and kind not in {'swa', 'chunk_attn', 'yoco', 'yoco_pp'}
         if share and layer_idx in cached_layers:
             continue
         cached_layers.add(layer_idx)
@@ -583,16 +579,6 @@ def _trace_model_cost(
                 state_bytes += per_token * mixer.meta_tokens.shape[0]
         elif kind == 'mla':
             kv_bytes += 4 * (mixer.kv_down.out_features + mixer.rope_dim)
-        elif kind == 'hysparse2':
-            full_m, local_m = mixer.full, mixer.local
-            full_h = getattr(full_m, 'n_kv_heads', config.n_kv_heads)
-            local_h = getattr(local_m, 'n_kv_heads', config.n_kv_heads)
-            full_tied = getattr(full_m, 'k_proj', None) is None
-            local_tied = getattr(local_m, 'k_proj', None) is None
-            if not hysparse2_full_cached:
-                kv_bytes += (4 if full_tied else 8) * full_h * dim
-                hysparse2_full_cached = True
-            kv_bytes += (4 if local_tied else 8) * local_h * dim
         else:
             kv_heads = getattr(mixer, 'n_kv_heads', config.n_kv_heads)
             if isinstance(mixer, SparseAttentionMixer):
@@ -604,6 +590,12 @@ def _trace_model_cost(
             else:
                 tied_kv = bool(config.kv_equal or kv_equal_global_only) and (not hasattr(mixer, 'k_proj') or mixer.k_proj is None)
             kv_bytes += (4 if tied_kv else 8) * kv_heads * dim
+        if getattr(config, 'conv_on_attn_kv', False) and not isinstance(mixer, SparseAttentionMixer):
+            kv_heads = getattr(mixer, 'n_kv_heads', config.n_kv_heads)
+            conv_cnt = int(not isinstance(getattr(mixer, 'k_conv', torch.nn.Identity()), torch.nn.Identity)) + int(
+                not isinstance(getattr(mixer, 'v_conv', torch.nn.Identity()), torch.nn.Identity))
+            if conv_cnt:
+                state_bytes += 4 * kv_heads * dim * max(0, config.conv_kernel_size - 1) * conv_cnt * replay_mult
     sparse_discount = sum(discounts)
     algorithmic = max(0, f + b - sparse_discount)
     def parameter_count(*keys, default):

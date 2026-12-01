@@ -5,7 +5,7 @@ description: Optimizers, Precision & Training Objectives reference mechanisms, i
 
 Optimizer, precision, and training objective are orthogonal to architecture. A mechanism comparison must record all three. The public interfaces live in `lmhub/optim/optimizers.py`, `optim/precision.py`, `rl/algorithms.py`, and `dlm/diffusion.py`. [Compare optimizers](https://zaychikliu.github.io/lm-hub/#ablations?suite=optimizer_comparison).
 
-## The 28 optimizer choices
+## The 29 optimizer choices
 
 `build_optimizer(model, name, lr, weight_decay, group_mode)` dispatches the following `SUPPORTED_OPTIMIZERS`. Names describe local implementations and hybrid compositions, not a claim that every original training recipe has been reproduced.
 
@@ -14,7 +14,7 @@ Optimizer, precision, and training objective are orthogonal to architecture. A m
 | Adaptive and sign | `adamw`, `cautious_adamw`, `ademamix`, `lion`, `schedule_free`, `adam_atan2` |
 | Polar and matrix | `muon_hybrid`, `normuon_hybrid`, `cautious_muon`, `muon_clip`, `contra_soft_muon`, `transport_muon`, `muonr_hybrid`, `polar_adamw`, `polar_express_hybrid`, `newton_muon`, `anvil_hybrid`, `streaming_muon` |
 | Preconditioned, Kronecker and low-rank | `soap_hybrid`, `dion_hybrid`, `mars_hybrid`, `sso_hybrid`, `galore_hybrid`, `psgd_kron`, `shampoo_hybrid` |
-| Constrained and spectral | `hyperball_hybrid`, `scion_hybrid`, `echelon_hybrid` |
+| Constrained and spectral | `hyperball_hybrid`, `scion_hybrid`, `echelon_hybrid`, `muonh` |
 
 ```text
 Adam direction: m̂_t / (sqrt(v̂_t) + ε)
@@ -33,7 +33,7 @@ AdEMAMix: u = (m_fast/(1−β1^t) + α_t m_slow) / (sqrt(v/(1−β2^t)) + ε)
 α_t = α min(1, t/max(1,T_alpha))
 ```
 
-[AdEMAMix](https://arxiv.org/abs/2409.03137) mixes fast and slow gradient EMAs; local slow momentum deliberately has no bias correction. The supplied identifier [2409.03141](https://arxiv.org/abs/2409.03141) concerns intrusion detection and is not the AdEMAMix paper.
+[AdEMAMix](https://arxiv.org/abs/2409.03137) mixes fast and slow gradient EMAs; local slow momentum deliberately has no bias correction.
 
 Local `MuonClip` runs the hybrid optimizer, then rescales Q/K projections when measured or conservatively bounded attention logits exceed a threshold. Projection-norm products give a Cauchy–Schwarz logit bound; transformed Q/K require measured peaks. The supplied [2605.26459](https://arxiv.org/abs/2605.26459) is **MuCon**, which instead clips singular values, `U diag(min(σ_i,τ)) Vᵀ`. Its spectral clipping operator must not be attributed to this local QK-clipping facade.
 

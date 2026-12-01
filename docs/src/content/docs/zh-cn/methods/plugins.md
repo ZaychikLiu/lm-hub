@@ -1,6 +1,6 @@
 ---
 title: 即插即用方法插件开发指南
-description: 基于 method.json 清单与 模块钩子零改动扩展 LM Hub。
+description: 基于 method.json 清单与模块钩子零改动扩展 LM Hub（v0.6 已内置 16 个参考插件）。
 ---
 
 通过 `lmhub/methods/<name>/` 插件接口，开发者无需修改共享核心 `lmhub/models/lm.py` 与 `config.py`，即可注入全新的序列混合器、FFN、整块 Block、训练阶段配置或整套模型架构。

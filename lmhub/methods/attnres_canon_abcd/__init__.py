@@ -8,7 +8,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from lmhub.models.mixers.attention import StandardAttentionMixer, _heads, _apply_position
+from lmhub.models.mixers.attention import StandardAttentionMixer, _heads
 from lmhub.models.macro.moe import DenseFFN
 
 
@@ -18,6 +18,7 @@ class Canon(nn.Module):
         super().__init__()
         self.size = size
         self.weight = nn.Parameter(torch.zeros(width, 1, size))
+        self.weight._lmhub_role = "gate_1d"
 
     def forward(self, x):
         y = F.conv1d(F.pad(x.transpose(1, 2), (self.size - 1, 0)),
@@ -36,39 +37,49 @@ def group_starts(layers, groups):
 
 class CanonAttention(StandardAttentionMixer):
     def __init__(self, config, layer):
-        super().__init__(config, layer, "gqa", config.pe)
-        self.canon_qkv = nn.ModuleList([
-            Canon(self.n_heads * self.head_dim),
-            Canon(self.n_kv_heads * self.head_dim),
-            Canon(self.n_kv_heads * self.head_dim),
-        ])
+        pe_type = config.resolved_layer_pes()[layer] if layer < config.n_layers else config.pe
+        super().__init__(config, layer, "gqa", pe_type)
+        ksize = config.conv_kernel_size
+        q_canon = Canon(self.query_heads * self.head_dim, size=ksize)
+        if self.is_shared_kv_consumer:
+            self.canon_qkv = nn.ModuleList([q_canon])
+        else:
+            self.canon_qkv = nn.ModuleList([
+                q_canon,
+                Canon(self.n_kv_heads * self.head_dim, size=ksize),
+                Canon(self.n_kv_heads * self.head_dim, size=ksize),
+            ])
 
     def _project(self, x, shared_kv=None):
-        if shared_kv is not None:
-            raise ValueError("Canon attention requires full-sequence local KV")
-        q, k, v = [tap(proj(x)) for tap, proj in
-                   zip(self.canon_qkv, (self.q_proj, self.k_proj, self.v_proj))]
-        q = self.q_norm(_heads(q, self.n_heads))
-        k = self.k_norm(_heads(k, self.n_kv_heads))
-        v = self.v_norm(_heads(v, self.n_kv_heads))
-        q, k = _apply_position(self.rotary, q, k)
-        return q, k, v
+        q = self.canon_qkv[0](self.q_proj(x))
+        q = self.q_norm(_heads(q, self.query_heads))
+        if self.is_shared_kv_consumer and shared_kv is None:
+            raise ValueError(f"Shared KV consumer layer {self.layer_idx} requires shared_kv")
+        if shared_kv is None:
+            k = self.canon_qkv[1](self.v_proj(x) if self.k_proj is None else self.k_proj(x))
+            v = self.canon_qkv[2](self.v_proj(x))
+            k = self.k_norm(_heads(k, self.n_kv_heads))
+            v = self.v_norm(_heads(v, self.n_kv_heads))
+        else:
+            k, v = shared_kv
+        return self._finalize_qkv(q, k, v, has_shared_kv=shared_kv is not None)
 
 
 class CanonMLP(DenseFFN):
     def __init__(self, config):
         super().__init__(config)
-        self.canon = Canon(config.d_ff)
+        self.canon = Canon(config.d_ff, size=config.conv_kernel_size)
 
-    def forward(self, x, token_ids=None):
-        up = self.canon(self.w_up(x))
-        if self.w_gate is None:
-            h = F.relu(up).square()
+    def forward(self, x, token_ids=None, *, step=0, active_mask=None):
+        up = self.w_up(x)
+        if active_mask is not None:
+            mask = active_mask.to(up.dtype)
+            while mask.ndim < up.ndim:
+                mask = mask.unsqueeze(-1)
+            up = self.canon(up * mask) * mask
         else:
-            h = F.silu(self.w_gate(x)) * up
-            if self.clamp > 0:
-                h = h.clamp(-self.clamp, self.clamp)
-        return self.w_down(h), x.new_zeros((), dtype=torch.float32)
+            up = self.canon(up)
+        return self._forward_from_up(x, up, active_mask=active_mask)
 
 
 def config_overrides(config):
@@ -85,13 +96,16 @@ def ffn(config, layer):
 
 
 def block(block, config, layer):
-    # The plugin places B on Q/K/V and D before the FFN activation. Disable
-    # generic shell taps so these four sites are each applied exactly once.
-    if hasattr(block, "canon"):
-        block.canon = None
-    # A/C act on the depth-read inputs, before the shell's pre-normalization.
-    block.norm1 = nn.Sequential(Canon(config.d_model), block.norm1)
-    block.norm2 = nn.Sequential(Canon(config.d_model), block.norm2)
+    # The plugin places B on Q/K/V and D before the FFN activation. Place A/C in
+    # block.canon before pre-norm so depth-source normalization and MoR active masks
+    # handle all four Canon sites uniformly.
+    ksize = config.conv_kernel_size
+    block.canon = nn.ModuleList([
+        Canon(config.d_model, size=ksize),
+        nn.Identity(),
+        Canon(config.d_model, size=ksize),
+        nn.Identity(),
+    ])
     return block
 
 

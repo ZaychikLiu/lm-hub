@@ -120,6 +120,10 @@ def _reduce(observations, names, method="max"):
     return float(values.mean() if method == "mean" else values.max())
 
 
+def _local_tensor(t: Tensor) -> Tensor:
+    return t.to_local() if hasattr(t, "to_local") else t
+
+
 class InternalHealthMonitor:
     """Snapshot before stepping, then collect gradients and post-step diagnostics.
 
@@ -131,7 +135,7 @@ class InternalHealthMonitor:
 
     @torch.no_grad()
     def snapshot_weights(self, model):
-        self._weights = {name: p.detach().clone() for name, p in model.named_parameters() if p.requires_grad}
+        self._weights = {name: _local_tensor(p.detach()).clone() for name, p in model.named_parameters() if p.requires_grad}
 
     @torch.no_grad()
     def collect_step(self, model, outputs, step, compute_svd=False) -> dict[str, Any]:
@@ -142,8 +146,9 @@ class InternalHealthMonitor:
         head_ids = {id(p) for p in getattr(model, "lm_head", torch.nn.Identity()).parameters()}
         nonfinite = False
         for name, p in params.items():
+            pl = _local_tensor(p.detach())
             if p.grad is not None:
-                g = p.grad.detach()
+                g = _local_tensor(p.grad.detach())
                 if g.is_sparse:
                     g = g.coalesce().values()
                 sq = float(g.float().square().sum())
@@ -152,11 +157,11 @@ class InternalHealthMonitor:
                     head_sq += sq
                 nonfinite |= not math.isfinite(sq)
             if name in self._weights:
-                before = self._weights[name].to(p.device)
-                delta_sq += float((p.float() - before.float()).square().sum())
+                before = self._weights[name].to(pl.device)
+                delta_sq += float((pl.float() - before.float()).square().sum())
                 weight_sq += float(before.float().square().sum())
                 updated = True
-            nonfinite |= not bool(torch.isfinite(p).all())
+            nonfinite |= not bool(torch.isfinite(pl).all())
         result = {
             "step": int(step), "grad_norm": math.sqrt(grad_sq),
             "lm_head_grad_norm": math.sqrt(head_sq),
@@ -216,8 +221,8 @@ class InternalHealthMonitor:
         else:
             result["nll_p99"] = _reduce(observations, ("nll_p99",))
         if compute_svd:
-            ranks = {name: compute_effective_rank(p) for name, p in params.items()
-                     if p.ndim >= 2 and bool(torch.isfinite(p).all())}
+            ranks = {name: compute_effective_rank(_local_tensor(p)) for name, p in params.items()
+                     if p.ndim >= 2 and bool(torch.isfinite(_local_tensor(p)).all())}
             result["effective_rank"] = sum(ranks.values()) / len(ranks) if ranks else None
             result["effective_rank_by_parameter"] = ranks
             from lmhub.models.macro.residual import HyperConnectionRouter
@@ -454,10 +459,23 @@ class SpikeForensicsTracker:
         if absmax_to_rms is None:
             absmax_to_rms = _reduce(observations, ("absmax_to_rms", "hidden_absmax_to_rms"))
         if absmax_to_rms is None and outputs is not None:
-            hidden = _values(observations, "hidden_states", "hidden", "last_hidden_state", "logits")
-            if hidden is not None:
-                rms = float(hidden.square().mean().sqrt())
-                absmax_to_rms = float(hidden.abs().max()) / max(rms, 1e-30)
+            act_names = ("pre_norm", "pre_norm_activations", "prenorm_activations",
+                         "pre_norm_hidden_states", "residual", "residual_activations",
+                         "residual_stream", "residual_states")
+            act_ratios = []
+            for aname in act_names:
+                for val in observations.get(aname, []):
+                    if isinstance(val, Tensor) and val.numel():
+                        act = val.detach().float()
+                        act_rms = act.square().mean().sqrt().clamp_min(1e-30)
+                        act_ratios.append(float(act.abs().max() / act_rms))
+            if act_ratios:
+                absmax_to_rms = max(act_ratios)
+            else:
+                hidden = _values(observations, "hidden_states", "hidden", "last_hidden_state", "logits")
+                if hidden is not None:
+                    rms = float(hidden.square().mean().sqrt())
+                    absmax_to_rms = float(hidden.abs().max()) / max(rms, 1e-30)
 
         nonfinite = not math.isfinite(loss_val)
         if max_attn_logit is not None and not math.isfinite(max_attn_logit):
@@ -475,14 +493,14 @@ class SpikeForensicsTracker:
             numel = 0
             has_grad = False
             for p in params:
-                pf = p.detach().float()
+                pf = _local_tensor(p.detach()).float()
                 if not bool(torch.isfinite(pf).all()):
                     nonfinite = True
                 w_sq += float(pf.square().sum())
                 numel += pf.numel()
                 if p.grad is not None:
                     has_grad = True
-                    g = p.grad.detach()
+                    g = _local_tensor(p.grad.detach())
                     if g.is_sparse:
                         g = g.coalesce().values()
                         gf = g.float()
@@ -640,3 +658,42 @@ class SpikeForensicsTracker:
             "candidates": candidates,
             "recommendations": recommendations,
         }
+
+    def state_dict(self) -> dict[str, Any]:
+        """Return JSON-safe rolling baseline and history state for checkpointing."""
+        return {
+            "version": 1,
+            "window_size": self.window_size,
+            "ema_beta": self.ema_beta,
+            "mad_z_thresh": self.mad_z_thresh,
+            "min_history": self.min_history,
+            "attn_logit_thresh": self.attn_logit_thresh,
+            "absmax_thresh": self.absmax_thresh,
+            "loss_hist": list(self._loss_hist),
+            "grad_hist": list(self._grad_hist),
+            "attn_hist": list(self._attn_hist),
+            "absmax_hist": list(self._absmax_hist),
+            "loss_ema": self._loss_ema,
+            "grad_ema": self._grad_ema,
+            "max_lr_seen": self._max_lr_seen,
+            "initial_role_w_rms": dict(self._initial_role_w_rms),
+        }
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        """Restore rolling baselines, histories, and initial role RMS references."""
+        if not isinstance(state, dict):
+            raise ValueError("SpikeForensicsTracker state must be a mapping")
+        self._loss_hist = deque((float(x) for x in state.get("loss_hist", ())), maxlen=self.window_size)
+        self._grad_hist = deque((float(x) for x in state.get("grad_hist", ())), maxlen=self.window_size)
+        self._attn_hist = deque((float(x) for x in state.get("attn_hist", ())), maxlen=self.window_size)
+        self._absmax_hist = deque((float(x) for x in state.get("absmax_hist", ())), maxlen=self.window_size)
+        loss_ema = state.get("loss_ema")
+        grad_ema = state.get("grad_ema")
+        max_lr_seen = state.get("max_lr_seen")
+        self._loss_ema = None if loss_ema is None else float(loss_ema)
+        self._grad_ema = None if grad_ema is None else float(grad_ema)
+        self._max_lr_seen = None if max_lr_seen is None else float(max_lr_seen)
+        init_rms = state.get("initial_role_w_rms", {})
+        if not isinstance(init_rms, dict):
+            raise ValueError("initial_role_w_rms must be a mapping")
+        self._initial_role_w_rms = {str(k): float(v) for k, v in init_rms.items()}

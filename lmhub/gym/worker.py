@@ -24,9 +24,13 @@ def main(stage):
     protocol = Protocol(**request["protocol"])
     torch.manual_seed(protocol.seed)
     steps = args.get("steps", 2)
+    if isinstance(steps, bool) or not isinstance(steps, int) or not 1 <= steps <= 8:
+        raise ValueError("steps must be an integer in [1, 8]")
     gates = args.get("validate_gates", list(GATES))
+    if not isinstance(gates, list) or any(not isinstance(g, str) or g not in ALL_GATES for g in gates):
+        raise ValueError("unknown validation gate")
     if stage == "prepare":
-        controller = GymController(protocol=protocol)
+        controller = GymController(protocol=protocol, allow_unisolated=True)
         try:
             original = controller._config(args)
             if Path("architecture.json").exists():

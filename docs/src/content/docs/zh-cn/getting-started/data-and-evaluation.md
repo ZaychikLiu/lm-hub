@@ -30,5 +30,6 @@ python3 -m lmhub eval --checkpoint runs/example/checkpoints/step-60 --probes
 ## CORE-22、长上下文评测、变长打包与数据准备
 
 - **`lmhub/data/core_eval.py`**：`evaluate_core22`（22 项中心化任务，支持 `smoke=True`）与 `evaluate_long_context`（`needle_acc`、`causal_bpb`）。
-- **`lmhub/data/pipeline.py` 与 `eval.py`**：`pack_sequences_varlen` + `check_doc_boundary_isolation`（文档边界零泄露校验）、`WeightedMixtureDataset`（支持精确断点恢复）、`audit_tokenizer`、`paired_clustered_bootstrap` 与 `min_k_percent_pp`。
+- **`lmhub/data/diagnostics.py`**：`run_mds6_diagnostics`（`lmhub-diag-v1`）执行 6 维 `MDS-6` 诊断（`recall_needle`、`state_tracking`、`copy_induction`、`long_context_slope`、`tokenizer_audit_bpb`、`spike_forensics`），并提供 `compare_against_noise_floor`、`evaluate_bpb_and_cdf` 与兼容 tiktoken/ByteLevel 的 `audit_tokenizer`。
+- **`lmhub/data/pipeline.py` 与 `eval.py`**：`pack_sequences_varlen` + `check_doc_boundary_isolation`（文档边界零泄露校验）、`WeightedMixtureDataset`（支持精确断点恢复）、`paired_clustered_bootstrap` 与 `min_k_percent_pp`。
 - **`lmhub/data/prepare.py`**：`prepare_dataset('synthetic' | 'local' | 'climbmix')`，本地校验分片或仅导出固定版本清单而不盲目触发大文件下载。

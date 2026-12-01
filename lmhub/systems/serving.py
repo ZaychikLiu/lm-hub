@@ -261,6 +261,14 @@ def simulate_chunked_goodput(
     one_tok_cache = compute_cache_bytes(profile, 1)
     kv_per_tok = one_tok_cache["kv_bytes"]
     state_per_req = one_tok_cache["recurrent_state_bytes"]
+    cache_w = compute_cache_bytes(profile, profile.window_size)["kv_bytes"]
+    cache_w1 = compute_cache_bytes(profile, profile.window_size + 1)["kv_bytes"]
+    unbounded_kv_per_tok = max(0.0, cache_w1 - cache_w)
+    windowed_kv_per_tok = max(0.0, kv_per_tok - unbounded_kv_per_tok)
+
+    def kv_bytes_for_ctx(ctx: float) -> float:
+        return unbounded_kv_per_tok * ctx + windowed_kv_per_tok * min(ctx, float(profile.window_size))
+
     full, linear, window = _layer_counts(arch, n_layers)
     eff = (_FULL_EFFICIENCY * (full + window) + _LINEAR_EFFICIENCY * linear) / n_layers
     peak = hw.bf16_tflops * 1e12 * eff
@@ -290,11 +298,20 @@ def simulate_chunked_goodput(
             )
             + 4.0 * linear * n_heads * head_dim * total_toks
         )
-        kv_io = (
-            prefill_toks * max(0.0, prefill_ctx - 0.5 * prefill_toks) * kv_per_tok
-            + prefill_toks * kv_per_tok
-            + decode_toks * (decode_ctx + 1.0) * kv_per_tok
+        # FlashAttention reads prior cached prefix KV once per step (capped by SWA window),
+        # writes current chunk KV once, and reads decode context KV (also SWA-capped).
+        prior_ctx = max(0.0, prefill_ctx - 0.5 * prefill_toks)
+        prefill_kv_io = (
+            kv_bytes_for_ctx(prior_ctx) + kv_bytes_for_ctx(float(prefill_toks))
+            if prefill_toks > 0
+            else 0.0
         )
+        decode_kv_io = (
+            decode_toks * (kv_bytes_for_ctx(decode_ctx) + kv_per_tok)
+            if decode_toks > 0
+            else 0.0
+        )
+        kv_io = prefill_kv_io + decode_kv_io
         state_io = 2.0 * state_per_req * ((1 if prefill_toks > 0 else 0) + decode_toks)
         act_io = 4.0 * total_toks * n_layers * (n_heads * head_dim) * 2.0
         traffic = weights_bytes + kv_io + state_io + act_io

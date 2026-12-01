@@ -66,17 +66,35 @@ class MaskedDiffusionLM(nn.Module):
     computes loss ONLY at supplied masks. ``loss(clean)`` samples corruption.
     Dense MHA/GQA/MQA with RoPE/NoPE are supported; causal-only mixers fail fast.
     """
-    def __init__(self, config: LMConfig, mask_token_id: int):
+    def __init__(
+        self,
+        config: LMConfig,
+        mask_token_id: int | None = None,
+        *,
+        pad_token_id: int | None = None,
+    ):
         super().__init__()
-        if not 0 <= mask_token_id < config.vocab_size:
-            raise ValueError("mask_token_id must be in vocabulary")
+        if pad_token_id is not None:
+            if isinstance(pad_token_id, bool) or not isinstance(pad_token_id, int) or not 0 <= pad_token_id < config.vocab_size:
+                raise ValueError("pad_token_id must be in vocabulary")
+        if mask_token_id is None:
+            # Avoid token 0 (commonly BOS/PAD) by choosing the highest non-pad ID >= 1.
+            candidates = [i for i in range(config.vocab_size - 1, 0, -1) if i != pad_token_id]
+            if not candidates:
+                raise ValueError("MaskedDiffusionLM requires vocab_size >= 2 for a non-colliding mask_token_id")
+            mask_token_id = candidates[0]
+        else:
+            if isinstance(mask_token_id, bool) or not isinstance(mask_token_id, int) or not 0 <= mask_token_id < config.vocab_size:
+                raise ValueError("mask_token_id must be in vocabulary")
+            if pad_token_id is not None and mask_token_id == pad_token_id:
+                raise ValueError("mask_token_id cannot equal pad_token_id")
         if any(m not in ('gqa', 'mha', 'mqa') for m in config.resolved_layer_mixers()):
             raise ValueError("Diffusion requires dense gqa/mha/mqa attention")
         if config.use_softdelta or config.use_xsa or config.learnable_sink:
             raise ValueError("Diffusion attention does not support causal attention modifiers")
         if config.memory_aug != 'none' or config.loop_mode == 'shift1_fbt':
             raise ValueError("Diffusion does not support causal memory/feedback")
-        self.config, self.mask_token_id = config, mask_token_id
+        self.config, self.mask_token_id, self.pad_token_id = config, mask_token_id, pad_token_id
         self.model = build_model(config)
         for block in self.model.blocks:
             old = block.mixer
@@ -87,7 +105,8 @@ class MaskedDiffusionLM(nn.Module):
             new.load_state_dict(old.state_dict())
             block.mixer = new
 
-    def forward(self, input_ids: Tensor, targets: Tensor | None = None, *, t=1.0):
+    def forward(self, input_ids: Tensor, targets: Tensor | None = None, *, t=1.0,
+                corrupted_mask: Tensor | None = None):
         result = self.model(input_ids)
         if targets is not None:
             time = torch.as_tensor(t, device=input_ids.device, dtype=torch.float32)
@@ -96,14 +115,21 @@ class MaskedDiffusionLM(nn.Module):
             if not _is_fake(time) and bool(((time <= 0) | (time > 1)).any()):
                 raise ValueError("t must lie in (0, 1]")
             valid = targets.ne(-100)
-            masked = input_ids.eq(self.mask_token_id) & valid
+            if corrupted_mask is not None:
+                if corrupted_mask.shape != input_ids.shape or corrupted_mask.dtype != torch.bool:
+                    raise ValueError("corrupted_mask must be a boolean tensor matching input_ids")
+                if not _is_fake(input_ids) and bool((corrupted_mask & (input_ids.ne(self.mask_token_id) | ~valid)).any()):
+                    raise ValueError("corrupted_mask must only mark valid positions holding mask_token_id")
+                masked = corrupted_mask & valid
+            else:
+                masked = input_ids.eq(self.mask_token_id) & valid
             ce = F.cross_entropy(result['logits'].float().transpose(1, 2), targets,
                                  reduction='none')
             loss = (ce * masked / time.clamp_min(1e-6)).sum() / valid.sum().clamp_min(1)
-            result.update(loss=loss + result['aux_loss'], ce_loss=loss, mask=masked)
+            result.update(loss=loss + result['aux_loss'], ce_loss=loss, mask=masked, corrupted_mask=masked)
         return result
 
-    def corrupt(self, clean: Tensor, t=None, *, generator=None):
+    def _corrupt_with_mask(self, clean: Tensor, t=None, *, generator=None):
         if t is None:
             t = 1 - torch.rand((clean.shape[0], 1), device=clean.device, generator=generator)
         time = torch.as_tensor(t, device=clean.device, dtype=torch.float32)
@@ -113,11 +139,16 @@ class MaskedDiffusionLM(nn.Module):
             raise ValueError("t must lie in (0, 1]")
         mask = torch.rand(clean.shape, device=clean.device, generator=generator) < time
         mask &= clean.ne(-100)
-        return clean.masked_fill(mask | clean.eq(-100), self.mask_token_id), time
+        noisy = clean.masked_fill(mask | clean.eq(-100), self.mask_token_id)
+        return noisy, time, mask
+
+    def corrupt(self, clean: Tensor, t=None, *, generator=None):
+        noisy, time, _ = self._corrupt_with_mask(clean, t, generator=generator)
+        return noisy, time
 
     def loss(self, clean: Tensor, t=None, *, generator=None):
-        noisy, time = self.corrupt(clean, t, generator=generator)
-        return self(noisy, clean, t=time)['loss']
+        noisy, time, corrupted_mask = self._corrupt_with_mask(clean, t, generator=generator)
+        return self(noisy, clean, t=time, corrupted_mask=corrupted_mask)['loss']
 
     @torch.no_grad()
     def sample(self, shape=None, *, input_ids=None, steps=8, temperature=1.0, generator=None):
@@ -154,11 +185,18 @@ class MaskedDiffusionLM(nn.Module):
 
 class BlockDiffusionLM(MaskedDiffusionLM):
     """Clean causal prefix plus bidirectional diffusion in the current block."""
-    def __init__(self, config: LMConfig, block_size: int = 8, mask_token_id: int = 0):
+    def __init__(
+        self,
+        config: LMConfig,
+        block_size: int = 8,
+        mask_token_id: int | None = None,
+        *,
+        pad_token_id: int | None = None,
+    ):
         if block_size < 1:
             raise ValueError("block_size must be positive")
         self.block_size = block_size
-        super().__init__(config, mask_token_id)
+        super().__init__(config, mask_token_id, pad_token_id=pad_token_id)
 
     def loss(self, clean, t=None, *, generator=None, single_pass_staircase: bool = False):
         """Optionally train all blocks in one [clean | noisy] staircase pass.
@@ -174,11 +212,13 @@ class BlockDiffusionLM(MaskedDiffusionLM):
         count = clean.ne(-100).sum().clamp_min(1)
         for start in range(0, clean.shape[1], self.block_size):
             end = min(start + self.block_size, clean.shape[1])
-            noisy, time = self.corrupt(clean[:, start:end], t, generator=generator)
+            noisy, time, blk_mask = self._corrupt_with_mask(clean[:, start:end], t, generator=generator)
             ids = torch.cat((clean[:, :start].masked_fill(clean[:, :start].eq(-100), self.mask_token_id), noisy), 1)
             targets = clean[:, :end].clone()
             targets[:, :start] = -100
-            total = total + self(ids, targets, t=time)['loss'] * targets.ne(-100).sum() / count
+            full_mask = torch.zeros((clean.shape[0], end), dtype=torch.bool, device=clean.device)
+            full_mask[:, start:end] = blk_mask
+            total = total + self(ids, targets, t=time, corrupted_mask=full_mask)['loss'] * targets.ne(-100).sum() / count
         return total
 
     def _staircase_loss(self, clean, t, *, generator):
@@ -198,11 +238,12 @@ class BlockDiffusionLM(MaskedDiffusionLM):
             raise ValueError('Staircase requires a tokenwise prenorm dense backbone without loops or smear')
         if clean.ndim != 2 or clean.shape[1] == 0:
             raise ValueError('clean must have shape [batch, positive length]')
-        noisy_parts, times = [], []
+        noisy_parts, times, mask_parts = [], [], []
         for start in range(0, clean.shape[1], self.block_size):
-            noisy, time = self.corrupt(clean[:, start:start + self.block_size], t, generator=generator)
+            noisy, time, blk_mask = self._corrupt_with_mask(clean[:, start:start + self.block_size], t, generator=generator)
             noisy_parts.append(noisy)
             times.append(torch.broadcast_to(time, noisy.shape))
+            mask_parts.append(blk_mask)
         noisy, time = torch.cat(noisy_parts, 1), torch.cat(times, 1)
         ids = torch.cat((clean.masked_fill(clean.eq(-100), self.mask_token_id), noisy), 1)
         mixers = [block.mixer for block in self.model.blocks]
@@ -216,7 +257,9 @@ class BlockDiffusionLM(MaskedDiffusionLM):
                 mixer.staircase_length = length
         ce = F.cross_entropy(output['logits'][:, clean.shape[1]:].float().transpose(1, 2),
                              clean, reduction='none')
-        mask = noisy.eq(self.mask_token_id) & clean.ne(-100)
+        mask = torch.cat(mask_parts, 1) & clean.ne(-100)
+        if not _is_fake(noisy) and bool((mask & noisy.ne(self.mask_token_id)).any()):
+            raise ValueError('corrupted_mask must only mark valid positions holding mask_token_id')
         return (ce * mask / time.clamp_min(1e-6)).sum() / clean.ne(-100).sum().clamp_min(1) + output['aux_loss']
 
     @torch.no_grad()
@@ -509,13 +552,17 @@ class UniformCategoricalDiffusionLM(MaskedDiffusionLM):
         noise = torch.randint(self.config.vocab_size, clean.shape, device=clean.device, generator=generator)
         return torch.where(replace | clean.eq(-100), noise, clean), time
 
-    def forward(self, input_ids, targets=None, *, t=1.0):
+    def forward(self, input_ids, targets=None, *, t=1.0, corrupted_mask: Tensor | None = None):
         result = self.model(input_ids)
         if targets is not None:
             ce = F.cross_entropy(result['logits'].float().transpose(1, 2), targets, reduction='none')
             loss = ce.sum() / targets.ne(-100).sum().clamp_min(1)
             result.update(loss=loss + result['aux_loss'], ce_loss=loss)
         return result
+
+    def loss(self, clean: Tensor, t=None, *, generator=None):
+        noisy, time = self.corrupt(clean, t, generator=generator)
+        return self(noisy, clean, t=time)['loss']
 
     @torch.no_grad()
     def sample(self, shape=None, *, input_ids=None, steps=8, temperature=1.0, generator=None):

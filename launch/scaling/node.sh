@@ -27,7 +27,7 @@ exec torchrun \
   --nproc_per_node="$GPUS_PER_NODE" \
   -m lmhub train \
   --config "$CONFIG_PATH" \
-  "${SITE_ARGS[@]}" \
+  ${SITE_ARGS[@]+"${SITE_ARGS[@]}"} \
   --output "$OUTPUT_DIR" \
   --backend fsdp2 \
   --mode formal \

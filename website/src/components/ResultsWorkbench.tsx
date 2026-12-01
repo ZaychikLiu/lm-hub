@@ -7,8 +7,10 @@ import type {
   ParityRow,
   PresetRecord,
   Theme,
+  TrackId,
 } from '../lib/types';
 import { familyLabel, t } from '../lib/i18n';
+import { inferRunFamily, matchesTrack, TRACK_ORDER, trackLabel } from '../lib/tracks';
 import { shadeHex, toneForFamily } from '../lib/palette';
 import {
   computeSharedDomain,
@@ -74,6 +76,7 @@ export const ResultsWorkbench: React.FC<ResultsWorkbenchProps> = ({
   const extraPrecision = precisionMeasurements(precision ?? {});
   const precisionValue = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? fmtNum(value, 5) : '—';
   const [view, setView] = useState<ViewMode>(initialRunId ? 'vs_dense' : 'all');
+  const [track, setTrack] = useState<TrackId>('all');
   const [metric, setMetric] = useState<CurveMetric>('val_bpb');
   const [page, setPage] = useState(0);
   const [hovered, setHovered] = useState<string | null>(null);
@@ -99,9 +102,12 @@ export const ResultsWorkbench: React.FC<ResultsWorkbenchProps> = ({
   const currentStep = steps[activeStepIdx] ?? 1;
 
   const filtered = useMemo(() => {
-    if (activeFamily === 'all') return runs;
-    return runs.filter((r) => (presets.get(r.preset)?.family ?? 'others') === activeFamily);
-  }, [runs, activeFamily, presets]);
+    return runs.filter((r) => {
+      if (activeFamily !== 'all' && inferRunFamily(r, presets) !== activeFamily) return false;
+      if (!matchesTrack(r, track, presets)) return false;
+      return true;
+    });
+  }, [runs, activeFamily, track, presets]);
 
   const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const safePage = Math.min(page, pageCount - 1);
@@ -120,14 +126,14 @@ export const ResultsWorkbench: React.FC<ResultsWorkbenchProps> = ({
   const colorMap = useMemo(() => {
     const byFamily = new Map<string, string[]>();
     for (const r of runs) {
-      const fam = presets.get(r.preset)?.family ?? 'others';
+      const fam = inferRunFamily(r, presets);
       const arr = byFamily.get(fam) ?? [];
       arr.push(r.preset);
       byFamily.set(fam, arr);
     }
     const out = new Map<string, string>();
     for (const r of runs) {
-      const fam = presets.get(r.preset)?.family ?? 'others';
+      const fam = inferRunFamily(r, presets);
       const siblings = byFamily.get(fam) ?? [r.preset];
       out.set(r.preset, shadeHex(toneForFamily(fam, theme).ink, siblings.indexOf(r.preset), siblings.length));
     }
@@ -254,6 +260,37 @@ export const ResultsWorkbench: React.FC<ResultsWorkbenchProps> = ({
         </div>
       </div>
 
+      <div className="t0-scope-banner" role="note">
+        <strong>{t(lang, 't0ScopeTitle')}</strong>
+        <span>{t(lang, 't0ScopeBody')}</span>
+      </div>
+
+      <div className="track-filters" role="group" aria-label={t(lang, 'trackFilterLabel')}>
+        <span className="track-filter-label">{t(lang, 'trackFilterLabel')}</span>
+        {TRACK_ORDER.map((trk) => {
+          const count = runs.filter(
+            (r) =>
+              (activeFamily === 'all' || inferRunFamily(r, presets) === activeFamily) &&
+              matchesTrack(r, trk, presets),
+          ).length;
+          return (
+            <button
+              key={trk}
+              type="button"
+              className={`seg-btn ${track === trk ? 'active' : ''}`}
+              aria-pressed={track === trk}
+              onClick={() => {
+                setTrack(trk);
+                setPage(0);
+              }}
+            >
+              {trackLabel(trk, lang)}
+              <span className="pill-count">{count}</span>
+            </button>
+          );
+        })}
+      </div>
+
       <div className="sub-toolbar">
         <div className="seg-group" role="tablist" aria-label={lang === 'zh' ? '结果视图' : 'Results view mode'}>
           {([
@@ -307,7 +344,14 @@ export const ResultsWorkbench: React.FC<ResultsWorkbenchProps> = ({
       {filtered.length === 0 ? (
         <div className="empty-state">
           <p>{t(lang, 'noResults')}</p>
-          <button type="button" className="btn-secondary" onClick={onResetFamily}>
+          <button
+            type="button"
+            className="btn-secondary"
+            onClick={() => {
+              setTrack('all');
+              onResetFamily();
+            }}
+          >
             {t(lang, 'resetFilter')}
           </button>
         </div>
@@ -320,7 +364,7 @@ export const ResultsWorkbench: React.FC<ResultsWorkbenchProps> = ({
                   <div>
                     <strong style={{ fontSize: 15, color: 'var(--ink-strong)' }}>
                       {view === 'vs_dense'
-                        ? `${focusedRun?.preset ?? ''} vs Dense GQA`
+                        ? `${focusedRun?.preset ?? ''} ${lang === 'zh' ? '对比' : 'vs'} Dense GQA`
                         : `${metricName(metric)} (${visibleOverlayRuns.length} ${t(lang, 'runsWord')})`}
                     </strong>
                     <div style={{ fontSize: 12.5, color: 'var(--muted)' }}>
@@ -443,7 +487,7 @@ export const ResultsWorkbench: React.FC<ResultsWorkbenchProps> = ({
               <div className="multiples-grid">
                 {visibleMultiples.map((row) => {
                   const meta = presets.get(row.preset);
-                  const family = meta?.family ?? 'others';
+                  const family = inferRunFamily(row, presets);
                   const tone = toneForFamily(family, theme);
                   const dBpb = deltaVsBaselineAtStep(row, baseline, 'val_bpb');
                   const dMqar = deltaVsBaselineAtStep(row, baseline, 'mqar_acc');
@@ -570,7 +614,7 @@ export const ResultsWorkbench: React.FC<ResultsWorkbenchProps> = ({
               <div className="card">
                 <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 10 }}>
                   <strong style={{ fontSize: 15, color: 'var(--ink-strong)' }}>
-                    {metricName(metric)} · Δ vs Dense GQA ({t(lang, 'stepLabel')} {currentStep})
+                    {metricName(metric)} · {lang === 'zh' ? '相对 Dense GQA 差值' : 'Δ vs Dense GQA'} ({t(lang, 'stepLabel')} {currentStep})
                   </strong>
                   {pinned && (
                     <button type="button" className="btn-secondary" onClick={() => setPinned(null)}>
@@ -610,7 +654,7 @@ export const ResultsWorkbench: React.FC<ResultsWorkbenchProps> = ({
                   </thead>
                   <tbody>
                     {filtered.map((row) => {
-                      const fam = presets.get(row.preset)?.family ?? 'others';
+                      const fam = inferRunFamily(row, presets);
                       const tone = toneForFamily(fam, theme);
                       const dBpb = deltaVsBaselineAtStep(row, baseline, 'val_bpb', currentStep);
                       const dMqar = deltaVsBaselineAtStep(row, baseline, 'mqar_acc', currentStep);

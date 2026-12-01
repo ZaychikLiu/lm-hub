@@ -1,6 +1,6 @@
 ---
 title: 稀疏注意力与 KV 缓存
-description: 稀疏注意力与 KV 缓存 reference mechanisms, interfaces, and evidence boundaries.
+description: 稀疏注意力与 KV 缓存的参考机制、接口设计与证据边界。
 ---
 
 缓存压缩、token 选择和跨层共享处理不同的成本。可在[稀疏与 KV 消融](https://zaychikliu.github.io/lm-hub/#ablations?suite=sparse_and_kv_families)中比较。实现位于 `lmhub/models/` 下的 `mixers/attention.py`、`mixers/sparse.py` 和 `mixers/hybrid.py`。

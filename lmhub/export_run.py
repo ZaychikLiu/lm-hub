@@ -6,7 +6,7 @@ import math
 import re
 from pathlib import Path
 
-from .audit_run import audit_run, digest, read_json, stable_cost
+from .audit_run import AUDIT_SCHEMAS, audit_run, digest, normalize_audit_record, read_json, stable_cost
 
 
 def sealed(payload):
@@ -28,7 +28,7 @@ def record(run_dir, *, run_id, title, method_id, audit_path, out_dir='results/ru
     root = Path(run_dir)
     report = audit_run(root)
     supplied = read_json(audit_path)
-    if report != supplied:
+    if normalize_audit_record(report) != normalize_audit_record(supplied):
         raise ValueError('Audit does not match current artifacts')
     provenance = read_json(root / 'provenance.json')
     status = read_json(root / 'run_status.json')
@@ -45,7 +45,11 @@ def record(run_dir, *, run_id, title, method_id, audit_path, out_dir='results/ru
             payload[name] = read_json(root / filename)
     snapshot_files = ('provenance.json', 'run_status.json', 'budget.json', 'bpb_final.json')
     if all((root / name).exists() for name in snapshot_files) and (root / 'metrics.jsonl').exists():
-        payload['artifact_snapshot'] = [read_json(root / name) for name in snapshot_files] + [[json.loads(line) for line in (root / 'metrics.jsonl').read_text().splitlines() if line.strip()]]
+        def _reject(value):
+            raise ValueError('Non-finite JSON number')
+        payload['artifact_snapshot'] = [read_json(root / name) for name in snapshot_files] + [
+            [json.loads(line, parse_constant=_reject) for line in (root / 'metrics.jsonl').read_text(encoding='utf-8').splitlines() if line.strip()]
+        ]
     _portable(payload)
     write_record(Path(out_dir) / (run_id + '.json'), payload)
     return sealed(payload)
@@ -149,9 +153,35 @@ def _cost_proof_matches(proof: dict, actual: dict) -> bool:
     )
 
 
+def _verify_method_entry_worker(task: tuple[dict, int, int, int, bool]):
+    """Compute cost proof first, then source fingerprint, in an isolated worker."""
+    import os
+    import torch
+    from lmhub.models.config import LMConfig
+    from lmhub.protocol.compute import audit_model_cost
+    from lmhub.protocol.fingerprint import method_source_fingerprint
+
+    torch.set_num_threads(1)
+    cfg_dict, p_seq, p_batch, p_opt, need_source = task
+    cfg = LMConfig.from_dict(cfg_dict)
+    actual = stable_cost(
+        audit_model_cost(cfg, seq_len=p_seq, batch_size=p_batch, optimizer_step_tokens=p_opt)
+    )
+    src = method_source_fingerprint(cfg) if need_source else None
+    return (
+        (cfg.fingerprint, p_seq, p_batch, p_opt),
+        actual,
+        (cfg.fingerprint, min(cfg.seq_len, 2)),
+        src,
+    )
+
+
 def check(root='.'):
     """Validate every public ledger, including seals, live source and cost proofs."""
     import hashlib
+    import multiprocessing
+    import os
+    from concurrent.futures import ProcessPoolExecutor
     from lmhub.models.config import LMConfig
     from lmhub.protocol.compute import OPTIMIZER_COST_KEYS, audit_model_cost
     from lmhub.protocol.fingerprint import method_source_fingerprint
@@ -185,22 +215,62 @@ def check(root='.'):
                 'lmhub-run-ledger-v1': ('id', 'tier', 'status', 'config', 'cost_proof'),
                 'lmhub-method-index-v1': ('methods',),
                 'lmhub-arena-card-v1': ('id', 'modelHash', 'protocolHash', 'humanInvolvement', 'artifacts'),
+                'lmhub-arena-card-v2': ('id', 'modelHash', 'protocolHash', 'humanInvolvement', 'artifacts'),
                 'lmhub-benchmark-audit-v1': ('id', 'passed', 'checks', 'config', 'metrics'),
                 'lmhub-run-audit-v1': ('passed', 'errors', 'checks', 'config_fingerprint', 'artifact_fingerprint'),
+                'lmhub-audit-v1': ('config', 'config_fingerprint', 'protocol', 'protocol_fingerprint'),
                 'lmhub-cost-proof-v1': ('config', 'cost_proof', 'anchor_flops_per_token'),
                 'lmhub-t3-scaling-v1': ('cells', 'training_flops', 'throughput_assumptions'),
             }
-            if item.get('schema') not in required_fields or any(k not in item for k in required_fields[item['schema']]):
+            schema_name = item.get('schema')
+            if schema_name == 'lmhub-audit-v1' and ('checks' in item or 'artifact_fingerprint' in item):
+                req_keys = required_fields['lmhub-run-audit-v1']
+            elif schema_name in required_fields:
+                req_keys = required_fields[schema_name]
+            else:
+                raise ValueError('Unknown or incomplete schema')
+            if schema_name == 'lmhub-audit-v1' and 'checks' not in item and 'cost_audit' not in item and 'cost_proof' not in item:
+                raise ValueError('Unknown or incomplete schema')
+            if any(k not in item for k in req_keys):
                 raise ValueError('Unknown or incomplete schema')
             entries = item.get('methods', [item])
             if not entries:
                 raise ValueError('Empty methods')
+            if len(entries) >= 8:
+                pending = {}
+                for entry in entries:
+                    if 'config' not in entry:
+                        continue
+                    cfg_obj = LMConfig.from_dict(entry['config'])
+                    if cfg_obj.fingerprint != entry.get('config_fingerprint'):
+                        continue
+                    proof = entry['cost_audit'] if schema_name == 'lmhub-audit-v1' and 'cost_proof' not in entry else entry.get('cost_proof')
+                    if not isinstance(proof, dict):
+                        continue
+                    p_seq, p_batch, p_opt = proof.get('seq_len'), proof.get('batch_size'), proof.get('optimizer_step_tokens')
+                    if any(type(v) is not int or v < 1 for v in (p_seq, p_batch, p_opt)):
+                        continue
+                    cost_key = (cfg_obj.fingerprint, p_seq, p_batch, p_opt)
+                    source_key = (cfg_obj.fingerprint, min(cfg_obj.seq_len, 2))
+                    need_source = ('source_fingerprint' in entry) and (source_key not in source_fingerprints)
+                    if (cost_key not in cost_audits or need_source) and cost_key not in pending:
+                        pending[cost_key] = (entry['config'], p_seq, p_batch, p_opt, 'source_fingerprint' in entry)
+                n_workers = min(8, os.cpu_count() or 1, len(pending))
+                if len(pending) >= 8 and n_workers > 1:
+                    with ProcessPoolExecutor(
+                        max_workers=n_workers,
+                        mp_context=multiprocessing.get_context('spawn'),
+                    ) as pool:
+                        for c_key, actual, s_key, src in pool.map(_verify_method_entry_worker, pending.values()):
+                            cost_audits.setdefault(c_key, actual)
+                            if src is not None:
+                                source_fingerprints.setdefault(s_key, src)
             for entry in entries:
                 if 'config' in entry:
                     config = LMConfig.from_dict(entry['config'])
                     if config.fingerprint != entry['config_fingerprint']:
                         raise ValueError('Config mismatch')
-                    proof = entry['cost_proof']
+                    proof = entry['cost_audit'] if schema_name == 'lmhub-audit-v1' and 'cost_proof' not in entry else entry['cost_proof']
                     if not isinstance(proof, dict):
                         raise ValueError('Cost proof mismatch')
                     p_seq = proof['seq_len']
@@ -217,10 +287,13 @@ def check(root='.'):
                     if not _cost_proof_matches(proof, actual):
                         raise ValueError('Cost proof mismatch')
                     # Trace costs first so lazy model imports cannot enter the source trace.
-                    source_key = (config.fingerprint, min(config.seq_len, 2))
-                    if source_key not in source_fingerprints:
-                        source_fingerprints[source_key] = method_source_fingerprint(config)
-                    if entry['source_fingerprint'] != source_fingerprints[source_key]:
+                    if 'source_fingerprint' in entry:
+                        source_key = (config.fingerprint, min(config.seq_len, 2))
+                        if source_key not in source_fingerprints:
+                            source_fingerprints[source_key] = method_source_fingerprint(config)
+                        if entry['source_fingerprint'] != source_fingerprints[source_key]:
+                            raise ValueError('Source mismatch')
+                    elif schema_name != 'lmhub-audit-v1':
                         raise ValueError('Source mismatch')
                 if isinstance(entry.get('protocol'), dict):
                     protocol_hash = (hashlib.sha256(json.dumps(entry['protocol'], sort_keys=True).encode()).hexdigest()
@@ -271,18 +344,31 @@ def check(root='.'):
                         expected_flops = expected_tokens * item['cost_proof']['flops_per_token_by_optimizer'][opt_cost_key]
                         if budget['tokens'] != expected_tokens or abs(budget['cumulative_flops']/expected_flops-1) > .02 or metrics != events[-1]['validation']:
                             raise ValueError('Run totals mismatch')
-            if item['schema'] in ('lmhub-run-audit-v1', 'lmhub-benchmark-audit-v1'):
+            if item['schema'] in (*AUDIT_SCHEMAS, 'lmhub-benchmark-audit-v1') and 'checks' in item:
                 if not isinstance(item['passed'], bool) or item['passed'] != all(item['checks'].values()) or not item['checks'] or ('errors' in item and item['passed'] != (not item['errors'])):
                     raise ValueError('Audit decision mismatch')
             if item['schema'] == 'lmhub-cost-proof-v1' and item['anchor_flops_per_token'] != item['cost_proof']['flops_per_token']:
                 raise ValueError('Anchor mismatch')
-            if item['schema'] == 'lmhub-arena-card-v1':
+            if item['schema'] in ('lmhub-arena-card-v1', 'lmhub-arena-card-v2'):
+                import math as _math
                 method = next(m for m in read_shared(root / 'results/methods/index.json')['methods'] if m['id'] == item['methodId'])
                 if item['modelHash'] != method['config_fingerprint'] or item['protocolHash'] != method['protocol_fingerprint']:
                     raise ValueError('Arena fingerprint mismatch')
-                expected_metrics = {'flops_per_token': method['cost_proof']['flops_per_token'], 'params_total': method['cost_proof']['params_total'], 'dev_bpb': None}
-                if item['verification'] != 'cost-only' or item['verificationMetrics'] != expected_metrics or item['runIds'] or item['candidatesTrained'] != 0 or item['formalAttempts'] != 0 or item['humanInvolvement'] not in ('L0', 'L1', 'L2', 'L3'):
-                    raise ValueError('Arena disclosure mismatch')
+                if item['schema'] == 'lmhub-arena-card-v1':
+                    expected_metrics = {'flops_per_token': method['cost_proof']['flops_per_token'], 'params_total': method['cost_proof']['params_total'], 'dev_bpb': None}
+                    if item['verification'] != 'cost-only' or item['verificationMetrics'] != expected_metrics or item['runIds'] or item['candidatesTrained'] != 0 or item['formalAttempts'] != 0 or item['humanInvolvement'] not in ('L0', 'L1', 'L2', 'L3'):
+                        raise ValueError('Arena disclosure mismatch')
+                else:
+                    vm = item['verificationMetrics']
+                    if (item['verification'] != 't0-measured'
+                            or vm.get('flops_per_token') != method['cost_proof']['flops_per_token']
+                            or vm.get('params_total') != method['cost_proof']['params_total']
+                            or not isinstance(vm.get('dev_bpb'), (int, float)) or not _math.isfinite(vm['dev_bpb'])
+                            or not item.get('runIds')
+                            or item.get('candidatesTrained', 0) < 1
+                            or item.get('formalAttempts', 0) < 1
+                            or item.get('humanInvolvement') not in ('L0', 'L1', 'L2', 'L3')):
+                        raise ValueError('Arena disclosure mismatch')
             if item['schema'] == 'lmhub-t3-scaling-v1':
                 import math
                 from lmhub.protocol.spec import PROTOCOLS

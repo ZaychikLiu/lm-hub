@@ -1,4 +1,4 @@
-import React, { useId, useMemo, useState } from 'react';
+import React, { useEffect, useId, useMemo, useState } from 'react';
 import type { Lang } from '../lib/types';
 import type { ComposerConfig } from '../lib/composerConfig';
 import {
@@ -9,7 +9,6 @@ import {
   fmtPct,
   type ComposerEstimate,
 } from '../lib/math';
-import { useStepReplay } from '../lib/useStepReplay';
 
 interface LiveCompositionSimulatorProps {
   cfg: ComposerConfig;
@@ -25,10 +24,19 @@ export const LiveCompositionSimulator: React.FC<LiveCompositionSimulatorProps> =
   lang,
 }) => {
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '');
-  const [pulseOn, setPulseOn] = useState(true);
-  const { activeStepIdx: pulseIdx, playing, setPlaying } = useStepReplay(5, 680, pulseOn, true, 0);
+  const [pulseIdx, setPulseIdx] = useState(0);
+  const [playing, setPlaying] = useState(() => {
+    if (typeof window === 'undefined') return false;
+    return !(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false);
+  });
 
-  // Start pulse automatically on mount only when motion is allowed
+  useEffect(() => {
+    if (!playing) return;
+    const timer = window.setInterval(() => {
+      setPulseIdx((s) => (s + 1) % 5);
+    }, 680);
+    return () => window.clearInterval(timer);
+  }, [playing]);
   const mixer = cfg.mixer ?? 'gqa';
   const pe = cfg.pe ?? 'rope';
   const residual = cfg.residual ?? 'prenorm';
@@ -168,7 +176,7 @@ export const LiveCompositionSimulator: React.FC<LiveCompositionSimulatorProps> =
     return list;
   }, [cfg, estimate.effectiveDepth, isHybrid, isLinearOnly, isMla, isMoe, isSparse, kvShareMode, lang, loopMode, memoryAug, mixer, pe]);
 
-  const activeStage = playing ? pulseIdx : 0;
+  const activeStage = pulseIdx;
   const stages = [
     { key: 'pe', title: lang === 'zh' ? '1. 位置/嵌入' : '1. Embed + PE', sub: pe, extra: cfg.attn_temp_mode && cfg.attn_temp_mode !== 'none' ? cfg.attn_temp_mode : (cfg.norm ?? 'rmsnorm') },
     { key: 'mixer', title: lang === 'zh' ? '2. 序列混合器' : '2. Mixer', sub: mixer, extra: kvShareMode !== 'none' ? `kv:${kvShareMode}` : isLinearOnly ? `C=${cfg.chunk_size ?? 16}` : `H=${cfg.n_heads ?? 12}` },
@@ -205,16 +213,19 @@ export const LiveCompositionSimulator: React.FC<LiveCompositionSimulatorProps> =
               : 'Reactively updates dataflow, FLOPs breakdown, 1k–128k context memory scaling, and synergy checks'}
           </div>
         </div>
-        <button
-          type="button"
-          className="btn-secondary"
-          onClick={() => {
-            if (!pulseOn) setPulseOn(true);
-            setPlaying((p) => !p);
-          }}
-        >
-          {playing ? (lang === 'zh' ? '暂停脉冲' : 'Pause Pulse') : (lang === 'zh' ? '播放脉冲' : 'Play Pulse')}
-        </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <span className="pill mono" style={{ fontSize: 11 }}>
+            {lang === 'zh' ? `阶段 ${activeStage + 1}/5` : `Stage ${activeStage + 1}/5`}
+          </span>
+          <button
+            type="button"
+            className="btn-secondary"
+            aria-pressed={playing}
+            onClick={() => setPlaying((p) => !p)}
+          >
+            {playing ? (lang === 'zh' ? '暂停脉冲' : 'Pause Pulse') : (lang === 'zh' ? '播放脉冲' : 'Play Pulse')}
+          </button>
+        </div>
       </div>
 
       {/* Live Synergy & Caveat Badges */}
@@ -238,9 +249,16 @@ export const LiveCompositionSimulator: React.FC<LiveCompositionSimulatorProps> =
           {stages.map((st, idx) => {
             const x = 14 + idx * 134;
             const bw = 114;
-            const isLit = playing && activeStage === idx;
+            const isLit = activeStage === idx;
             return (
-              <g key={st.key}>
+              <g
+                key={st.key}
+                style={{ cursor: 'pointer' }}
+                onClick={() => {
+                  setPlaying(false);
+                  setPulseIdx(idx);
+                }}
+              >
                 <rect
                   x={x}
                   y={28}

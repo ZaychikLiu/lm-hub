@@ -75,14 +75,20 @@ test('16 hardware profiles include Vera Rubin, TPU v7 Ironwood, and vendor group
   assert.equal(groups.reduce((acc, g) => acc + g.items.length, 0), 16);
 });
 
-test('GQA explorer matches Python dense roofline and fixed 7B-total looped MoE math', () => {
+test('GQA explorer matches Python dense, looped MoE, MLA, YOCO-U, and L2-resident roofline math', () => {
+  const b200 = HARDWARE.find((row) => row.id === 'b200_sxm');
   const cases = [
-    [input, [132282333528064, 18294967296, 23663676416, 15074921472, 205.7748052081574, 4.499976558805971]],
-    [{ ...input, batch: 4, loops: 2, experts: 8, topK: 2 }, [599506668224512, 90359738368, 103440636913.9375, 34730597361.9375, 1389.8456085743173, 10.367342496100745]],
+    [hw, input, [132282333528064, 18294967296, 23663676416, 15074921472, 205.7748052081574, 4.499976558805971], 'HBM', 'Weights HBM'],
+    [hw, { ...input, batch: 4, loops: 2, experts: 8, topK: 2 }, [599506668224512, 90359738368, 99403161328, 30693121776, 1389.8456085743173, 9.162125903283581], 'HBM', 'Weights HBM'],
+    [hw, { ...input, arch: 'mla' }, [132282333528064, 32253611008, 22891924480, 14303075328, 205.7748052081574, 4.2695747247761195], 'HBM', 'Weights HBM'],
+    [hw, { ...input, arch: 'yoco_u', loops: 2 }, [181928678391808, 23281701376, 33985565184, 21672665600, 326.5422817713332, 6.469452417910448], 'HBM', 'Weights HBM'],
+    [b200, { ...input, sequence: 2048, loops: 4, paramsTotalB: 0.04 }, [5055553994752, 4614967296, 9743676416, 1158460416, 19.098064213333334, 0.14480755199999998], 'L2', 'KV/State HBM'],
   ];
-  for (const [config, expected] of cases) {
-    const model = estimateRoofline(hw, config);
+  for (const [device, config, expected, regime, bottleneck] of cases) {
+    const model = estimateRoofline(device, config);
     const actual = [model.prefill.flops, model.decode.flops, model.prefill.traffic, model.decode.traffic, model.prefill.latencyMs, model.decode.latencyMs];
     actual.forEach((value, i) => assert.ok(Math.abs(value / expected[i] - 1) < 1e-12, `index ${i}: ${value} vs ${expected[i]}`));
+    assert.equal(model.loopWeightRegime, regime);
+    assert.equal(model.decode.bottleneck, bottleneck);
   }
 });

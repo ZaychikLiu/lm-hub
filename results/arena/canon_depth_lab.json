@@ -1,0 +1,51 @@
+{
+  "artifacts": {
+    "audit": "results/methods/index.json",
+    "code": "lmhub/methods/canon_depth_lab/",
+    "config": "results/methods/index.json",
+    "result": "website/src/data/benchmark_data.json"
+  },
+  "candidatesTrained": 1,
+  "cpuHours": null,
+  "designCaveat": "T0-v2 micro-CPU synthetic measurement (not cluster pretraining parity). Human involvement is conservatively disclosed as L3.",
+  "formalAttempts": 3,
+  "frameworks": [
+    "LM Hub"
+  ],
+  "gpuHours": null,
+  "humanInvolvement": "L3",
+  "humanInvolvementLevels": {
+    "L0": "No intervention",
+    "L1": "Task specification",
+    "L2": "Guided iteration",
+    "L3": "Direct implementation or unrecorded historical involvement"
+  },
+  "id": "canon_depth_lab",
+  "internetUsed": false,
+  "llms": [],
+  "methodId": "canon_depth_lab",
+  "modelHash": "67a31d0af02d2912",
+  "noveltySummary": "Combines Full AttnRes multi-head depth queries, Canon A-D causal convolutions, and zero-init per-head sigmoid output gates.",
+  "protocolHash": "a085c258d96d70761606c6230fff19005c8e527983686c01600dbcd0c6094599",
+  "record_fingerprint": "66da11327eb82538c7350d339a3ca3f6f3dd073fa0d380d1da887411b1f06142",
+  "researchers": [],
+  "runIds": [
+    "t0_v2_canon_depth_lab"
+  ],
+  "schema": "lmhub-arena-card-v2",
+  "selectionSignal": "t0_v2_isoflop_crn",
+  "status": "t0-verified",
+  "tier": "T0-v2",
+  "title": "Canon Depth Lab",
+  "track": "dense",
+  "verification": "t0-measured",
+  "verificationMetrics": {
+    "dev_bpb": 2.0413166015909994,
+    "fairness_badge": "ADMITTED",
+    "flops_per_token": 525515.78125,
+    "induction_acc": 0.14583333333333334,
+    "mds6_composite": 0.26799277928541093,
+    "mqar_acc": 0.15104166666666666,
+    "params_total": 44528
+  }
+}

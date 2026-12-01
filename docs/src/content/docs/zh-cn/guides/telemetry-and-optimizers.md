@@ -1,16 +1,16 @@
 ---
-title: 健康遥测与 已支持的优化器
-description: 已支持的受控优化器、参数角色分组与 连续内部健康监测信号。
+title: 健康遥测与已支持的优化器
+description: 已支持的受控优化器、参数角色分组与 14 项连续内部健康监测信号。
 ---
 
 ## 支持的优化器（lmhub/optim/optimizers.py）
 
-`build_optimizer` 支持 **28 个注册优化器**，且全部纳入 `OPTIMIZER_COST_KEYS` 算力核算模型：
+`build_optimizer` 支持 **29 个注册优化器**，且全部纳入 `OPTIMIZER_COST_KEYS` 算力核算模型：
 
 - **一阶与自适应优化器**，`adamw`、`ademamix`、`adam_atan2`、`cautious_adamw`、`lion`、`schedule_free`、`galore_hybrid`；
-- **正交化、Kronecker 与矩阵几何优化器**，`muon_hybrid`、`muon_clip`、`cautious_muon`、`normuon_hybrid`、`contra_soft_muon`、`hyperball_hybrid`、`sso_hybrid`、`soap_hybrid`、`dion_hybrid`、`mars_hybrid`、`polar_adamw`、`polar_express_hybrid`、`newton_muon`、`scion_hybrid`、`transport_muon`、`muonr_hybrid`、`echelon_hybrid`、`anvil_hybrid`、`streaming_muon`、`psgd_kron`、`shampoo_hybrid`。
+- **正交化、Kronecker 与矩阵几何优化器**，`muon_hybrid`、`muon_clip`、`cautious_muon`、`normuon_hybrid`、`contra_soft_muon`、`hyperball_hybrid`、`sso_hybrid`、`soap_hybrid`、`dion_hybrid`、`mars_hybrid`、`polar_adamw`、`polar_express_hybrid`、`newton_muon`、`scion_hybrid`、`transport_muon`、`muonr_hybrid`、`echelon_hybrid`、`anvil_hybrid`、`streaming_muon`、`psgd_kron`、`shampoo_hybrid`、`muonh`。
 
-`model.parameter_groups_by_role()` 严格保证矩阵正交更新仅作用于 2D 隐层投影权重，而 `norm_1d`、`gate_1d` 与 `memory_no_wd` 维持零权重衰减；`apply_qk_clip` 同时兼容标准线性投影与 BitNet 参数化三值层。
+`muonh` 在矩阵与向量参数组上应用保持 Frobenius 范数的 `MuonH` / `AdamH` 更新，并保持受保护嵌入/归一化/门控参数组互斥。`model.parameter_groups_by_role()` 严格保证矩阵正交更新仅作用于 2D 隐层投影权重，而 `norm_1d`、`gate_1d` 与 `memory_no_wd` 维持零权重衰减；`apply_qk_clip` 同时兼容标准线性投影与 BitNet 参数化三值层。
 
 `anvil_hybrid` 混合快慢动量，经过 Frobenius 裕量归一化后执行六次 minimax 五次多项式映射，并按慢动量与权重是否同号决定谨慎衰减。`streaming_muon` 缓存右子空间，使用带偏移的 Cholesky QR（SCQR），检查失败时回退到标准 QR。两者均为受保护参数角色保留 AdamW。
 
@@ -18,4 +18,4 @@ Stiefel 解析函数通过 QR 将高矩阵的 skew-sign 运算缩到最多 `2m �
 
 ## 训练期健康监测指标与尖刺归因（`lmhub/optim/telemetry.py`）
 
-涵盖 `grad_norm`、`lm_head_grad_norm`、`update_to_weight_rms`、`max_attn_logit`、`attn_entropy`、`hidden_rms_max`、`absmax_to_rms`、`moe_max_vio`、`moe_load_cv`、`moe_dead_frac`、`moe_tie_ratio`、`effective_rank`、`nll_p99` 以及自动异常报警标签 `alerts`。`SpikeForensicsTracker` 结合稳健 MAD Z 分数对损失/梯度/注意力 logit 异常尖刺进行自动归因（例如 `bad_batch_data_outlier`）。
+每个测量步记录 14 项健康遥测信号：涵盖 `grad_norm`、`lm_head_grad_norm`、`update_to_weight_rms`、`max_attn_logit`、`attn_entropy`、`hidden_rms_max`、`absmax_to_rms`、`moe_max_vio`、`moe_load_cv`、`moe_dead_frac`、`moe_tie_ratio`、`effective_rank`、`nll_p99` 以及自动异常报警标签 `alerts`。`SpikeForensicsTracker` 结合稳健 MAD Z 分数对损失/梯度/注意力 logit 异常尖刺进行自动归因（例如 `bad_batch_data_outlier`）。

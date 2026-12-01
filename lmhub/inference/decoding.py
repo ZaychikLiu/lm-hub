@@ -305,17 +305,27 @@ def stochastic_speculative_verify(draft_tokens, draft_probs, target_probs, gener
         raise ValueError('Draft token outside vocabulary')
     for i in range(n):
         token = draft_tokens[i]
-        q, p = draft_probs[i, token], target_probs[i, token]
-        if q <= 0:
+        q_raw, p_raw = draft_probs[i, token], target_probs[i, token]
+        if q_raw <= 0:
             raise ValueError('A sampled draft token must have positive draft probability')
-        if torch.rand((), device=p.device, generator=generator) >= (p / q).clamp(max=1):
-            residual = (target_probs[i].double() - draft_probs[i].double()).clamp_min(0)
-            replacement = torch.multinomial(residual / residual.sum(), 1, generator=generator)
+        q_row = draft_probs[i].double()
+        q_row = q_row / q_row.sum()
+        p_row = target_probs[i].double()
+        p_row = p_row / p_row.sum()
+        q_tok, p_tok = q_row[token], p_row[token]
+        if torch.rand((), device=p_raw.device, generator=generator) >= (p_tok / q_tok).clamp(max=1):
+            residual = (p_row - q_row).clamp_min(0)
+            res_sum = residual.sum()
+            dist = residual / res_sum if res_sum > 0 else p_row
+            replacement = torch.multinomial(dist, 1, generator=generator).to(draft_tokens.dtype)
             return {'tokens': torch.cat((draft_tokens[:i], replacement)),
                     'accepted_prefix_length': i, 'rejected': True}
     output = draft_tokens.clone()
     if target_probs.shape[0] == n + 1:
-        output = torch.cat((output, torch.multinomial(target_probs[-1], 1, generator=generator)))
+        bonus_row = target_probs[-1].double()
+        bonus_row = bonus_row / bonus_row.sum()
+        bonus = torch.multinomial(bonus_row, 1, generator=generator).to(draft_tokens.dtype)
+        output = torch.cat((output, bonus))
     return {'tokens': output, 'accepted_prefix_length': n, 'rejected': False}
 
 
@@ -924,7 +934,9 @@ def tree_speculative_verify(
             if has_root_row and cur_parent >= 0:
                 p_bonus = target_probs[cur_parent + 1]
                 if stochastic:
-                    bonus_token = torch.multinomial(p_bonus.double(), 1, generator=generator).to(tree_tokens.dtype)
+                    p_bonus_norm = p_bonus.double()
+                    p_bonus_norm = p_bonus_norm / p_bonus_norm.sum()
+                    bonus_token = torch.multinomial(p_bonus_norm, 1, generator=generator).to(tree_tokens.dtype)
                 else:
                     bonus_token = p_bonus.argmax(-1, keepdim=True).to(tree_tokens.dtype)
             break
@@ -943,13 +955,16 @@ def tree_speculative_verify(
                 break
         else:
             p_cur = p_base.double()
+            p_cur = p_cur / p_cur.sum()
             accepted_child = None
-            for idx_k, child in enumerate(kids):
+            for child in kids:
                 tok = tree_tokens[child]
-                q = draft_probs[child].double()
-                q_tok = q[tok]
-                if q_tok <= 0:
+                q_raw = draft_probs[child]
+                if q_raw[tok] <= 0:
                     raise ValueError('A sampled draft token must have positive draft probability')
+                q = q_raw.double()
+                q = q / q.sum()
+                q_tok = q[tok]
                 p_tok = p_cur[tok]
                 u = torch.rand((), device=p_cur.device, generator=generator)
                 if u < (p_tok / q_tok).clamp(max=1.0):
@@ -959,8 +974,9 @@ def tree_speculative_verify(
                 res_sum = residual.sum()
                 if res_sum > 0:
                     p_cur = residual / res_sum
-                elif not has_root_row and idx_k + 1 < len(kids):
-                    p_cur = target_probs[kids[idx_k + 1]].double()
+                else:
+                    # Residual mass is exhausted; never reset p_cur to another target row.
+                    break
 
             if accepted_child is not None:
                 accepted_indices.append(accepted_child)
@@ -968,7 +984,8 @@ def tree_speculative_verify(
                 cur_parent = accepted_child
             else:
                 rejected = True
-                bonus_token = torch.multinomial(p_cur, 1, generator=generator).to(tree_tokens.dtype)
+                p_draw = p_cur / p_cur.sum()
+                bonus_token = torch.multinomial(p_draw, 1, generator=generator).to(tree_tokens.dtype)
                 break
 
     if bonus_token is not None:
@@ -1173,6 +1190,16 @@ class BoundedPrefixCacheSimulator:
         now_t = self._resolve_time(now)
         expired_now = self.purge_expired(now_t)
 
+        matched_nodes: list[_BoundedPrefixNode] = []
+        scan = self.root
+        for key in block_keys:
+            nxt = scan.children.get(key)
+            if nxt is None:
+                break
+            matched_nodes.append(nxt)
+            scan = nxt
+        pinned_branch = {id(m) for m in matched_nodes}
+
         node = self.root
         matched = 0
         req_hbm_hits = 0
@@ -1181,10 +1208,7 @@ class BoundedPrefixCacheSimulator:
         req_pcie_bytes = 0
         matched_values: list[Any] = []
 
-        for key in block_keys:
-            child = node.children.get(key)
-            if child is None:
-                break
+        for child in matched_nodes:
             child.last_access = now_t
             child.access_seq = self._next_seq()
             if child.tier == 'hbm':
@@ -1192,7 +1216,7 @@ class BoundedPrefixCacheSimulator:
             else:
                 req_dram_hits += 1
                 if self.hbm_blocks > 0:
-                    protected = self._protected_ancestors(node)
+                    protected = pinned_branch | self._protected_ancestors(child)
                     while self._hbm_count >= self.hbm_blocks:
                         evicted, demote_bytes = self._evict_hbm_leaf(protected)
                         req_pcie_bytes += demote_bytes

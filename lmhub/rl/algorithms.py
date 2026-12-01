@@ -24,15 +24,31 @@ def _mean(x: Tensor, mask: Tensor, token_average: bool = True) -> Tensor:
 
 
 def group_advantages(rewards: Tensor, norm_mode: str = 'group_std') -> Tensor:
-    rewards = rewards.detach().float()
-    advantage = rewards - rewards.mean(-1, keepdim=True)
-    if norm_mode == 'group_std':
-        advantage = advantage / rewards.std(-1, unbiased=False, keepdim=True).clamp_min(1e-8)
-    elif norm_mode == 'batch_std':
-        advantage = advantage / rewards.std(unbiased=False).clamp_min(1e-8)
-    elif norm_mode not in ('none', 'group_mean'):
+    if rewards.ndim < 1 or rewards.numel() == 0:
+        raise ValueError('rewards must be nonempty with at least one dimension')
+    if not torch.isfinite(rewards).all():
+        raise ValueError('rewards must be finite')
+    if norm_mode not in ('group_std', 'batch_std', 'none', 'group_mean'):
         raise ValueError('norm_mode must be group_std, batch_std, or none')
-    return advantage
+    r = rewards.detach().double()
+    group_const = r.amax(-1, keepdim=True) == r.amin(-1, keepdim=True)
+    advantage = torch.where(group_const, torch.zeros_like(r), r - r.mean(-1, keepdim=True))
+    if norm_mode == 'group_std':
+        std = advantage.square().mean(-1, keepdim=True).sqrt()
+        advantage = torch.where(
+            group_const | (std <= 0),
+            torch.zeros_like(advantage),
+            advantage / std.clamp_min(1e-8),
+        )
+    elif norm_mode == 'batch_std':
+        batch_const = advantage.amax() == advantage.amin()
+        std = advantage.square().mean().sqrt()
+        advantage = torch.where(
+            batch_const | (std <= 0),
+            torch.zeros_like(advantage),
+            advantage / std.clamp_min(1e-8),
+        )
+    return advantage.float()
 
 
 def _policy_loss(cur, old, ref, advantage, mask, low, high, kl_coef, token_average, correction=None):
@@ -71,8 +87,13 @@ def dapo_loss(logp_cur, logp_old, logp_ref, rewards, mask, eps_low=0.2,
 def reinforce_pp_loss(logp_cur, logp_old, logp_ref, rewards, mask,
                        clip_eps=0.2, kl_coef=0.04, *, correction=None):
     """Outcome-only REINFORCE++ with global reward whitening and PPO clipping."""
-    r = rewards.detach().float()
-    advantage = (r-r.mean()) / r.std(unbiased=False).clamp_min(1e-8)
+    if rewards.numel() == 0 or not torch.isfinite(rewards).all():
+        raise ValueError('rewards must be nonempty and finite')
+    r = rewards.detach().double()
+    const = r.amax() == r.amin()
+    centered = torch.where(const, torch.zeros_like(r), r - r.mean())
+    std = centered.square().mean().sqrt()
+    advantage = torch.where(const | (std <= 0), torch.zeros_like(centered), centered / std.clamp_min(1e-8)).float()
     return _policy_loss(logp_cur, logp_old, logp_ref, advantage, mask,
                         clip_eps, clip_eps, kl_coef, True, correction)
 
@@ -99,12 +120,24 @@ def opo_length_weighted_baseline(rewards: Tensor, lengths: Tensor) -> Tensor:
 def maxrl_pass_at_k_loss(logp_cur: Tensor, rewards: Tensor, mask: Tensor) -> Tensor:
     """Finite-group MaxRL: maximize likelihood of sampled verified successes.
 
-    Binary rewards select successes and normalization is per prompt. All-failed
-    groups contribute zero; this is not a differentiable empirical pass@k score.
+    Nonnegative rewards select successes and normalization is per prompt.
+    All-failed groups contribute zero; this is not a differentiable empirical
+    pass@k score.
     """
-    r = rewards.detach().float()
-    seq_logp = (torch.where(mask.bool(), logp_cur.float(), 0)*mask).sum(-1)
-    success_weights = r / r.sum(-1, keepdim=True).clamp_min(1)
+    if logp_cur.ndim < 2 or min(logp_cur.shape) == 0:
+        raise ValueError('Expected nonempty (..., group, token) logp_cur')
+    if logp_cur.shape != mask.shape or rewards.shape != logp_cur.shape[:-1]:
+        raise ValueError('Expected aligned (..., group, token) logps/mask and (..., group) rewards')
+    if not torch.isfinite(rewards).all():
+        raise ValueError('rewards must be finite')
+    valid = mask.bool()
+    weights_tok = torch.where(valid, mask.detach().float(), 0.0)
+    seq_logp = (torch.where(valid, logp_cur.float(), 0.0) * weights_tok).sum(-1)
+    seq_valid = valid.any(-1)
+    r = torch.where(seq_valid, rewards.detach().float().clamp_min(0.0), 0.0)
+    r_sum = r.sum(-1, keepdim=True)
+    safe_sum = torch.where(r_sum > 0, r_sum, torch.ones_like(r_sum))
+    success_weights = torch.where(r_sum > 0, r / safe_sum, torch.zeros_like(r))
     return -(success_weights * seq_logp).sum(-1).mean()
 
 

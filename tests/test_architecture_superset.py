@@ -1,4 +1,4 @@
-"""Concept coverage and executable contracts for the NextTransformer superset."""
+"""Concept coverage and executable contracts for the 258-preset architecture superset."""
 import builtins
 import importlib
 import json
@@ -13,7 +13,7 @@ from lmhub.models.registry import PRESETS, get_preset
 from lmhub.protocol.compute import audit_model_cost
 
 ROOT = Path(__file__).resolve().parents[1]
-# Historical method names map to LM Hub's explicit loop and SSSL names.
+# Canonical concept names mapped to LM Hub's registered presets.
 CONCEPTS = {
     'dense': 'dense_sssl', 'ut_act': 'loop_ut_act',
     'fixed_recursive': 'loop_fixed_recursive', 'huginn': 'loop_huginn',
@@ -35,12 +35,18 @@ CONCEPTS = {
 PLUGINS = (
     'attnres_canon_abcd', 'attnres_full_canon_abcd', 'gated_attention',
     'gated_attention_headwise', 'inkling_rel', 'msar', 'simplehc', 'xsa',
+    'hydra', 'canon_depth_lab', 'ngram_canon_attnres', 'sconv_out',
+    'sconv_dynamic_out', 'mla_qknorm', 'mla_nope_qknorm', 'ihc',
 )
 SHAPE = dict(vocab_size=32, seq_len=8, d_model=32, n_heads=2,
              n_kv_heads=2, head_dim=16, d_ff=48, n_layers=4)
 
 
-def test_49_concepts_have_valid_registered_config_equivalents():
+def test_superset_258_presets_and_49_concepts_valid():
+    assert len(PRESETS) == 258
+    for name, cfg in PRESETS.items():
+        cfg.validate()
+        assert cfg.name == name
     assert len(CONCEPTS) == 49
     paths = list((ROOT / 'configs').rglob('*.json'))
     by_name = {}
@@ -77,6 +83,7 @@ def test_plugin_discovery_does_not_import_implementation(monkeypatch):
     monkeypatch.setattr(importlib, 'import_module', forbidden)
     monkeypatch.setattr(importlib.util, 'spec_from_file_location', forbidden)
     discovered = discover_plugins()
+    assert len(PLUGINS) == 16
     assert set(PLUGINS) <= discovered.keys()
 
 
@@ -106,8 +113,11 @@ def test_plugin_build_gradients_causal_suffix_and_fake_audit(name):
     assert audit['backward_flops_per_token'] > 0
 
 
-def test_all_json_configs_are_free_of_local_user_paths():
+def test_all_json_configs_are_free_of_local_user_paths_and_internal_terms():
     paths = list((ROOT / 'configs').rglob('*.json'))
     assert paths
+    forbidden = ('/' + 'Users/', '/' + 'home/', 'Next' + 'Transformer')
     for path in paths:
-        assert '/Users/' not in path.read_text(), path.relative_to(ROOT)
+        content = path.read_text()
+        for token in forbidden:
+            assert token not in content, (path.relative_to(ROOT), token)

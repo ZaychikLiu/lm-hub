@@ -55,5 +55,5 @@ export const COMPOSER_OPTIMIZERS = [
   'sso_hybrid', 'galore_hybrid', 'lion', 'schedule_free', 'contra_soft_muon',
   'transport_muon', 'muonr_hybrid', 'polar_adamw', 'scion_hybrid', 'echelon_hybrid',
   'adam_atan2', 'muon_clip', 'cautious_muon', 'ademamix',
-  'psgd_kron', 'shampoo_hybrid', 'polar_express_hybrid', 'newton_muon',
+  'psgd_kron', 'shampoo_hybrid', 'polar_express_hybrid', 'newton_muon', 'muonh',
 ] as const;

@@ -1,6 +1,6 @@
 ---
 title: Drop-In Method Plugins
-description: Author isolated method.json manifests and module-hook PyTorch extensions under lmhub/methods/ without modifying core files.
+description: Author isolated method.json manifests and module-hook PyTorch extensions under lmhub/methods/ without modifying core files (16 built-in plugins in v0.6).
 ---
 
 Plugins allow adding new sequence mixers, FFNs, residual blocks, full models, or training stage schedules without editing shared `lmhub/models/lm.py` or `lmhub/models/config.py`.

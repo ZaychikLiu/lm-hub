@@ -47,6 +47,35 @@ FAMILY_TITLES = {
 }
 
 
+SUITE_ZH_DESCRIPTIONS = {
+    "short_conv_placement": "在同一 GDN 骨架上仅改变短卷积位置或算子（Q/K/V/输出投影与动态门控）。",
+    "hybrid_ratio": "固定 8 层全使用 NoPE，使 7:1 混合比例精确落地。",
+    "attention_modifiers": "每次仅加入单一注意力修饰包；Smear+Backout 作为联合包测试。",
+    "residual_highways": "固定稠密骨架与归一化，对比不同深度残差通道机制。",
+    "attnres_2x2x2_factorial": "8 个析因单元与 12 条单因子边；相对锚点差值不等同于主效应因果。",
+    "moe_balancing": "固定专家容量；在 Aux-Loss 基线上切换无辅助损失与共享专家池。",
+    "loop_depth_triple_aligned": "固定 4 物理层参数预算，沿等效深度 R 与三重对齐维度扫描循环策略。",
+    "moe_routing_policy": "固定专家容量与路由策略对照。",
+    "optimizer_comparison": "固定 Dense GQA 骨架，在等预算下对照核心矩阵与一阶优化器。",
+    "linear_families_isoflop": "在等 FLOPs 约束下横向比较主要线性注意力与状态空间家族。",
+    "sparse_and_kv_families": "在等算力约束下横向比较稀疏注意力、MLA、TPA 与跨层 KV 共享机制。",
+    "looped_moe_design_space": "探索循环深度与混合专家正交组合的设计空间及三重对齐边界。",
+    "loop_moe_2x2_factorial": "循环步数、MoE 路由共享与激活参数的 2x2 析因对照。",
+    "residual_highways_x_looped_moe": "在循环 MoE 骨架上交叉测试残差通道机制。",
+    "cross_axis_hybrid_and_memory_loop_moe": "跨轴测试混合层比例、外部记忆与循环 MoE 的协同与干扰效应。",
+    "moe_residual_240tpp": "在 240 TPP 高令牌比例与等 FLOPs 预算下对比 MoE 骨架上的残差通道设计。",
+    "canon_shortconv_ablation": "对照位置化 Canon ABCD 卷积与短卷积（包括输出投影卷积及动态门控）对线性/注意力的收益。",
+}
+
+VERDICT_ZH = {
+    "verified": "已验证",
+    "mechanism_demonstrated": "机制已验证",
+    "mixed": "结果分化",
+    "inconclusive": "尚无定论",
+    "refuted": "已证伪",
+}
+
+
 def load_json(name: str) -> dict:
     return json.loads((DATA / name).read_text(encoding="utf-8"))
 
@@ -114,26 +143,35 @@ def leaderboard_page(bench: dict, atlas: dict, *, zh: bool) -> str:
     runs = sorted(bench["isoflop"]["results"], key=lambda r: (r["val_bpb"], r["preset"]))
     preset_family = {p["name"]: p["family"] for p in atlas["presets"]}
     base = next(r for r in runs if r["preset"] == "dense_gqa")
+    has_fairness = any(isinstance(r.get("fairness"), dict) for r in runs)
 
     if zh:
-        rows = [
-            "| 排名 | 预设 | 家族 | Val BPB ↓ | Δ BPB | MQAR 召回 ↑ | 归纳 ↑ | 激活参数 | 状态/KV/tok | 算力误差 |",
-            "|---:|---|---|---:|---:|---:|---:|---:|---:|---:|",
-        ]
+        cols = "| 排名 | 预设 | 家族 | Val BPB ↓ | Δ BPB | MQAR 召回 ↑ | 归纳 ↑ | 激活参数 | 状态/KV/tok | 算力误差 |"
+        sep = "|---:|---|---|---:|---:|---:|---:|---:|---:|---:|"
+        if has_fairness:
+            cols += " 公平准入 |"
+            sep += "---|"
+        rows = [cols, sep]
     else:
-        rows = [
-            "| Rank | Preset | Family | Val BPB ↓ | Δ BPB | MQAR ↑ | Induction ↑ | Active Params | State/KV/tok | FLOPs Err |",
-            "|---:|---|---|---:|---:|---:|---:|---:|---:|---:|",
-        ]
+        cols = "| Rank | Preset | Family | Val BPB ↓ | Δ BPB | MQAR ↑ | Induction ↑ | Active Params | State/KV/tok | FLOPs Err |"
+        sep = "|---:|---|---|---:|---:|---:|---:|---:|---:|---:|"
+        if has_fairness:
+            cols += " Fairness |"
+            sep += "---|"
+        rows = [cols, sep]
     for rank, r in enumerate(runs, 1):
         fam = preset_family.get(r["preset"], "others")
         d_bpb = r["val_bpb"] - base["val_bpb"]
         state_str = f"{int(r['kv_or_state_bytes_per_token'])} B/tok · {int(r['fixed_state_bytes'])} B"
-        rows.append(
+        row = (
             f"| {rank} | [`{r['preset']}`]({OBSERVATORY_URL}#results?run={r['preset']}) | `{fam}` | {r['val_bpb']:.3f} | {d_bpb:+.3f} | "
             f"{100 * r['mqar_acc']:.1f}% | {100 * r['induction_acc']:.1f}% | "
             f"{int(r['params_active']):,} | {state_str} | {100 * r['rel_flops_err']:.2f}% |"
         )
+        if has_fairness:
+            f_verdict = clean_cell((r.get("fairness") or {}).get("status", "—"))
+            row += f" `{f_verdict}` |"
+        rows.append(row)
 
     if zh:
         return f"""---
@@ -180,8 +218,11 @@ def labs_page(bench: dict, *, zh: bool) -> str:
         ]
     for lab in labs:
         cmd = f"`python3 -m lmhub conjectures --lab {lab['id']}`"
+        title_text = clean_cell(lab.get("zh_title", lab["title"])) if zh else clean_cell(lab["title"])
+        raw_verdict = str(lab["verdict"])
+        verdict_text = clean_cell(VERDICT_ZH.get(raw_verdict, raw_verdict)) if zh else clean_cell(raw_verdict)
         rows.append(
-            f"| [`{lab['id']}`]({OBSERVATORY_URL}#ablations?lab={lab['id']}) | `{clean_cell(lab['category'])}` | {clean_cell(lab['title'])} | {cmd} | {clean_cell(lab['verdict'])} |"
+            f"| [`{lab['id']}`]({OBSERVATORY_URL}#ablations?lab={lab['id']}) | `{clean_cell(lab['category'])}` | {title_text} | {cmd} | {verdict_text} |"
         )
 
     if zh:
@@ -222,8 +263,9 @@ def ablations_page(bench: dict, *, zh: bool) -> str:
     sections = [f"---\ntitle: {title}\ndescription: {title}\n---\n\n{intro}\n"]
     for suite in suites:
         sid = suite["suite"]
+        desc = suite.get("zh_description") or SUITE_ZH_DESCRIPTIONS.get(sid, suite["description"]) if zh else suite["description"]
         rows = [f"## [{sid}]({OBSERVATORY_URL}#ablations?suite={sid})\n",
-                clean_cell(suite["description"]), "",
+                clean_cell(desc), "",
                 f"`axis={suite['axis']}` · `anchor={suite['anchor_arm']}` · `comparison={suite['comparison_basis']}`",
                 f"`steps={suite['steps']}` · `seed={suite['seed']}` · `preflight={suite['preflight_tolerance']:.1%}` · `cumulative={suite['cumulative_tolerance']:.1%}`", "",
                 "| 实验臂 | Val BPB ↓ | MQAR ↑ | 预检误差 | 累计误差 | 准入 |" if zh else "| Arm | Val BPB ↓ | MQAR ↑ | Preflight error | Cumulative error | Admitted |",
@@ -450,14 +492,21 @@ def check_parity() -> list[str]:
     atlas = load_json("research_atlas.json")
     bench = load_json("benchmark_data.json")
     optimizers_meta = bench.get("optimizers")
+    landscape_meta = atlas.get("landscape") if isinstance(atlas.get("landscape"), dict) else {}
     optimizer_count: int | None = None
     if isinstance(atlas.get("optimizer_count"), int):
         optimizer_count = atlas["optimizer_count"]
+    elif isinstance(landscape_meta.get("optimizer_count"), int):
+        optimizer_count = landscape_meta["optimizer_count"]
     elif isinstance(atlas.get("optimizers"), list):
         optimizer_count = len(atlas["optimizers"])
+    elif isinstance(landscape_meta.get("optimizers"), list) and landscape_meta["optimizers"]:
+        optimizer_count = len(landscape_meta["optimizers"])
     elif isinstance(optimizers_meta, dict):
         if isinstance(optimizers_meta.get("optimizer_count"), int):
             optimizer_count = optimizers_meta["optimizer_count"]
+        elif isinstance(optimizers_meta.get("results"), list) and optimizers_meta["results"]:
+            optimizer_count = len(optimizers_meta["results"])
         elif isinstance(optimizers_meta.get("rows"), list) and optimizers_meta["rows"]:
             optimizer_count = len(optimizers_meta["rows"])
     if optimizer_count is None:

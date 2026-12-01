@@ -50,8 +50,20 @@ __all__ += ['spectral_map_update', 'apply_radial_brake', 'muon_momentum_schedule
 
 from .optimizers import (Anvil, StreamingMuon, msign, ANVIL_MAPS,
                          stiefel_tangent_projection_analytic, stiefel_retract,
-                         PSGDKron, Shampoo, NewtonMuon, polar_express_msign)
+                         PSGDKron, Shampoo, NewtonMuon, polar_express_msign,
+                         SUPPORTED_OPTIMIZERS, MuonClip, CautiousMuon, AdEMAMix,
+                         MuonH)
+from .precision import (quantize_kv_cache, measure_kv_quant_distortion,
+                        quantize_int_group, simulate_ptq_linear,
+                        eval_quantized_model, precision_sim_context)
+from .telemetry import SpikeForensicsTracker
 
 __all__ += ["Anvil", "StreamingMuon", "msign", "ANVIL_MAPS",
             "stiefel_tangent_projection_analytic", "stiefel_retract",
-            "PSGDKron", "Shampoo", "NewtonMuon", "polar_express_msign"]
+            "PSGDKron", "Shampoo", "NewtonMuon", "polar_express_msign",
+            "SUPPORTED_OPTIMIZERS", "MuonClip", "CautiousMuon", "AdEMAMix",
+            "MuonH",
+            "quantize_kv_cache", "measure_kv_quant_distortion",
+            "quantize_int_group", "simulate_ptq_linear",
+            "eval_quantized_model", "precision_sim_context",
+            "SpikeForensicsTracker"]

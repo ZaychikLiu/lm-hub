@@ -1,0 +1,51 @@
+{
+  "artifacts": {
+    "audit": "results/methods/index.json",
+    "code": "lmhub/methods/hydra/",
+    "config": "results/methods/index.json",
+    "result": "website/src/data/benchmark_data.json"
+  },
+  "candidatesTrained": 1,
+  "cpuHours": null,
+  "designCaveat": "T0-v2 micro-CPU synthetic measurement (not cluster pretraining parity). Human involvement is conservatively disclosed as L3.",
+  "formalAttempts": 3,
+  "frameworks": [
+    "LM Hub"
+  ],
+  "gpuHours": null,
+  "humanInvolvement": "L3",
+  "humanInvolvementLevels": {
+    "L0": "No intervention",
+    "L1": "Task specification",
+    "L2": "Guided iteration",
+    "L3": "Direct implementation or unrecorded historical involvement"
+  },
+  "id": "hydra",
+  "internetUsed": false,
+  "llms": [],
+  "methodId": "hydra",
+  "modelHash": "71f6243d999b61eb",
+  "noveltySummary": "Combines Full AttnRes, Canon A-D taps, [2,3]-gram depth-source memory, and dense Canon-D or causal-capacity MoE FFN.",
+  "protocolHash": "8e4acb482a21d802e7d91d26902e4c33c244bab789de921f919750e2c29d264b",
+  "record_fingerprint": "ab56659f4a5af9f91d4018ad8630b3ac11b7157904d369afa78a834b4adf31b6",
+  "researchers": [],
+  "runIds": [
+    "t0_v2_hydra"
+  ],
+  "schema": "lmhub-arena-card-v2",
+  "selectionSignal": "t0_v2_isoflop_crn",
+  "status": "t0-verified",
+  "tier": "T0-v2",
+  "title": "Hydra",
+  "track": "dense",
+  "verification": "t0-measured",
+  "verificationMetrics": {
+    "dev_bpb": 2.1096595833388148,
+    "fairness_badge": "DISQUALIFIED",
+    "flops_per_token": 526021.375,
+    "induction_acc": 0.15104166666666666,
+    "mds6_composite": 0.23567908482951672,
+    "mqar_acc": 0.125,
+    "params_total": 59400
+  }
+}

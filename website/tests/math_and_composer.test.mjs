@@ -122,8 +122,15 @@ test('v0.5 knobs (powlu, bitnet_ternary, kv_share_mode, talking_heads) update co
 
   const bitnet = estimateArchitectureCost({ ...cfg, bitnet_ternary: true });
   assert.equal(bitnet.paramsTotal, base.paramsTotal);
+  assert.ok(bitnet.nonTernaryParams > 0 && bitnet.hiddenMatrixParams > 0);
+  assert.equal(bitnet.hiddenMatrixParams + bitnet.nonTernaryParams, bitnet.paramsTotal);
+  assert.equal(bitnet.weightBytes, 0.25 * bitnet.hiddenMatrixParams + 2 * bitnet.nonTernaryParams);
+  assert.ok(bitnet.weightBytes > bitnet.paramsTotal * 0.25, 'non-ternary params remain BF16 (2 B/param)');
   assert.ok(bitnet.decodeWeightReadBytes < base.decodeWeightReadBytes);
   assert.ok(bitnet.decodeArithmeticIntensity > base.decodeArithmeticIntensity);
+  // T3 10^20 token horizon uses 6N+Attn flopsPerToken directly (no erroneous 3x factor)
+  const horizon = 1e20 / bitnet.flopsPerToken;
+  assert.ok(horizon > 0 && Number.isFinite(horizon));
 
   const cla = estimateArchitectureCost({ ...cfg, kv_share_mode: 'cla' });
   const ced = estimateArchitectureCost({ ...cfg, kv_share_mode: 'ced' });

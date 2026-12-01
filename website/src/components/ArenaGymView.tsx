@@ -78,10 +78,10 @@ const LEVELS = [
 ] as const;
 
 const ISOLATION_TIERS = [
-  ['subprocess_rlimit', 'Cross-platform limits', '跨平台资源限额', 'CPU, FSIZE, NOFILE & RLIMIT_AS (Linux) bounds for trusted local code.'],
-  ['bwrap', 'Linux namespace', 'Linux 命名空间隔离', 'Unprivileged Bubblewrap read-only runtime binds + private workspace.'],
-  ['Landlock ABI', 'Kernel probe', 'Linux 内核探针', 'Runtime capability check in lmhub/gym/isolation.py without silent fallback.'],
-  ['Docker', 'Non-root container', '非 root 容器沙箱', 'Hardened UID 65532, --network=none, --read-only & lmhub/gym/Dockerfile.'],
+  ['subprocess_rlimit', 'Cross-platform limits', '跨平台资源限额', 'CPU, FSIZE, NOFILE & RLIMIT_AS (Linux) bounds for trusted local code.', '面向可信本地代码的 CPU、FSIZE、NOFILE 与 Linux RLIMIT_AS 资源限额。'],
+  ['bwrap', 'Linux namespace', 'Linux 命名空间隔离', 'Unprivileged Bubblewrap read-only runtime binds + private workspace.', '非特权 Bubblewrap 只读运行绑定与隔离工作区。'],
+  ['Landlock ABI', 'Kernel probe', 'Linux 内核探针', 'Runtime capability check in lmhub/gym/isolation.py without silent fallback.', '在 lmhub/gym/isolation.py 中显式探测内核能力，禁止静默降级。'],
+  ['Docker', 'Non-root container', '非 root 容器沙箱', 'Hardened UID 65532, --network=none, --read-only & lmhub/gym/Dockerfile.', '硬化非 root 容器（UID 65532、禁网、只读文件系统）。'],
 ] as const;
 
 export const ArenaGymView: React.FC<ArenaGymViewProps> = ({
@@ -147,7 +147,9 @@ export const ArenaGymView: React.FC<ArenaGymViewProps> = ({
                 : 'Backed by immutable files under results/arena/*.json with config/protocol hashes & honest verification tier.'}
             </div>
           </div>
-          <span className="status-badge info">schema: lmhub-arena-card-v1</span>
+          <span className="status-badge info">
+            {lang === 'zh' ? '数据结构' : 'schema'}: lmhub-arena-card-v1
+          </span>
         </div>
 
         <div className="two-col">
@@ -234,7 +236,7 @@ export const ArenaGymView: React.FC<ArenaGymViewProps> = ({
               {t(lang, 'arenaGymHeading')}
             </h2>
             <span className={`status-badge ${gymDemo.evidence_verified ? 'ok' : 'warn'}`}>
-              HMAC {String(gymDemo.evidence_verified)}
+              {lang === 'zh' ? `HMAC 验签 ${gymDemo.evidence_verified ? '已通过' : '未通过'}` : `HMAC ${String(gymDemo.evidence_verified)}`}
             </span>
           </div>
 
@@ -268,13 +270,15 @@ export const ArenaGymView: React.FC<ArenaGymViewProps> = ({
           </div>
 
           <div className="two-col" style={{ marginTop: 14, gap: 8 }}>
-            {ISOLATION_TIERS.map(([tier, enTitle, zhTitle, desc]) => (
+            {ISOLATION_TIERS.map(([tier, enTitle, zhTitle, enDesc, zhDesc]) => (
               <div key={tier} className="kv-item" style={{ padding: '8px 10px' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
                   <span className="mono" style={{ fontSize: 12, fontWeight: 700, color: 'var(--purple)' }}>{tier}</span>
                   <span style={{ fontSize: 11, color: 'var(--muted)' }}>{lang === 'zh' ? zhTitle : enTitle}</span>
                 </div>
-                <div style={{ fontSize: 11.5, color: 'var(--ink-soft)', marginTop: 3 }}>{desc}</div>
+                <div style={{ fontSize: 11.5, color: 'var(--ink-soft)', marginTop: 3 }}>
+                  {lang === 'zh' ? zhDesc : enDesc}
+                </div>
               </div>
             ))}
           </div>

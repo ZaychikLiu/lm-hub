@@ -7,17 +7,18 @@ description: Directory map across models, protocols, runtime, experiments, gym, 
 |---|---|
 | `lmhub/models/` | Composable `LMConfig`, `ModularLM`, attention/linear/sparse mixers, residuals, MoE, looped depth, memory, presets & plugin loader |
 | `lmhub/methods/` | Drop-in zero-edit architecture plugins (`method.json` manifests + hooks) |
-| `lmhub/protocol/` | `Protocol` specs, `CostLedger` (`FakeTensorMode`), `calibrate`, per-method source `fingerprint`, `audit` |
+| `lmhub/protocol/` | `Protocol` specs, `CostLedger` (`FakeTensorMode`), `calibrate`, per-method source `fingerprint`, `audit`, `FairnessLedger` (`lmhub-fairness-ledger-v1`) |
 | `lmhub/runtime/` | Site config precedence, atomic SHA-256 checkpointing, JSONL `metrics.jsonl` tracking & resume rewinding |
 | `lmhub/train.py`, `lmhub/evaluate.py` | Resumable trainer (`cpu`/`ddp`/`fsdp2`/`tpu_xla`) and checkpoint evaluator |
-| `lmhub/audit_run.py`, `lmhub/export_run.py` | Post-run cumulative verification and immutable `results/` exporter/checker |
+| `lmhub/audit_run.py`, `lmhub/export_run.py` | Post-run cumulative verification (`lmhub-run-audit-v1`) and immutable `results/` exporter/checker |
 | `lmhub/checks/` | Public-content/leak scanner (`public.py`), config trap diagnostics (`doctor.py`), golden regression (`golden.py`), PR path classifier (`changes.py`) |
-| `lmhub/optim/` | 28 optimizers, role routing, KV/PTQ quantization simulation, chunk/recurrent & doc-boundary parity, 14-signal telemetry + `SpikeForensicsTracker` |
-| `lmhub/experiments/` | T0 IsoFLOP/optimizer/parity suites (65 default candidates), 14 ablation matrices, 42 verification labs, Observatory exporter |
+| `lmhub/data/` | Streaming tokenized mixtures, varlen boundary checks, tokenizer auditing & `MDS-6` (`lmhub-diag-v1`) diagnostics |
+| `lmhub/optim/` | 29 optimizers (incl. `MuonH`), role routing, KV/PTQ quantization simulation, chunk/recurrent & doc-boundary parity, 14-signal telemetry + `SpikeForensicsTracker` |
+| `lmhub/experiments/` | T0 / T0-v2 IsoFLOP/optimizer/parity suites (110 default candidates), 16 ablation matrices, 42 verification labs, Observatory exporter |
 | `lmhub/scaling/` & `lmhub/systems/` | Chinchilla & data-constrained fits, μP/completeP transfer, batch/LR scaling, 16 hardware profiles, CP/EP/chunked goodput rooflines |
 | `lmhub/backends/` & `lmhub/posttrain/` | Attention & TPU kernel dispatchers (`kernels.py`, `tpu_kernels.py`), `DPO`/`SimPO`/`ORPO`/`OPO` RL, `rsLoRA`/`LoRA+`/merge, `Eagle3DraftHead` |
-| `lmhub/gym/` | Local MCP/HTTP sandboxed research controller, SQLite `BudgetLedger`, AST packaging & HMAC signing |
-| `configs/` | Calibrated preset configs (244 presets) plus `configs/scaling/t2_50b.json` (10 open cells) and `configs/scaling/t3.json` (16 open cells) |
+| `lmhub/gym/` | Local 8-tool MCP/HTTP sandboxed research controller, SQLite `BudgetLedger`, AST packaging & HMAC signing |
+| `configs/` | Calibrated preset configs (258 presets, 16 plugins) plus `configs/scaling/t2_50b.json` (10 open cells) and `configs/scaling/t3.json` (16 open cells) |
 | `results/` & `evidence/` | Committed immutable run records, method cards, Arena disclosures, cost proofs & audits |
 | `launch/` | `torchrun` DDP, FSDP2, Accelerate, Slurm & watchdog scripts |
 | `website/` | Vite + React 19 Observatory SPA with Zod runtime schemas and `node:test` verification |

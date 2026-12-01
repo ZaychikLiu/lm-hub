@@ -1,6 +1,7 @@
 """Depth aggregation and stream routing for modular residual networks."""
 from __future__ import annotations
 
+import math
 import torch
 from torch import Tensor, nn
 import torch.nn.functional as F
@@ -47,25 +48,58 @@ class HyperConnectionRouter(nn.Module):
         self.active_streams = min(n_streams, 2) if active_streams is None else active_streams
         if not 1 <= self.active_streams <= n_streams:
             raise ValueError("active_streams must be between 1 and n_streams")
-        self.dynamic = nn.Linear(d_model, n_streams * n_streams + 2 * n_streams, bias=False)
-        nn.init.zeros_(self.dynamic.weight)
-        self.static = nn.Parameter(torch.zeros(n_streams * n_streams + 2 * n_streams))
-        self.static._lmhub_role = "gate_1d"
-        with torch.no_grad():
-            self.static[:n_streams * n_streams].copy_(torch.eye(n_streams).flatten())
-            if mode == "hc":
-                self.static[n_streams * n_streams:n_streams * n_streams + n_streams].fill_(1 / n_streams)
-                self.static[-n_streams:].fill_(1)
+        self.fixed_eye_residual = mode in {"ihc", "simple_hc", "xhc"}
+        if mode == "ihc":
+            self.dynamic = nn.Linear(n_streams * d_model, 2 * n_streams, bias=False)
+            nn.init.normal_(self.dynamic.weight, std=0.006)
+            self.alpha = nn.Parameter(torch.full((2,), 0.01))
+            self.alpha._lmhub_role = "gate_1d"
+            self.static = nn.Parameter(torch.zeros(2 * n_streams))
+            self.static._lmhub_role = "gate_1d"
+            if n_streams > 1:
+                with torch.no_grad():
+                    self.static[:n_streams].fill_(-math.log(n_streams - 1))
+        else:
+            gate_dim = 2 * n_streams if self.fixed_eye_residual else n_streams * n_streams + 2 * n_streams
+            self.dynamic = nn.Linear(d_model, gate_dim, bias=False)
+            nn.init.zeros_(self.dynamic.weight)
+            self.register_parameter("alpha", None)
+            self.static = nn.Parameter(torch.zeros(gate_dim))
+            self.static._lmhub_role = "gate_1d"
+            with torch.no_grad():
+                if not self.fixed_eye_residual:
+                    self.static[:n_streams * n_streams].copy_(torch.eye(n_streams).flatten())
+                if mode == "hc":
+                    self.static[n_streams * n_streams:n_streams * n_streams + n_streams].fill_(1 / n_streams)
+                    self.static[-n_streams:].fill_(1)
 
     def read(self, streams: Tensor, gate_src: Tensor | None = None) -> tuple[Tensor, Tensor]:
         n = self.n_streams
         if streams.shape[-2:] != (n, self.d_model):
             raise ValueError("Expected (..., n_streams, d_model) residual streams")
+        if self.mode == "ihc":
+            flat = streams.reshape(*streams.shape[:-2], n * self.d_model).float()
+            flat_norm = flat * torch.rsqrt(flat.square().mean(-1, keepdim=True) + 1e-6)
+            proj = F.linear(flat_norm, self.dynamic.weight.float()).reshape(*streams.shape[:-2], 2, n)
+            logits = self.alpha.float().unsqueeze(-1) * proj + self.static.float().reshape(2, n)
+            pre = (logits[..., 0, :].sigmoid() + 1e-6).to(streams.dtype)
+            post = (2.0 * logits[..., 1, :].sigmoid() + 1e-6).to(streams.dtype)
+            value = (streams * pre.unsqueeze(-1)).sum(-2)
+            return value, post
         source = streams.mean(dim=-2) if gate_src is None else gate_src
         if source.ndim == streams.ndim:
             source = source.mean(dim=-2)
         source = source * torch.rsqrt(source.float().square().mean(-1, keepdim=True) + 1e-6).to(source.dtype)
         gates = self.dynamic(source) + self.static
+        if self.fixed_eye_residual:
+            pre = gates[..., :n].float().softmax(-1).to(streams.dtype)
+            post = (2 * gates[..., -n:].float().sigmoid()).to(streams.dtype)
+            if self.mode == "xhc":
+                chosen = post.topk(self.active_streams, dim=-1).indices
+                mask = torch.zeros_like(post).scatter(-1, chosen, 1)
+                post = post * mask
+            value = (streams * pre.unsqueeze(-1)).sum(-2)
+            return value, post
         residual = gates[..., :n * n].reshape(*streams.shape[:-2], n, n)
         pre, post = gates[..., n * n:n * n + n], gates[..., -n:]
         if self.mode != "hc":
@@ -85,19 +119,45 @@ class HyperConnectionRouter(nn.Module):
                 residual = torch.linalg.solve(eye + skew, eye - skew).to(streams.dtype)
             else:
                 residual = torch.eye(n, device=streams.device, dtype=streams.dtype).expand_as(residual)
-            if self.mode == "xhc":
-                chosen = post.topk(self.active_streams, dim=-1).indices
-                mask = torch.zeros_like(post).scatter(-1, chosen, 1)
-                post = post * mask
         value = (streams * pre.unsqueeze(-1)).sum(-2)
         context = torch.cat((residual.flatten(-2), post), dim=-1)
         return value, context
 
     def write(self, streams: Tensor, sublayer_out: Tensor, ctx: Tensor) -> Tensor:
         n = self.n_streams
+        if self.fixed_eye_residual:
+            return streams + ctx.unsqueeze(-1) * sublayer_out.unsqueeze(-2)
         residual = ctx[..., :n * n].reshape(*streams.shape[:-2], n, n)
         post = ctx[..., -n:]
         return torch.matmul(residual.to(streams.dtype), streams) + post.unsqueeze(-1) * sublayer_out.unsqueeze(-2)
+
+
+class HyperConnectionReadMerge(nn.Module):
+    """Learned read-only final merge for Identity Hyper-Connections (Hy4)."""
+
+    def __init__(self, d_model: int, n_streams: int = 4) -> None:
+        super().__init__()
+        if n_streams < 1:
+            raise ValueError("n_streams must be positive")
+        self.d_model, self.n_streams = d_model, n_streams
+        self.dynamic = nn.Linear(n_streams * d_model, n_streams, bias=False)
+        nn.init.normal_(self.dynamic.weight, std=0.006)
+        self.dynamic.weight._lmhub_role = "router"
+        self.alpha = nn.Parameter(torch.tensor(0.01))
+        self.alpha._lmhub_role = "gate_1d"
+        bias_read = -math.log(n_streams - 1) if n_streams > 1 else 0.0
+        self.static = nn.Parameter(torch.full((n_streams,), bias_read))
+        self.static._lmhub_role = "gate_1d"
+
+    def forward(self, streams: Tensor) -> Tensor:
+        if streams.shape[-2:] != (self.n_streams, self.d_model):
+            raise ValueError("Expected (..., n_streams, d_model) residual streams")
+        flat = streams.reshape(*streams.shape[:-2], self.n_streams * self.d_model).float()
+        flat_norm = flat * torch.rsqrt(flat.square().mean(-1, keepdim=True) + 1e-6)
+        proj = F.linear(flat_norm, self.dynamic.weight.float())
+        logits = self.alpha.float() * proj + self.static.float()
+        weights = (logits.sigmoid() + 1e-6).to(streams.dtype)
+        return (streams * weights.unsqueeze(-1)).sum(-2)
 
 
 class AttnResAggregator(nn.Module):
@@ -111,21 +171,30 @@ class AttnResAggregator(nn.Module):
     def __init__(self, d_model: int, max_sources: int,
                  block_size: int | None = None, eps: float = 1e-6, *,
                  include_embed: bool = True, init_mode: str = "zero",
-                 separate_sublayers: bool = True) -> None:
+                 separate_sublayers: bool = True, depth_heads: int = 1) -> None:
         super().__init__()
         if max_sources < 1 or (block_size is not None and block_size < 1):
             raise ValueError("Source and block counts must be positive")
+        if depth_heads < 1 or d_model % depth_heads != 0:
+            raise ValueError("depth_heads must be positive and divide d_model")
         self.max_sources, self.block_size, self.eps = max_sources, block_size, eps
         if init_mode not in {"zero", "prev_focus"}:
             raise ValueError("Unknown AttnRes initialization")
         self.include_embed = include_embed
         self.separate_sublayers = separate_sublayers
-        self.previous_bias = nn.Parameter(torch.tensor(4.0 if init_mode == "prev_focus" else 0.0))
+        self.depth_heads = depth_heads
+        bias_val = 4.0 if init_mode == "prev_focus" else 0.0
+        if depth_heads > 1:
+            self.previous_bias = nn.Parameter(torch.full((depth_heads,), bias_val))
+            self.query = nn.Parameter(torch.zeros(depth_heads, d_model // depth_heads))
+        else:
+            self.previous_bias = nn.Parameter(torch.tensor(bias_val))
+            self.query = nn.Parameter(torch.zeros(d_model))
         self.previous_bias._lmhub_role = "gate_1d"
-        self.query = nn.Parameter(torch.zeros(d_model))
         self.query._lmhub_role = "gate_1d"
 
-    def source_values(self, sources: list[Tensor] | Tensor) -> Tensor:
+    def source_values(self, sources: list[Tensor] | Tensor,
+                      extra_sources: list[Tensor] | None = None) -> Tensor:
         if isinstance(sources, Tensor):
             grouped = list(sources.unbind(-2))
         else:
@@ -139,7 +208,8 @@ class AttnResAggregator(nn.Module):
         if self.block_size is not None:
             updates = [torch.stack(updates[i:i + self.block_size], -2).sum(-2)
                        for i in range(0, len(updates), self.block_size)]
-        grouped = ([embedding] if self.include_embed else []) + updates
+        extras = list(extra_sources) if extra_sources else []
+        grouped = ([embedding] if self.include_embed else []) + extras + updates
         # The first sublayer has no previous update: the embedding is its input.
         if not grouped:
             grouped = [embedding]
@@ -148,24 +218,37 @@ class AttnResAggregator(nn.Module):
             raise ValueError("AttnRes source capacity exceeded")
         return values
 
-    def forward(self, sources: list[Tensor] | Tensor) -> Tensor:
-        values = self.source_values(sources)
-        keys = values.float() * torch.rsqrt(values.float().square().mean(-1, keepdim=True) + self.eps)
+    def forward(self, sources: list[Tensor] | Tensor,
+                extra_sources: list[Tensor] | None = None) -> Tensor:
+        values = self.source_values(sources, extra_sources=extra_sources)
+        if self.depth_heads == 1:
+            keys = values.float() * torch.rsqrt(values.float().square().mean(-1, keepdim=True) + self.eps)
+            logits = (keys * self.query.float()).sum(-1)
+            last = torch.arange(values.shape[-2], device=values.device) == values.shape[-2] - 1
+            logits = logits + last * self.previous_bias.float()
+            weights = logits.softmax(-1).to(values.dtype)
+            return (weights.unsqueeze(-1) * values).sum(-2)
+        head_dim = values.shape[-1] // self.depth_heads
+        v_heads = values.reshape(*values.shape[:-1], self.depth_heads, head_dim)
+        vf = v_heads.float()
+        keys = vf * torch.rsqrt(vf.square().mean(-1, keepdim=True) + self.eps)
         logits = (keys * self.query.float()).sum(-1)
-        last = torch.arange(values.shape[-2], device=values.device) == values.shape[-2] - 1
+        last = (torch.arange(values.shape[-2], device=values.device) == values.shape[-2] - 1).unsqueeze(-1)
         logits = logits + last * self.previous_bias.float()
-        weights = logits.softmax(-1).to(values.dtype)
-        return (weights.unsqueeze(-1) * values).sum(-2)
+        weights = logits.softmax(-2).to(values.dtype)
+        return (weights.unsqueeze(-1) * v_heads).sum(-3).flatten(-2)
 
 
 class DepthResidualAggregator(AttnResAggregator):
     """Depth mixing variants; temporal pooling uses left padding exclusively."""
 
     def __init__(self, config, max_sources: int, block_size: int | None = None):
+        separate = config.attnres_separate_sublayers and (getattr(config, "attnres_granularity", "sublayer") == "sublayer")
         super().__init__(config.d_model, max_sources, block_size, config.norm_eps,
                          include_embed=config.attnres_include_embed,
                          init_mode=config.attnres_init_mode,
-                         separate_sublayers=config.attnres_separate_sublayers)
+                         separate_sublayers=separate,
+                         depth_heads=getattr(config, "attnres_depth_heads", 1))
         self.mode, self.width = config.residual, config.d_model
         self.heads = config.n_heads
         if self.mode == "denseformer":
@@ -200,9 +283,10 @@ class DepthResidualAggregator(AttnResAggregator):
             self.compress_depth = nn.Parameter(torch.zeros(max_sources, max(1, config.attnres_blocks)))
             self.depth_queries = nn.Parameter(torch.zeros(max(1, config.attnres_blocks)))
 
-    def forward(self, sources: list[Tensor] | Tensor, query_or_state=None, layer_or_step=None) -> Tensor:
+    def forward(self, sources: list[Tensor] | Tensor, query_or_state=None, layer_or_step=None,
+                *, extra_sources: list[Tensor] | None = None) -> Tensor:
         if self.mode in {"attnres", "block_attnres"}:
-            return super().forward(sources)
+            return super().forward(sources, extra_sources=extra_sources)
         if self.mode in {"denseformer", "mudd"}:
             states = torch.stack(sources, -2) if not isinstance(sources, Tensor) else sources
             if not self.separate_sublayers:
@@ -223,7 +307,7 @@ class DepthResidualAggregator(AttnResAggregator):
             weights = self.depth_weights[:count].to(states.dtype)
             # Identity initialization selects the latest reconstructed state.
             return states[..., -1, :] + (weights.unsqueeze(-1) * states).sum(-2)
-        values = self.source_values(sources)
+        values = self.source_values(sources, extra_sources=extra_sources)
         work = values.float()
         keys = work * torch.rsqrt(work.square().mean(-1, keepdim=True) + self.eps)
         if self.mode == "mhar":

@@ -10,8 +10,39 @@ from ..config import LMConfig
 from ..norms import RMSNorm
 
 
+class ResidualShortConv1d(nn.Module):
+    """Zero-initialized residual causal depthwise 1D convolution on B,T,D tensors."""
+
+    def __init__(self, dim: int, kernel_size: int = 4) -> None:
+        super().__init__()
+        if min(dim, kernel_size) < 1:
+            raise ValueError("ShortConv dimensions must be positive")
+        self.dim = dim
+        self.kernel_size = kernel_size
+        self.weight = nn.Parameter(torch.zeros(dim, 1, kernel_size))
+        self.weight._lmhub_role = "gate_1d"
+
+    def forward(self, x: Tensor, active_mask: Tensor | None = None) -> Tensor:
+        if active_mask is not None:
+            mask = active_mask.to(x.dtype)
+            while mask.ndim < x.ndim:
+                mask = mask.unsqueeze(-1)
+            x_in = x * mask
+        else:
+            mask = None
+            x_in = x
+        y = F.conv1d(
+            F.pad(x_in.transpose(1, 2), (self.kernel_size - 1, 0)),
+            self.weight.to(x.dtype),
+            groups=self.dim,
+        ).transpose(1, 2)
+        if mask is not None:
+            y = y * mask
+        return x + y
+
+
 class DenseFFN(nn.Module):
-    def __init__(self, config: LMConfig) -> None:
+    def __init__(self, config: LMConfig, *, canon_d: bool = False) -> None:
         super().__init__()
         self.kind = config.ffn if config.ffn in ('relu2', 'situ_glu', 'powlu') else 'swiglu'
         self.situ_beta1 = float(getattr(config, 'situ_beta1', 4.0))
@@ -22,6 +53,8 @@ class DenseFFN(nn.Module):
         self.w_down = nn.Linear(config.d_ff, config.d_model, bias=False)
         self.conv = nn.Conv1d(config.d_ff, config.d_ff, config.conv_kernel_size,
                               groups=config.d_ff, bias=False) if config.ffn == 'conv_swiglu' else None
+        self.canon_d = ResidualShortConv1d(config.d_ff, config.conv_kernel_size) if canon_d else None
+        self.mlp_out_conv = ResidualShortConv1d(config.d_model, config.conv_kernel_size) if getattr(config, 'conv_on_mlp_out', False) else None
         if self.kind == 'powlu':
             degree = int(getattr(config, 'powlu_degree', 3))
             self.powlu_coef = nn.Parameter(torch.tensor(
@@ -29,8 +62,9 @@ class DenseFFN(nn.Module):
         else:
             self.register_parameter('powlu_coef', None)
 
-    def forward(self, x: Tensor, token_ids: Tensor | None = None, *, step: int = 0, active_mask: Tensor | None = None) -> tuple[Tensor, Tensor]:
-        up = self.w_up(x)
+    def _forward_from_up(self, x: Tensor, up: Tensor, active_mask: Tensor | None = None) -> tuple[Tensor, Tensor]:
+        if self.canon_d is not None:
+            up = self.canon_d(up, active_mask=active_mask)
         if self.w_gate is None:
             h = F.relu(up).square()
         elif self.kind == 'situ_glu':
@@ -48,9 +82,24 @@ class DenseFFN(nn.Module):
             h = F.silu(self.w_gate(x)) * up
             if self.clamp > 0:
                 h = h.clamp(-self.clamp, self.clamp)
+        if active_mask is not None:
+            mask = active_mask.to(h.dtype)
+            while mask.ndim < h.ndim:
+                mask = mask.unsqueeze(-1)
+            h = h * mask
+        else:
+            mask = None
         if self.conv is not None:
             h = self.conv(F.pad(h.transpose(-1, -2), (self.conv.kernel_size[0] - 1, 0))).transpose(-1, -2)
-        return self.w_down(h), x.new_zeros((), dtype=torch.float32)
+            if mask is not None:
+                h = h * mask
+        out = self.w_down(h)
+        if self.mlp_out_conv is not None:
+            out = self.mlp_out_conv(out, active_mask=active_mask)
+        return out, x.new_zeros((), dtype=torch.float32)
+
+    def forward(self, x: Tensor, token_ids: Tensor | None = None, *, step: int = 0, active_mask: Tensor | None = None) -> tuple[Tensor, Tensor]:
+        return self._forward_from_up(x, self.w_up(x), active_mask=active_mask)
 
 
 class MoEFFN(nn.Module):
@@ -94,11 +143,13 @@ class MoEFFN(nn.Module):
         if self.step_offsets is not None:
             self.step_offsets._lmhub_role = 'router'
         self.post_norm = RMSNorm(config.d_model, config.norm_eps) if config.moe_post_norm else nn.Identity()
-        expert_config = config.with_updates(d_model=dim, d_ff=config.moe_expert_dim, ffn=config.moe_expert_ffn)
+        expert_config = config.with_updates(d_model=dim, d_ff=config.moe_expert_dim, ffn=config.moe_expert_ffn, conv_on_mlp_out=False)
         self.experts = shared_experts_pool if shared_experts_pool is not None else nn.ModuleList(DenseFFN(expert_config) for _ in range(self.num_experts))
         if len(self.experts) != self.num_experts:
             raise ValueError("Shared expert pool has incorrect size")
-        self.shared_experts = nn.ModuleList(DenseFFN(expert_config) for _ in range(config.moe_num_shared))
+        shared_canon_d = bool(getattr(config, 'hydra_causal_capacity_moe', False) or getattr(config, 'canon_abcd', False))
+        self.shared_experts = nn.ModuleList(DenseFFN(expert_config, canon_d=shared_canon_d) for _ in range(config.moe_num_shared))
+        self.mlp_out_conv = ResidualShortConv1d(config.d_model, config.conv_kernel_size) if getattr(config, 'conv_on_mlp_out', False) else None
         self.shared_gate = nn.Linear(config.d_model, 1, bias=False) if config.moe_shared_gate and config.moe_num_shared else None
         if self.shared_gate is not None:
             self.shared_gate.weight._lmhub_role = 'router'
@@ -195,6 +246,27 @@ class MoEFFN(nn.Module):
                 assignments = torch.zeros_like(scores).scatter(-1, indices, keep.float())
                 dispatch = probabilities * assignments
                 dispatch = dispatch / dispatch.sum(-1, keepdim=True).clamp_min(1e-9)
+            if getattr(c, 'hydra_causal_capacity_moe', False) and c.moe_balance not in ('hash', 'expert_choice', 'zero_expert_top_p', 'relu_routing'):
+                seq_sel = selection_scores.reshape(*x.shape[:-1], -1)
+                tok_mask = assignments.reshape(*x.shape[:-1], -1) > 0
+                masked_sel = seq_sel.masked_fill(~tok_mask, -torch.inf)
+                length = x.shape[-2]
+                kept_steps = []
+                for t_idx in range(length):
+                    cap = max(1, math.ceil((t_idx + 1) * self.top_k / self.num_experts))
+                    if t_idx == 0:
+                        kept_steps.append(tok_mask[..., 0, :])
+                    else:
+                        cur = masked_sel[..., t_idx:t_idx + 1, :]
+                        prev = masked_sel[..., :t_idx, :]
+                        prev_mask = tok_mask[..., :t_idx, :]
+                        higher_earlier = ((prev >= cur) & prev_mask).sum(dim=-2)
+                        kept_steps.append(tok_mask[..., t_idx, :] & (higher_earlier < cap))
+                kept = torch.stack(kept_steps, dim=-2).reshape_as(assignments)
+                assignments = assignments * kept.float()
+                selected_scores = scores * assignments
+                dispatch = (selected_scores if not getattr(c, 'moe_renorm', True)
+                            else selected_scores / selected_scores.sum(-1, keepdim=True).clamp_min(1e-9))
             assignments = assignments * active
             dispatch = dispatch * active
             self.last_dispatch = dispatch.detach()
@@ -266,19 +338,22 @@ class MoEFFN(nn.Module):
         latent = self.in_proj(flat)
         combined = torch.zeros_like(latent)
         for index, expert in enumerate(self.experts):
-            expert_out, _ = expert(latent.reshape(*x.shape[:-1], -1))
+            expert_out, _ = expert(latent.reshape(*x.shape[:-1], -1), active_mask=active_mask)
             expert_out = expert_out.reshape_as(latent)
             combined = combined + expert_out * dispatch[:, index:index + 1].to(expert_out.dtype)
         if self.num_zero_experts:
             combined = combined + latent * dispatch[:, self.num_experts:].sum(-1, keepdim=True).to(latent.dtype)
         combined = combined * c.moe_routed_scaling_factor
         for expert in self.shared_experts:
-            shared, _ = expert(latent.reshape(*x.shape[:-1], -1))
+            shared, _ = expert(latent.reshape(*x.shape[:-1], -1), active_mask=active_mask)
             shared = shared.reshape_as(latent)
             if self.shared_gate is not None:
                 shared = shared * self.shared_gate(flat).sigmoid().to(shared.dtype)
             combined = combined + shared
-        return self.post_norm(self.out_proj(self.bottleneck_norm(combined)).reshape_as(x)), aux / self.aux_repeats
+        out = self.post_norm(self.out_proj(self.bottleneck_norm(combined)).reshape_as(x))
+        if self.mlp_out_conv is not None:
+            out = self.mlp_out_conv(out, active_mask=active_mask)
+        return out, aux / self.aux_repeats
 
     @torch.no_grad()
     def update_load_balance_bias(self) -> None:

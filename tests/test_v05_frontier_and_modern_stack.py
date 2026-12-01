@@ -66,13 +66,13 @@ def test_v05_preset_catalog_counts_tiers_and_mla_absorb():
     from lmhub.experiments.runner import DEFAULT_PRESETS
     from lmhub.models.registry import PRESETS, PRESET_META, get_preset
 
-    assert len(PRESETS) == 244
-    assert len(DEFAULT_PRESETS) == len(set(DEFAULT_PRESETS)) == 65
+    assert len(PRESETS) == 258
+    assert len(DEFAULT_PRESETS) == len(set(DEFAULT_PRESETS)) == 110
     assert set(DEFAULT_PRESETS) <= PRESETS.keys()
 
     loop_prefixed = {name for name in PRESETS if name.startswith('loop_')}
     assert not (loop_prefixed - EXISTING_V04_LOOP_PREFIXED)
-    assert sum(1 for name in DEFAULT_PRESETS if name.startswith('loop_')) <= 11
+    assert sum(1 for name in DEFAULT_PRESETS if name.startswith('loop_')) <= 16
 
     valid_tiers = {'flagship', 'reference', 'study', 'archive'}
     for name, cfg in PRESETS.items():
@@ -109,9 +109,10 @@ def test_v05_new_optimizers_steps_and_bool_validation():
         polar_express_msign,
     )
 
-    assert len(SUPPORTED_OPTIMIZERS) == 28
+    assert len(SUPPORTED_OPTIMIZERS) == 29
     new_opts = ('psgd_kron', 'shampoo_hybrid', 'polar_express_hybrid', 'newton_muon')
     assert set(new_opts) <= set(SUPPORTED_OPTIMIZERS)
+    assert 'muonh' in SUPPORTED_OPTIMIZERS
 
     p = torch.nn.Parameter(torch.randn(4, 4))
     with pytest.raises(ValueError):

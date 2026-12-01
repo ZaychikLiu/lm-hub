@@ -1,10 +1,10 @@
 ---
 title: LM Hub — 零委员会架构观测台
-description: 覆盖 244 预设、28 种优化器、42 项数值验证实验与 16 套硬件规格的等算力大模型架构观测台。
+description: 覆盖 258 预设、29 种优化器、16 个插件、42 项数值验证实验与 16 套硬件规格的等算力大模型架构观测台。
 template: splash
 hero:
   title: LM Hub — 零委员会架构观测台
-  tagline: 覆盖 244 预设与 28 种优化器的等算力大模型架构观测台、闭环 FakeTensor 算力/数值审计器、42 项确定性验证实验与开放 T2-50B / T3 扩展计划。
+  tagline: 覆盖 258 预设、29 种优化器与 16 个插件的等算力架构观测台、闭环 FakeTensor 算力/数值审计器、MDS-6 诊断、FairnessLedger、42 项验证实验与开放 T2-50B / T3 扩展计划。
   actions:
     - text: 打开在线观测台 ↗
       link: /lm-hub/
@@ -22,15 +22,15 @@ import { Card, CardGrid } from '@astrojs/starlight/components';
 
 <CardGrid>
   <Card title="闭环算力与数值一致性审计" icon="approve-check-circle">
-    覆盖 244 个预设与 28 种优化器：所有架构绑定单一不可变 SHA-256 `LMConfig`，通过 `FakeTensorMode` 零未知算子追踪，并强制通过 FP32 分块/递归等价性校验（`< 1e-4`）。
+    覆盖 258 个预设、16 个插件与 29 种优化器（含 `MuonH`）：所有架构绑定单一不可变 SHA-256 `LMConfig`，通过 `FakeTensorMode` 零未知算子追踪，并强制通过 FP32 分块/递归等价性校验（`< 1e-4`）。
   </Card>
-  <Card title="42 项机制验证实验室" icon="magnifier">
-    可复现的确定性 CPU 假设实验，覆盖预处理 GDN 特征稳定性、动量 DeltaNet/GKA 一致性、Polar Express 与 PSGD/Shampoo、文档边界隔离、KV 量化保真度与 completeP/后训练不变性。
+  <Card title="42 项验证实验室与 MDS-6" icon="magnifier">
+    可复现的确定性 CPU 假设实验与六维 `MDS-6` 诊断套件（`lmhub-diag-v1`），覆盖预处理 GDN 特征稳定性、Polar Express 与 PSGD/Shampoo、文档边界隔离、KV 量化保真度与 completeP 不变性。
   </Card>
-  <Card title="T0 微基准 → 开放 T2-50B 与 T3 扩展" icon="rocket">
-    严格区分确定性 T0 Micro-CPU 机理套件（`65` 个 IsoFLOP 候选）与开放认领的生产级 `T2-50B`（`configs/scaling/t2_50b.json`）及 `T3`（`configs/scaling/t3.json`）扩展矩阵。
+  <Card title="T0-v2 微基准 → 开放 T2-50B 与 T3 扩展" icon="rocket">
+    严格区分确定性 T0 / T0-v2 Micro-CPU 机理套件（由 `FairnessLedger` 把关的 `110` 个 IsoFLOP 候选）与开放认领的生产级 `T2-50B`（`configs/scaling/t2_50b.json`）及 `T3`（`configs/scaling/t3.json`）扩展矩阵。
   </Card>
   <Card title="Arena、RLVR 与签名研究 Gym" icon="setting">
-    配套 RLVR/PEFT/Eagle-3 工具链与受限研究沙箱，提供 SQLite 算力账本、AST 安全审查、HMAC-SHA256 证据回执及 L0–L3 人类参与度披露档案。
+    配套 RLVR/PEFT/Eagle-3 工具链与 8 工具 MCP/HTTP 受限沙箱，提供 SQLite 算力账本、AST 安全审查、HMAC-SHA256 证据回执及 L0–L3 人类参与度披露档案。
   </Card>
 </CardGrid>

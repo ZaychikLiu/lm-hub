@@ -8,8 +8,13 @@ import torch
 from torch import Tensor, nn
 import torch.nn.functional as F
 
-from lmhub.losses import compute_lm_loss
-from lmhub.models.macro.memory import PLEStemMemory
+from lmhub.losses import compute_lm_loss, output_z_loss
+from lmhub.models.macro.memory import (
+    EngramMemory,
+    OverEmbeddingMemory,
+    PLEStemMemory,
+    XGramMemory,
+)
 
 
 class PatchEmbedProjector(nn.Module):
@@ -88,47 +93,74 @@ class MultimodalLMWrapper(nn.Module):
         prefix_ids = torch.zeros((input_ids.shape[0], n_vis), dtype=input_ids.dtype, device=input_ids.device)
         full_ids = torch.cat((prefix_ids, input_ids), dim=1)
 
-        if getattr(self.model, "memory", None) is not None and not isinstance(self.model.memory, PLEStemMemory):
-            embedded = embedded + self.model.memory(full_ids, embedded)
-        v_aug = self.model.value_memory(full_ids) if getattr(self.model, "value_memory", None) is not None else None
+        memory_mod = getattr(self.model, "memory", None)
+        if memory_mod is not None and not isinstance(memory_mod, PLEStemMemory):
+            if isinstance(memory_mod, (EngramMemory, XGramMemory, OverEmbeddingMemory)):
+                # Token-ID n-gram memory applies only to text tokens; never look up dummy prefix token 0.
+                mem_text = memory_mod(input_ids, embedded[:, n_vis:, :])
+                embedded = torch.cat((embedded[:, :n_vis, :], embedded[:, n_vis:, :] + mem_text), dim=1)
+            else:
+                embedded = embedded + memory_mod(full_ids, embedded)
+        v_aug = None
+        if getattr(self.model, "value_memory", None) is not None:
+            v_aug = F.pad(self.model.value_memory(input_ids), (0, 0, n_vis, 0))
 
-        if getattr(self.model, "hnet_gate", None) is not None:
-            result = self.model._hnet_stack(embedded, full_ids, v_aug, exec_mode, collect_telemetry)
-            hidden = result["hidden"]
-        elif self.config.loop_mode == "deq":
-            def fixed_map(state: Tensor) -> Tensor:
-                nonlocal result
-                result = self.model._stack(
-                    embedded + state,
-                    full_ids,
-                    v_aug,
-                    exec_mode,
-                    collect_telemetry,
-                    single_pass=True,
-                )
-                return result["hidden"].tanh()
+        # Guard token-indexed stem/value embeddings inside backbone layers against dummy prefix IDs.
+        hooks = []
+        if n_vis > 0:
+            def _mask_visual_prefix(_module, _inp, output):
+                if isinstance(output, Tensor) and output.ndim >= 3 and output.shape[1] >= n_vis:
+                    return torch.cat((output.new_zeros(output.shape[0], n_vis, *output.shape[2:]), output[:, n_vis:]), dim=1)
+                return output
 
-            result = {}
-            hidden = self.model.loop.solve_fixed_point(fixed_map, torch.zeros_like(embedded))
-        elif self.config.loop_mode == "shift1_fbt":
-            feedback_inputs: list[Tensor] = []
-            outputs: list[Tensor] = []
-            top = torch.zeros_like(embedded[:, :1])
-            for t in range(full_ids.shape[1]):
-                feedback_inputs.append(embedded[:, t:t + 1] + self.model.loop.W_fb(top))
-                result = self.model._stack(
-                    torch.cat(feedback_inputs, dim=1),
-                    full_ids[:, :t + 1],
-                    v_aug[:, :t + 1] if v_aug is not None else None,
-                    exec_mode,
-                    collect_telemetry,
-                )
-                top = result["hidden"][:, -1:]
-                outputs.append(top)
-            hidden = torch.cat(outputs, dim=1)
-        else:
-            result = self.model._stack(embedded, full_ids, v_aug, exec_mode, collect_telemetry)
-            hidden = result["hidden"]
+            if isinstance(memory_mod, PLEStemMemory):
+                hooks.append(memory_mod.register_forward_hook(_mask_visual_prefix))
+            for block in getattr(self.model, "blocks", ()):
+                ve = getattr(getattr(block, "mixer", None), "value_embed", None)
+                if ve is not None:
+                    hooks.append(ve.register_forward_hook(_mask_visual_prefix))
+
+        try:
+            if getattr(self.model, "hnet_gate", None) is not None:
+                result = self.model._hnet_stack(embedded, full_ids, v_aug, exec_mode, collect_telemetry)
+                hidden = result["hidden"]
+            elif self.config.loop_mode == "deq":
+                def fixed_map(state: Tensor) -> Tensor:
+                    nonlocal result
+                    result = self.model._stack(
+                        embedded + state,
+                        full_ids,
+                        v_aug,
+                        exec_mode,
+                        collect_telemetry,
+                        single_pass=True,
+                    )
+                    return result["hidden"].tanh()
+
+                result = {}
+                hidden = self.model.loop.solve_fixed_point(fixed_map, torch.zeros_like(embedded))
+            elif self.config.loop_mode == "shift1_fbt":
+                feedback_inputs: list[Tensor] = []
+                outputs: list[Tensor] = []
+                top = torch.zeros_like(embedded[:, :1])
+                for t in range(full_ids.shape[1]):
+                    feedback_inputs.append(embedded[:, t:t + 1] + self.model.loop.W_fb(top))
+                    result = self.model._stack(
+                        torch.cat(feedback_inputs, dim=1),
+                        full_ids[:, :t + 1],
+                        v_aug[:, :t + 1] if v_aug is not None else None,
+                        exec_mode,
+                        collect_telemetry,
+                    )
+                    top = result["hidden"][:, -1:]
+                    outputs.append(top)
+                hidden = torch.cat(outputs, dim=1)
+            else:
+                result = self.model._stack(embedded, full_ids, v_aug, exec_mode, collect_telemetry)
+                hidden = result["hidden"]
+        finally:
+            for hook in hooks:
+                hook.remove()
 
         exit_logits = (
             [self.model._logits(h[:, n_vis:, :], input_ids) for h in result["exits"]]
@@ -180,18 +212,33 @@ class MultimodalLMWrapper(nn.Module):
                     reduction="sum",
                 )
                 ce_loss = losses / targets.ne(-100).sum().clamp_min(1)
-            mtp_heads = getattr(self.model, "mtp_heads", ())
-            for offset, head in enumerate(mtp_heads, 1):
-                if offset < text_hidden.shape[1]:
-                    future = targets[:, offset:]
-                    mtp_logits = head(self.model.final_norm(text_hidden[:, :-offset])).float()
-                    aux = aux + (self.config.mtp_loss_weight / len(mtp_heads)) * compute_lm_loss(
-                        mtp_logits.reshape(-1, self.config.vocab_size),
-                        future.reshape(-1),
-                        mode=self.config.lm_loss_mode,
-                        alpha=self.config.lm_loss_alpha,
-                        reduction="sum",
-                    ) / future.ne(-100).sum().clamp_min(1)
+            mtp_module = getattr(self.model, "mtp_module", None)
+            if mtp_module is not None:
+                mtp_losses = mtp_module(
+                    text_hidden,
+                    targets,
+                    self.model.token_embedding,
+                    self.model.final_norm,
+                    self.model.lm_head,
+                )
+                if mtp_losses:
+                    aux = aux + (self.config.mtp_loss_weight / len(mtp_losses)) * sum(mtp_losses)
+            else:
+                mtp_heads = getattr(self.model, "mtp_heads", ())
+                for offset, head in enumerate(mtp_heads, 1):
+                    if offset < text_hidden.shape[1]:
+                        future = targets[:, offset:]
+                        mtp_logits = head(self.model.final_norm(text_hidden[:, :-offset])).float()
+                        aux = aux + (self.config.mtp_loss_weight / len(mtp_heads)) * compute_lm_loss(
+                            mtp_logits.reshape(-1, self.config.vocab_size),
+                            future.reshape(-1),
+                            mode=self.config.lm_loss_mode,
+                            alpha=self.config.lm_loss_alpha,
+                            reduction="sum",
+                        ) / future.ne(-100).sum().clamp_min(1)
+            z_coef = float(getattr(self.config, "lm_z_loss_coef", 0.0))
+            if z_coef > 0:
+                aux = aux + z_coef * output_z_loss(logits, targets)
 
         return {
             "logits": logits,
