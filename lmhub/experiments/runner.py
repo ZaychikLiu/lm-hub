@@ -20,6 +20,7 @@ import math
 import multiprocessing
 import os
 from pathlib import Path
+import tempfile
 import time
 from typing import Any
 
@@ -110,12 +111,22 @@ def _cpu_run(seed=42):
 
 @contextmanager
 def _single_thread_pool_env():
-    """Ensure spawned child workers inherit single-thread BLAS/OpenMP settings."""
+    """Ensure spawned child workers inherit single-thread BLAS/OpenMP and short AF_UNIX TMPDIR."""
     keys = ("OMP_NUM_THREADS", "VECLIB_MAXIMUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")
     prev = {k: os.environ.get(k) for k in keys}
+    prev_tmpdir = os.environ.get("TMPDIR")
+    prev_tempdir = tempfile.tempdir
     try:
         for k in keys:
             os.environ[k] = "1"
+        if (
+            os.name == "posix"
+            and len(tempfile.gettempdir().encode("utf-8")) > 64
+            and os.path.isdir("/tmp")
+            and os.access("/tmp", os.W_OK | os.X_OK)
+        ):
+            os.environ["TMPDIR"] = "/tmp"
+            tempfile.tempdir = None
         yield
     finally:
         for k, val in prev.items():
@@ -123,6 +134,11 @@ def _single_thread_pool_env():
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = val
+        if prev_tmpdir is None:
+            os.environ.pop("TMPDIR", None)
+        else:
+            os.environ["TMPDIR"] = prev_tmpdir
+        tempfile.tempdir = prev_tempdir
 
 
 def _json_value(value):

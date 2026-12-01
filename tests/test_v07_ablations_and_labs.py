@@ -181,3 +181,24 @@ def test_v07_wave2_owned_files_have_zero_forbidden_terms():
         assert rel not in SANITIZER_ALLOWLIST
         findings = scan_text((ROOT / rel).read_text(encoding="utf-8"))
         assert findings == [], (rel, findings)
+
+
+def test_single_thread_pool_env_guards_long_af_unix_tmpdir(tmp_path, monkeypatch):
+    import os
+    import tempfile
+
+    from lmhub.experiments.runner import _single_thread_pool_env
+
+    nested = tmp_path / ("a" * 30) / ("b" * 30) / ("c" * 30)
+    nested.mkdir(parents=True)
+    assert len(str(nested).encode("utf-8")) > 80
+
+    monkeypatch.setenv("TMPDIR", str(nested))
+    monkeypatch.setattr(tempfile, "tempdir", None)
+    assert tempfile.gettempdir() == str(nested)
+
+    with _single_thread_pool_env():
+        if os.name == "posix":
+            assert len(tempfile.gettempdir().encode("utf-8")) <= 64
+
+    assert os.environ.get("TMPDIR") == str(nested)
