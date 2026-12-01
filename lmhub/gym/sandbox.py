@@ -56,16 +56,21 @@ class ExecutionSandbox:
     """
 
     def __init__(self, mode: str = "none", *, memory_bytes: int = 2_147_483_648,
-                 file_bytes: int = 16_777_216, max_open_files: int = 64):
-        if mode not in {"none", "subprocess_rlimit", "bwrap"}:
+                 file_bytes: int = 16_777_216, max_open_files: int = 64,
+                 docker_image: str = "lmhub-gym-worker:local", docker_cpus: float = 1.0):
+        if mode not in {"none", "subprocess_rlimit", "bwrap", "docker"}:
             raise ValueError("unsupported sandbox mode")
         for value in (memory_bytes, file_bytes, max_open_files):
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 raise ValueError("resource limits must be positive integers")
+        if isinstance(docker_cpus, bool) or not isinstance(docker_cpus, (int, float)) or not math.isfinite(docker_cpus) or docker_cpus <= 0:
+            raise ValueError("docker_cpus must be positive finite")
         self.mode = mode
         self.memory_bytes = memory_bytes
         self.file_bytes = file_bytes
         self.max_open_files = max_open_files
+        self.docker_image = docker_image
+        self.docker_cpus = float(docker_cpus)
 
     @staticmethod
     def _timeout(timeout_s: float) -> float:
@@ -76,7 +81,8 @@ class ExecutionSandbox:
         return float(timeout_s)
 
     def build_spec(self, cmd: Sequence[str], timeout_s: float = 30,
-                   workdir: str | None = None, *, environment=None, readonly_paths=()) -> dict:
+                   workdir: str | None = None, *, environment=None, readonly_paths=(),
+                   allow_missing_binary: bool = False) -> dict:
         """Build an internal launch spec; it contains operator-local paths."""
         timeout_s = self._timeout(timeout_s)
         if isinstance(cmd, (str, bytes)) or not isinstance(cmd, Sequence) or not cmd:
@@ -93,6 +99,39 @@ class ExecutionSandbox:
                 raise ValueError("unsupported worker environment")
             env.update(environment)
         cwd = workdir or tempfile.gettempdir()
+        if self.mode == "docker":
+            from .isolation import build_docker_command
+
+            docker_bin = shutil.which("docker")
+            if docker_bin is None:
+                if not allow_missing_binary:
+                    raise RuntimeError("sandbox_unavailable")
+                docker_bin = "docker"
+            command = build_docker_command(
+                command,
+                image=self.docker_image,
+                workdir=cwd,
+                readonly_paths=readonly_paths,
+                memory_bytes=self.memory_bytes,
+                cpus=self.docker_cpus,
+                extra_env=environment or None,
+                docker_bin=docker_bin,
+            )
+            command = [
+                sys.executable,
+                "-I",
+                "-c",
+                "import os,sys;os.setsid();os.chdir(sys.argv[1]);os.execvpe(sys.argv[2],sys.argv[2:],os.environ)",
+                cwd,
+                *command,
+            ]
+            return {
+                "command": command,
+                "env": env,
+                "cwd": cwd,
+                "timeout_s": timeout_s,
+                "mode": self.mode,
+            }
         if self.mode != "none":
             import json
             limits = {"RLIMIT_CPU": max(1, math.ceil(timeout_s)),
@@ -165,7 +204,7 @@ class ExecutionSandbox:
                         "returncode": code}
         except (OSError, RuntimeError, ValueError, OverflowError):
             return {"ok": False, "status": "failed", "returncode": None,
-                    "error": "sandbox_unavailable" if self.mode == "bwrap"
+                    "error": "sandbox_unavailable" if self.mode in {"bwrap", "docker"}
                     else "launch_failed"}
 
     @staticmethod

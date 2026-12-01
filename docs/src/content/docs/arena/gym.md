@@ -22,4 +22,17 @@ description: MCP/HTTP experimentation server, isolated plugin validation, SQLite
 python3 -m lmhub gym-demo
 ```
 
+## Container Isolation & Kernel Capabilities
+
+`lmhub/gym/isolation.py` exposes `probe_isolation_capabilities()`, `build_docker_command()`, and `validate_gpu_resources()` without silent fallback across isolation tiers:
+
+- `subprocess_rlimit`: cross-platform process/FD/CPU limits (`RLIMIT_AS` on Linux) for trusted local experiments.
+- `bwrap`: Linux Bubblewrap unprivileged namespaces with read-only system/runtime binds.
+- `docker`: hardened non-root container invocation (`--network=none`, `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--user 65532:65532`) built from `lmhub/gym/Dockerfile`, plus sample configs in `lmhub/gym/examples/agent_session.toml` and `lmhub/gym/examples/resources.gpu.json`.
+
+```bash
+docker build -f lmhub/gym/Dockerfile --target worker -t lmhub-gym-worker:local .
+docker build -f lmhub/gym/Dockerfile --target verifier -t lmhub-gym-verifier:local .
+```
+
 Gym trials are bounded local validation runs. A signed receipt authenticates the recorded evidence; it does not establish T3 completion or measured accelerator performance.

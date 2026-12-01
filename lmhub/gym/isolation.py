@@ -1,0 +1,220 @@
+"""Host capability probing, hardened Docker argv construction, and GPU resource specs."""
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+import ctypes
+import math
+from pathlib import Path
+import re
+import shutil
+import sys
+from typing import Any
+
+_IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]{0,255}$")
+_LANDLOCK_CREATE_RULESET_VERSION = 1 << 0
+_LANDLOCK_SYSNO = {
+    "x86_64": 444,
+    "aarch64": 444,
+    "arm64": 444,
+}
+
+
+def _probe_linux_landlock() -> tuple[bool, int | None]:
+    if sys.platform != "linux":
+        return False, None
+    lsm_path = Path("/sys/kernel/security/lsm")
+    if lsm_path.is_file():
+        try:
+            active_lsm = lsm_path.read_text(encoding="utf-8", errors="ignore")
+            if "landlock" not in {part.strip() for part in active_lsm.split(",") if part.strip()}:
+                return False, None
+        except OSError:
+            pass
+    try:
+        import os
+
+        sysno = _LANDLOCK_SYSNO.get(os.uname().machine.lower(), 444)
+        libc = ctypes.CDLL(None, use_errno=True)
+        abi = int(libc.syscall(sysno, None, 0, _LANDLOCK_CREATE_RULESET_VERSION))
+        if abi >= 1:
+            return True, abi
+    except Exception:
+        pass
+    return False, None
+
+
+def probe_isolation_capabilities() -> dict[str, Any]:
+    """Inspect available OS isolation backends without falling back silently."""
+    bwrap_bin = shutil.which("bwrap")
+    docker_bin = shutil.which("docker")
+    bwrap_available = sys.platform == "linux" and bwrap_bin is not None
+    docker_available = docker_bin is not None
+    landlock_supported, landlock_abi = _probe_linux_landlock()
+    if docker_available:
+        recommended = "docker"
+    elif bwrap_available:
+        recommended = "bwrap"
+    else:
+        recommended = "subprocess_rlimit"
+    return {
+        "schema": "lmhub-gym-isolation-v1",
+        "platform": sys.platform,
+        "bwrap_available": bwrap_available,
+        "docker_available": docker_available,
+        "landlock_supported": landlock_supported,
+        "landlock_abi": landlock_abi,
+        "recommended_mode": recommended,
+    }
+
+
+def _validate_mount_source(path: str | Path, *, label: str) -> str:
+    raw = str(path)
+    if not raw or "\x00" in raw or ":" in raw:
+        raise ValueError(f"{label} must be a valid host path without ':' or NUL")
+    resolved = str(Path(raw).resolve())
+    if resolved == "/":
+        raise ValueError("sandbox cannot expose host root")
+    return resolved
+
+
+def build_docker_command(
+    cmd: Sequence[str],
+    *,
+    image: str,
+    workdir: str | Path,
+    readonly_paths: Sequence[str | Path] = (),
+    memory_bytes: int = 2_147_483_648,
+    cpus: float = 1.0,
+    pids_limit: int = 128,
+    network_disabled: bool = True,
+    read_only_rootfs: bool = True,
+    extra_env: Mapping[str, str] | None = None,
+    docker_bin: str = "docker",
+) -> list[str]:
+    """Build a hardened, non-root Docker invocation for isolated worker execution."""
+    if isinstance(cmd, (str, bytes)) or not isinstance(cmd, Sequence) or not cmd:
+        raise ValueError("command must be a nonempty argv sequence")
+    if any(not isinstance(arg, str) or "\x00" in arg for arg in cmd):
+        raise ValueError("command arguments must be strings without NUL")
+    if not isinstance(image, str) or not _IMAGE_RE.fullmatch(image):
+        raise ValueError("invalid container image reference")
+    if not isinstance(docker_bin, str) or not docker_bin or "\x00" in docker_bin:
+        raise ValueError("docker_bin must be a nonempty path or binary name")
+    if isinstance(memory_bytes, bool) or not isinstance(memory_bytes, int) or memory_bytes <= 0:
+        raise ValueError("memory_bytes must be a positive integer")
+    if isinstance(pids_limit, bool) or not isinstance(pids_limit, int) or pids_limit < 8:
+        raise ValueError("pids_limit must be an integer >= 8")
+    if isinstance(cpus, bool) or not isinstance(cpus, (int, float)) or not math.isfinite(cpus) or cpus <= 0:
+        raise ValueError("cpus must be a positive finite number")
+
+    host_workdir = _validate_mount_source(workdir, label="workdir")
+    argv: list[str] = [
+        docker_bin,
+        "run",
+        "--rm",
+        "--init",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges:true",
+        f"--pids-limit={pids_limit}",
+        f"--memory={memory_bytes}",
+        f"--cpus={float(cpus):g}",
+        "--user",
+        "65532:65532",
+        "--tmpfs",
+        "/tmp:rw,noexec,nosuid,size=256m",
+    ]
+    if network_disabled:
+        argv.append("--network=none")
+    if read_only_rootfs:
+        argv.append("--read-only")
+
+    env: dict[str, str] = {
+        "HOME": "/tmp",
+        "TMPDIR": "/tmp",
+        "LANG": "C",
+        "LC_ALL": "C",
+        "PYTHONHASHSEED": "0",
+        "PYTHONNOUSERSITE": "1",
+        "OMP_NUM_THREADS": "1",
+        "MKL_NUM_THREADS": "1",
+        "OPENBLAS_NUM_THREADS": "1",
+    }
+    if extra_env is not None:
+        for k, v in extra_env.items():
+            if not isinstance(k, str) or not isinstance(v, str) or "\x00" in k or "\x00" in v or "=" in k:
+                raise ValueError("invalid container environment override")
+            env[k] = v
+    for k, v in sorted(env.items()):
+        argv.extend(["-e", f"{k}={v}"])
+
+    seen_ro: set[str] = set()
+    for ro in readonly_paths:
+        src = _validate_mount_source(ro, label="readonly_path")
+        if src in seen_ro:
+            continue
+        seen_ro.add(src)
+        if Path(src).exists():
+            argv.extend(["-v", f"{src}:{src}:ro"])
+
+    argv.extend(["-v", f"{host_workdir}:/workspace:rw", "-w", "/workspace", image, *cmd])
+    return argv
+
+
+def validate_gpu_resources(spec: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate and summarize a GPU worker resource placement manifest."""
+    if not isinstance(spec, Mapping):
+        raise ValueError("GPU resource manifest must be a mapping")
+    if spec.get("schema") != "lmhub-gym-gpu-resources-v1":
+        raise ValueError("GPU resource manifest requires schema 'lmhub-gym-gpu-resources-v1'")
+    devices = spec.get("devices")
+    if not isinstance(devices, list) or not devices:
+        raise ValueError("GPU resource manifest requires a nonempty devices list")
+    exclusive = spec.get("exclusive_workers", True)
+    if not isinstance(exclusive, bool):
+        raise ValueError("exclusive_workers must be a boolean")
+
+    seen_indices: set[int] = set()
+    normalized: list[dict[str, Any]] = []
+    total_vram = 0.0
+    max_workers_sum = 0
+    for item in devices:
+        if not isinstance(item, Mapping):
+            raise ValueError("Each device entry must be an object")
+        idx = item.get("index")
+        if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0:
+            raise ValueError("Device index must be a nonnegative integer")
+        if idx in seen_indices:
+            raise ValueError(f"Duplicate GPU device index: {idx}")
+        seen_indices.add(idx)
+
+        vram = item.get("vram_gib")
+        if isinstance(vram, bool) or not isinstance(vram, (int, float)) or not math.isfinite(vram) or vram <= 0:
+            raise ValueError(f"Device {idx} requires positive finite vram_gib")
+        max_w = item.get("max_workers", 1)
+        if isinstance(max_w, bool) or not isinstance(max_w, int) or max_w < 1:
+            raise ValueError(f"Device {idx} requires integer max_workers >= 1")
+        if exclusive and max_w != 1:
+            raise ValueError(f"Device {idx} has max_workers={max_w}, incompatible with exclusive_workers=True")
+        mig = item.get("mig_profile")
+        if mig is not None and (not isinstance(mig, str) or not mig.strip()):
+            raise ValueError(f"Device {idx} mig_profile must be a nonempty string when set")
+
+        entry = {
+            "index": idx,
+            "vram_gib": float(vram),
+            "max_workers": max_w,
+            "mig_profile": mig.strip() if isinstance(mig, str) else None,
+        }
+        normalized.append(entry)
+        total_vram += float(vram)
+        max_workers_sum += max_w
+
+    normalized.sort(key=lambda d: d["index"])
+    return {
+        "schema": "lmhub-gym-gpu-resources-v1",
+        "exclusive_workers": exclusive,
+        "total_gpus": len(normalized),
+        "total_vram_gib": round(total_vram, 2),
+        "max_concurrent_workers": max_workers_sum,
+        "devices": normalized,
+    }

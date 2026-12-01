@@ -55,6 +55,8 @@ bash launch/watchdog.sh --preset dense_gqa --output runs/restartable
 python3 -m lmhub roofline --hw h100_sxm --arch mla --seq-len 32768
 python3 -m lmhub parallelism --n-gpus 64 --params-total 671 --params-active 37 --ep 8
 python3 -m lmhub mup-check --preset dense_gqa
+python3 -m lmhub check-speedups --preset dense_gqa --mode exact
+python3 -m lmhub megatron-export --preset t3_moe_relu2 --tp 2 --ep 8
 python3 -m lmhub dlm-demo --fast
 python3 -m lmhub rl-demo --algorithm grpo
 python3 -m lmhub gym-demo

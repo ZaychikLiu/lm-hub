@@ -1839,3 +1839,246 @@ button:focus-visible, a:focus-visible, select:focus-visible, input:focus-visible
 .compare-legend, .compare-pin-list { display: flex; flex-wrap: wrap; gap: 10px; margin-block: 10px; }
 .compare-legend span { overflow-wrap: anywhere; }
 :root { --emerald: var(--sage); }
+
+/* ---------- Rank Trajectory Hover & CORE-22 Breakdown Panel ---------- */
+.rank-hover-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  padding: 6px 12px;
+  margin-bottom: 8px;
+  border-radius: 10px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--line);
+  font-size: 12px;
+  color: var(--ink-strong);
+}
+
+.core-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.core-panel-sub {
+  margin: 5px 0 0;
+  font-size: 13px;
+  color: var(--muted);
+  max-width: 78ch;
+}
+
+.core-panel-body {
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+  display: grid;
+  gap: 12px;
+}
+
+.core-toolbar,
+.core-filters {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+}
+
+.core-import-box {
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface-subtle);
+}
+
+.core-smoke-banner {
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  border-radius: 10px;
+  background: var(--amber-soft);
+  color: var(--ink-strong);
+  font-size: 12.5px;
+  border: 1px solid var(--line);
+}
+
+.core-spec-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.core-spec-card {
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface-subtle);
+}
+
+.core-pair-head {
+  display: grid;
+  grid-template-columns: 185px minmax(140px, 1fr) 74px;
+  gap: 12px;
+  padding: 6px 10px;
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  text-transform: uppercase;
+  border-bottom: 1px solid var(--line);
+}
+
+.core-pair-head span:last-child {
+  text-align: right;
+}
+
+.core-pair-list {
+  display: grid;
+}
+
+.core-pair-row-wrap {
+  border-bottom: 1px solid var(--line);
+}
+
+.core-pair-row {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 185px minmax(140px, 1fr) 74px;
+  gap: 12px;
+  align-items: center;
+  padding: 8px 10px;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.core-pair-row:hover {
+  background: var(--surface-subtle);
+}
+
+.core-pair-label {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.core-pair-label strong {
+  font-size: 13px;
+  color: var(--ink-strong);
+}
+
+.core-pair-label small {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.core-rail {
+  position: relative;
+  height: 18px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  display: block;
+}
+
+.core-zero-tick {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  width: 1px;
+  background: var(--line-strong, var(--line));
+}
+
+.core-connector {
+  position: absolute;
+  top: 7px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--purple-soft);
+}
+
+.core-dot {
+  position: absolute;
+  top: 4px;
+  width: 10px;
+  height: 10px;
+  margin-left: -5px;
+  border-radius: 50%;
+}
+
+.core-dot.ref,
+.core-dot-swatch.ref {
+  background: var(--muted);
+}
+
+.core-dot.cand,
+.core-dot-swatch.cand {
+  background: var(--purple);
+}
+
+.core-delta {
+  text-align: right;
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.core-delta.pos {
+  color: var(--sage);
+}
+
+.core-delta.neg {
+  color: var(--rose);
+}
+
+.core-task-detail {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  padding: 6px 12px 10px;
+  font-size: 11.5px;
+  color: var(--muted);
+  background: var(--surface-subtle);
+}
+
+.core-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  margin-top: 10px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.core-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.core-dot-swatch {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+}
+
+@media (max-width: 960px) {
+  .core-spec-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 680px) {
+  .core-spec-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .core-pair-head,
+  .core-pair-row {
+    grid-template-columns: 128px minmax(80px, 1fr) 56px;
+    gap: 8px;
+  }
+}

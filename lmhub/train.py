@@ -43,6 +43,7 @@ def add_train_arguments(parser):
     parser.add_argument('--lr-schedule', choices=('cosine', 'wsd', 'wsd_cosine', 'wsd_linear', 'wsd_1sqrt', 'constant'), default='cosine')
     parser.add_argument('--optimizer', choices=SUPPORTED_OPTIMIZERS, default='adamw')
     parser.add_argument('--pack-mode', choices=('concat', 'varlen'), default='concat')
+    parser.add_argument('--speedups', choices=('none', 'exact', 'fast'), default='none')
     parser.add_argument('--bf16', action='store_true')
 
 
@@ -403,6 +404,8 @@ def _train(args):
     from lmhub.runtime.tracking import MetricsLogger, atomic_json, write_provenance, write_run_status
     from lmhub.data.eval import evaluate_bpb_and_cdf
 
+    from lmhub.backends.speedups import AsyncBatchPrefetcher, apply_speedups, parse_speedup_mode
+
     optimizer_name = getattr(args, 'optimizer', 'adamw')
     decay_steps = getattr(args, 'decay_steps', None)
     min_lr_ratio = getattr(args, 'min_lr_ratio', None)
@@ -417,6 +420,8 @@ def _train(args):
     init_from = getattr(args, 'init_from', None)
     rope_base = getattr(args, 'rope_base', None)
     yarn_scale = getattr(args, 'yarn_scale', None)
+    speedups_mode = getattr(args, 'speedups', 'none')
+    speedup_spec = parse_speedup_mode(speedups_mode, formal=(args.mode == 'formal'))
 
     for field in ('steps', 'batch_size', 'grad_accum', 'eval_every', 'save_every'):
         if getattr(args, field) < 1:
@@ -532,6 +537,8 @@ def _train(args):
         protocol['data_mix'] = Path(data_mix).name
     if parent_sha256 is not None:
         protocol['parent_checkpoint_sha256'] = parent_sha256
+    if speedups_mode != 'none':
+        protocol['speedups'] = speedups_mode
     protocol.update(world_size=world, model_hash=config.fingerprint)
     protocol_hash = hashlib.sha256(json.dumps(protocol, sort_keys=True).encode()).hexdigest()
     compatibility = dict(model_hash=config.fingerprint, protocol_hash=protocol_hash, mode=args.mode)
@@ -544,6 +551,7 @@ def _train(args):
         parity = check_chunk_vs_recurrent_parity(model, ids)
         if not parity['finite'] or parity['max_abs_diff'] >= 1e-4:
             raise ValueError('Chunk/recurrent preflight failed')
+    model, speedup_report = apply_speedups(model, speedups_mode, device=device, formal=(args.mode == 'formal'))
     if tpu:
         from lmhub.backends.tpu_xla import shard_tensor
         for parameter in model.parameters():
@@ -555,12 +563,14 @@ def _train(args):
                             precision='bf16' if args.bf16 else 'fp32'))
     elif distributed:
         model = torch.nn.parallel.DistributedDataParallel(model, device_ids=[local] if device.type == 'cuda' else None)
-    base = model.module if hasattr(model, 'module') else model
+    unwrapped = model.module if hasattr(model, 'module') else model
+    base = getattr(unwrapped, '_orig_mod', unwrapped)
     opt_kwargs = {'tau': qk_clip_tau} if optimizer_name == 'muon_clip' and qk_clip_tau > 0 else {}
     optimizer = build_optimizer(base, name=optimizer_name, lr=args.lr, weight_decay=args.weight_decay, **opt_kwargs)
     checkpoint_model = _CheckpointState(base, fsdp=backend == 'fsdp2')
     checkpoint_optimizer = _CheckpointState(base, optimizer, fsdp=backend == 'fsdp2')
     stream = TrainingStream(config, args, rank, world)
+    prefetcher = AsyncBatchPrefetcher(stream, depth=2, pin_memory=speedup_spec['pin_memory']) if speedup_spec['prefetch_data'] else None
     # Each rank owns its RNG and data cursor, including sharded optimizer state.
     rank_output = output / f'rank-{rank}' if world > 1 else output
     checkpoint = resolve_checkpoint(rank_output, args.resume)
@@ -592,6 +602,8 @@ def _train(args):
         metadata['parent_checkpoint_sha256'] = parent_sha256
     if transfer_info is not None:
         metadata['transfer'] = transfer_info
+    if speedups_mode != 'none':
+        metadata['speedups'] = speedup_report
     write_provenance(rank_output, metadata)
     validation = _validation_batches(config, args)
     monitor = InternalHealthMonitor() if telemetry_every > 0 else None
@@ -634,8 +646,10 @@ def _train(args):
             last_outputs = None
             step_max_logits: dict[int, float] = {}
 
+            non_blocking = device.type == 'cuda' and speedup_spec['pin_memory']
             if pack_mode == 'varlen':
-                microbatches = [stream.batch() for _ in range(args.grad_accum)]
+                microbatches = (prefetcher.prefetch_step(args.grad_accum) if prefetcher is not None
+                                else [stream.batch() for _ in range(args.grad_accum)])
                 valid_counts = [int(mb[1].ne(-100).sum().item()) for mb in microbatches]
                 total_valid = max(1, sum(valid_counts))
                 micro_losses, micro_ces, micro_auxs = [], [], []
@@ -644,7 +658,9 @@ def _train(args):
                         x, y = shard_tensor(x, tpu, is_batch=True), shard_tensor(y, tpu, is_batch=True)
                         cu_seqlens = cu_seqlens.to(device)
                     else:
-                        x, y, cu_seqlens = x.to(device), y.to(device), cu_seqlens.to(device)
+                        x = x.to(device, non_blocking=non_blocking)
+                        y = y.to(device, non_blocking=non_blocking)
+                        cu_seqlens = cu_seqlens.to(device, non_blocking=non_blocking)
                     sync = model.no_sync() if distributed and backend == 'ddp' and micro + 1 < args.grad_accum else nullcontext()
                     if backend == 'fsdp2':
                         model.set_requires_gradient_sync(micro + 1 == args.grad_accum)
@@ -669,12 +685,14 @@ def _train(args):
                 ce_value = float(accumulate_varlen_token_loss(micro_ces, valid_counts))
                 aux_value = float(accumulate_varlen_token_loss(micro_auxs, valid_counts))
             else:
-                for micro in range(args.grad_accum):
-                    x, y = stream.batch()
+                microbatches = (prefetcher.prefetch_step(args.grad_accum) if prefetcher is not None
+                                else [stream.batch() for _ in range(args.grad_accum)])
+                for micro, (x, y) in enumerate(microbatches):
                     if tpu:
                         x, y = shard_tensor(x, tpu, is_batch=True), shard_tensor(y, tpu, is_batch=True)
                     else:
-                        x, y = x.to(device), y.to(device)
+                        x = x.to(device, non_blocking=non_blocking)
+                        y = y.to(device, non_blocking=non_blocking)
                     sync = model.no_sync() if distributed and backend == 'ddp' and micro + 1 < args.grad_accum else nullcontext()
                     if backend == 'fsdp2':
                         model.set_requires_gradient_sync(micro + 1 == args.grad_accum)

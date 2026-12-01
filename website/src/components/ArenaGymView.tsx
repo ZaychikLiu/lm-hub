@@ -77,6 +77,13 @@ const LEVELS = [
   ['L3', 'Direct implementation', '人工直接编写代码，或历史工作未能完整记录过程'],
 ] as const;
 
+const ISOLATION_TIERS = [
+  ['subprocess_rlimit', 'Cross-platform limits', '跨平台资源限额', 'CPU, FSIZE, NOFILE & RLIMIT_AS (Linux) bounds for trusted local code.'],
+  ['bwrap', 'Linux namespace', 'Linux 命名空间隔离', 'Unprivileged Bubblewrap read-only runtime binds + private workspace.'],
+  ['Landlock ABI', 'Kernel probe', 'Linux 内核探针', 'Runtime capability check in lmhub/gym/isolation.py without silent fallback.'],
+  ['Docker', 'Non-root container', '非 root 容器沙箱', 'Hardened UID 65532, --network=none, --read-only & lmhub/gym/Dockerfile.'],
+] as const;
+
 export const ArenaGymView: React.FC<ArenaGymViewProps> = ({
   cards,
   verticalTracks,
@@ -258,6 +265,18 @@ export const ArenaGymView: React.FC<ArenaGymViewProps> = ({
             <div style={{ width: '100%', height: 8, borderRadius: 999, background: 'var(--surface-subtle)', overflow: 'hidden' }}>
               <div style={{ width: `${Math.max(3, usedPct)}%`, height: '100%', background: 'var(--sage)' }} />
             </div>
+          </div>
+
+          <div className="two-col" style={{ marginTop: 14, gap: 8 }}>
+            {ISOLATION_TIERS.map(([tier, enTitle, zhTitle, desc]) => (
+              <div key={tier} className="kv-item" style={{ padding: '8px 10px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                  <span className="mono" style={{ fontSize: 12, fontWeight: 700, color: 'var(--purple)' }}>{tier}</span>
+                  <span style={{ fontSize: 11, color: 'var(--muted)' }}>{lang === 'zh' ? zhTitle : enTitle}</span>
+                </div>
+                <div style={{ fontSize: 11.5, color: 'var(--ink-soft)', marginTop: 3 }}>{desc}</div>
+              </div>
+            ))}
           </div>
         </div>
       </div>

@@ -12,6 +12,7 @@ import {
   metricValueAtStep,
   rankWithTies,
 } from '../lib/math';
+import { CoreBreakdownPanel } from './CoreBreakdownPanel';
 
 interface LeaderboardViewProps {
   runs: IsoFlopRow[];
@@ -41,6 +42,7 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
 }) => {
   const [metric, setMetric] = useState<RankMetric>('val_bpb');
   const [replayMode, setReplayMode] = useState<'final' | 'replay'>('final');
+  const [raceTopN, setRaceTopN] = useState<8 | 12>(8);
   const [hoveredLine, setHoveredLine] = useState<string | null>(null);
   const [sortKey, setSortKey] = useState<SortKey>('rank');
   const [sortAsc, setSortAsc] = useState(true);
@@ -124,7 +126,7 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
   }, [sortedTableRows, replayMode]);
 
   const top3 = ranked.slice(0, 3);
-  const topLines = ranked.slice(0, 8);
+  const topLines = ranked.slice(0, raceTopN);
 
   const raceData = useMemo(() => {
     return topLines.map((item, lineIdx) => {
@@ -132,17 +134,20 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
         const atStep = rankWithTies(pool, metric, st);
         return atStep.find((x) => x.run.preset === item.run.preset)?.rank ?? 1;
       });
+      const startRank = ranks[0] ?? 1;
+      const curRank = ranks[effectiveIdx] ?? startRank;
+      const rankDelta = startRank - curRank; // >0 means climbed places
       const fam = presets.get(item.run.preset)?.family ?? 'others';
       const color = shadeHex(toneForFamily(fam, theme).ink, lineIdx, topLines.length);
-      return { row: item.run, ranks, color };
+      return { row: item.run, ranks, startRank, curRank, rankDelta, color };
     });
-  }, [topLines, steps, pool, metric, presets, theme]);
+  }, [topLines, steps, pool, metric, presets, theme, effectiveIdx]);
 
   const w = Math.max(320, chartWidth);
   const narrow = w < 540;
-  const maxRank = Math.max(4, ...raceData.flatMap((d) => d.ranks), Math.min(pool.length || 8, 8));
+  const maxRank = Math.max(4, ...raceData.flatMap((d) => d.ranks), Math.min(pool.length || raceTopN, raceTopN));
   const h = Math.max(230, 56 + maxRank * (narrow ? 19 : 22));
-  const pad = { l: 38, r: narrow ? 96 : 158, t: 24, b: 34 };
+  const pad = { l: 38, r: narrow ? 116 : 196, t: 24, b: 34 };
   const mapX = (i: number) => pad.l + (i / Math.max(1, steps.length - 1)) * (w - pad.l - pad.r);
   const mapY = (rk: number) =>
     pad.t + ((Math.min(rk, maxRank) - 1) / Math.max(1, maxRank - 1)) * (h - pad.t - pad.b);
@@ -311,10 +316,39 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
               <strong style={{ fontSize: 14.5, color: 'var(--ink-strong)' }}>
                 {t(lang, 'rankRaceTitle')} (Top {topLines.length})
               </strong>
-              <span className="mono" style={{ fontSize: 12.5, color: 'var(--muted)' }}>
-                {t(lang, 'stepLabel')} {activeStep}
-              </span>
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
+                <div className="seg-group" role="group" aria-label="Trajectory lines count">
+                  {([8, 12] as const).map((n) => (
+                    <button
+                      key={n}
+                      type="button"
+                      className={`seg-btn ${raceTopN === n ? 'active' : ''}`}
+                      style={{ padding: '3px 9px', fontSize: 11.5 }}
+                      onClick={() => setRaceTopN(n)}
+                    >
+                      Top {n}
+                    </button>
+                  ))}
+                </div>
+                <span className="mono" style={{ fontSize: 12.5, color: 'var(--muted)' }}>
+                  {t(lang, 'stepLabel')} {activeStep}
+                </span>
+              </div>
             </div>
+
+            {hoveredLine && (() => {
+              const info = raceData.find((d) => d.row.preset === hoveredLine);
+              if (!info) return null;
+              const score = metricValueAtStep(info.row, metric, activeStep);
+              const deltaTxt = info.rankDelta > 0 ? `↑+${info.rankDelta}` : info.rankDelta < 0 ? `↓${info.rankDelta}` : '—';
+              return (
+                <div className="rank-hover-strip mono">
+                  <strong>{presets.get(info.row.preset)?.title ?? info.row.preset}</strong>
+                  <span>#{info.startRank} → #{info.curRank} ({deltaTxt})</span>
+                  <span>{metric}: {formatScore(score)}</span>
+                </div>
+              );
+            })()}
 
             <svg
               viewBox={`0 0 ${w} ${h}`}
@@ -354,13 +388,14 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
                 strokeDasharray="4 3"
               />
 
-              {raceData.map(({ row, ranks, color }) => {
+              {raceData.map(({ row, ranks, rankDelta, color }) => {
                 const shownRanks = ranks.slice(0, effectiveIdx + 1);
                 const d = shownRanks
                   .map((rk, i) => `${i === 0 ? 'M' : 'L'} ${mapX(i).toFixed(1)} ${mapY(rk).toFixed(1)}`)
                   .join(' ');
                 const labelY = rightLabelY.get(row.preset) ?? mapY(ranks[effectiveIdx] ?? 1) + 4;
                 const dim = hoveredLine !== null && hoveredLine !== row.preset;
+                const deltaTag = rankDelta > 0 ? ` ↑+${rankDelta}` : rankDelta < 0 ? ` ↓${rankDelta}` : '';
                 return (
                   <g
                     key={row.preset}
@@ -380,7 +415,7 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
                     <path d={d} fill="none" stroke={color} strokeWidth={hoveredLine === row.preset ? 3 : 2.1} />
                     <circle cx={mapX(effectiveIdx)} cy={mapY(ranks[effectiveIdx] ?? 1)} r={4.3} fill={color} />
                     <text x={w - pad.r + 8} y={labelY} fontSize={narrow ? 10.5 : 12} fontWeight={600} fill={color}>
-                      #{ranks[effectiveIdx]} {row.preset}
+                      #{ranks[effectiveIdx]} {row.preset}{deltaTag}
                     </text>
                   </g>
                 );
@@ -543,6 +578,13 @@ export const LeaderboardView: React.FC<LeaderboardViewProps> = ({
               </tbody>
             </table>
           </div>
+
+          <CoreBreakdownPanel
+            runs={pool}
+            presets={presets}
+            lang={lang}
+            theme={theme}
+          />
         </>
       )}
     </section>

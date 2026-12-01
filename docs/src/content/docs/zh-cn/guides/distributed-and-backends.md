@@ -24,3 +24,9 @@ description: 使用 site.local.json 配置目录，并在 CPU、DDP、FSDP2 与 
 
 - **`lmhub/backends/kernels.py`**：`detect_kernel_capabilities()`、`dispatch_attention`（支持 `t_q != t_k` 矩形因果对齐及 `FakeTensorMode` 强制参照回退）与 `dispatch_sparse_attention_hook`（覆盖 30 种线性算子与 12 种稀疏 `FlexAttention` 钩子）。
 - **`lmhub/backends/tpu_kernels.py`**：`tpu_splash_attention`（矩形因果对齐）与面向静态 XLA 图编译的 `pad_to_xla_bucket`。
+
+## 可选加速模式与 Megatron-Core 桥接
+
+- **`--speedups {none,exact,fast}`（`lmhub/backends/speedups.py`）**：`--speedups exact` 启用与断点游标严格对齐的单步 `AsyncBatchPrefetcher` 与锁页内存优化（`--mode formal` 仅放行 `none`/`exact` 并拒绝 `fast`），可通过 `python3 -m lmhub check-speedups --preset dense_gqa --mode exact` 验证数值一致。
+- **`lmhub megatron-export`（`lmhub/scaling/megatron_bridge.py`）**：静态校验 `TP`/`PP`/`EP`/`CP` 整除条件并导出 Megatron-Core `TransformerConfig` 与 `pretrain_gpt.py` 参数（非标准线性/循环/残差轴显式标注为 `requires_custom_layer_spec`）。
+- **多机扩展脚本（`launch/scaling/`）**：提供 `node.sh`、`benchmark.sh` 与 `s3_sync.sh` 用于多节点 `T2-50B`/`T3` 启动与检查点异步同步。

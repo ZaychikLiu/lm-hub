@@ -175,6 +175,20 @@ def build_parser() -> argparse.ArgumentParser:
     multimodal.add_argument("--preset", default="dense_gqa")
     multimodal.add_argument("--fast", action="store_true")
     multimodal.add_argument("--seed", type=int, default=42)
+    check_sp = commands.add_parser("check-speedups", help="Verify deterministic numerical parity of --speedups modes")
+    check_sp.add_argument("--preset", default="dense_gqa")
+    check_sp.add_argument("--mode", choices=("exact", "fast"), default="exact")
+    check_sp.add_argument("--steps", type=_positive, default=2)
+    check_sp.add_argument("--seed", type=int, default=42)
+    megatron = commands.add_parser("megatron-export", help="Export a Megatron-Core TransformerConfig recipe for a preset or config")
+    megatron_src = megatron.add_mutually_exclusive_group()
+    megatron_src.add_argument("--preset", default="t3_moe_relu2")
+    megatron_src.add_argument("--config", type=Path)
+    for flag in ("tp", "pp", "ep", "cp"):
+        megatron.add_argument("--" + flag, type=_positive, default=1)
+    megatron.add_argument("--global-batch-tokens", type=_positive, default=1_048_576)
+    megatron.add_argument("--seq-len", type=_positive, default=None)
+    megatron.add_argument("--fp32", action="store_true")
     return parser
 
 
@@ -650,6 +664,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             from lmhub.multimodal import run_multimodal_demo
             get_preset(args.preset)
             result = run_multimodal_demo(preset=args.preset, fast=args.fast, seed=args.seed)
+        elif args.command == "check-speedups":
+            from lmhub.backends.speedups import verify_speedups_parity
+            get_preset(args.preset)
+            result = verify_speedups_parity(args.preset, mode=args.mode, steps=args.steps, seed=args.seed)
+        elif args.command == "megatron-export":
+            from lmhub.models.config import LMConfig
+            from lmhub.scaling.megatron_bridge import export_megatron_recipe
+            cfg = LMConfig.from_dict(json.loads(args.config.read_text(encoding="utf-8"))) if args.config else get_preset(args.preset)
+            result = export_megatron_recipe(
+                cfg,
+                tp=args.tp,
+                pp=args.pp,
+                ep=args.ep,
+                cp=args.cp,
+                global_batch_tokens=args.global_batch_tokens,
+                seq_len=args.seq_len,
+                bf16=not args.fp32,
+            )
         elif args.command == "export-site":
             from lmhub.experiments.export_data import export_observatory_data
             workers = 1 if args.fast else min(4, os.cpu_count() or 1)
@@ -660,7 +692,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             raise ValueError(f"Unknown command: {args.command}")
         print(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
-        if args.command in ("audit-run", "export-run", "check-public", "doctor") and result.get("passed") is False:
+        if args.command in ("audit-run", "export-run", "check-public", "doctor", "check-speedups") and result.get("passed") is False:
             return 1
         if args.command == "gym-demo" and not result["smoke_passed"]:
             return 1

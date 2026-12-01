@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { LearningPoint, HealthSnapshot, CalibrationInfo, ParityCheckSummary, TripleAlignmentSummary, IsoFlopRow, OptimizerRow, ParityRow, ScalingRung, ScalingModel, MuPWidthRow, MuPSlope, MuPData, RooflineRow, PrefillCrossoverRow, SpecDecodeRow, PdTurnRow, PdDisaggRow, ParallelismPlan, KvWallPoint, KvWallBlock, KernelCapabilities, T2WeightsCell, T2WeightsManifest, MultimodalDemo, SystemsData, AblationArm, AblationSuite, ConjectureLab, DlmCurveSeries, VerticalTracks, BenchmarkData, PresetRecord, PluginRecord, DomainInfo, DesignMilestone, EngineeringRule, ResearchAtlas, T3BudgetSpec, T3Cell, T3ScalingManifest, ArenaCard } from './types';
+import type { LearningPoint, HealthSnapshot, CalibrationInfo, ParityCheckSummary, TripleAlignmentSummary, CoreTaskScore, IsoFlopRow, OptimizerRow, ParityRow, ScalingRung, ScalingModel, MuPWidthRow, MuPSlope, MuPData, RooflineRow, PrefillCrossoverRow, SpecDecodeRow, PdTurnRow, PdDisaggRow, ParallelismPlan, KvWallPoint, KvWallBlock, KernelCapabilities, T2WeightsCell, T2WeightsManifest, MultimodalDemo, SystemsData, AblationArm, AblationSuite, ConjectureLab, DlmCurveSeries, VerticalTracks, BenchmarkData, PresetRecord, PluginRecord, DomainInfo, DesignMilestone, EngineeringRule, ResearchAtlas, T3BudgetSpec, T3Cell, T3ScalingManifest, ArenaCard } from './types';
 
 export const LearningPointSchema: z.ZodType<LearningPoint> = z.object({
   step: z.number().finite(),
@@ -147,6 +147,13 @@ export const TripleAlignmentSummarySchema: z.ZodType<TripleAlignmentSummary> = z
   triple_aligned: z.boolean().optional(),
 }).passthrough();
 
+export const CoreTaskScoreSchema: z.ZodType<CoreTaskScore> = z.object({
+  raw_acc: z.number().finite(),
+  centered_score: z.number().finite(),
+  metric: z.string().optional(),
+  examples: z.number().finite().optional(),
+}).passthrough();
+
 export const IsoFlopRowSchema: z.ZodType<IsoFlopRow> = z.object({
   preset: z.string(),
   config_fingerprint: z.string(),
@@ -191,6 +198,7 @@ export const IsoFlopRowSchema: z.ZodType<IsoFlopRow> = z.object({
   health: z.lazy(() => HealthSnapshotSchema),
   calibration: z.union([z.lazy(() => CalibrationInfoSchema), z.null()]).optional(),
   triple_alignment: z.union([z.lazy(() => TripleAlignmentSummarySchema), z.null()]).optional(),
+  core_tasks: z.record(z.string(), z.lazy(() => CoreTaskScoreSchema)).optional(),
 }).passthrough();
 
 export const OptimizerRowSchema: z.ZodType<OptimizerRow> = z.object({
@@ -496,6 +504,7 @@ export const AblationArmSchema: z.ZodType<AblationArm> = z.object({
   comparison_status: z.string(),
   calibration: z.union([z.lazy(() => CalibrationInfoSchema), z.null()]).optional(),
   triple_alignment: z.union([z.lazy(() => TripleAlignmentSummarySchema), z.null()]).optional(),
+  core_tasks: z.record(z.string(), z.lazy(() => CoreTaskScoreSchema)).optional(),
 }).passthrough();
 
 export const AblationSuiteSchema: z.ZodType<AblationSuite> = z.object({

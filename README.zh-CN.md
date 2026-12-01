@@ -38,8 +38,8 @@ v0.5 已注册 **244 个预设、28 种优化器、16 套硬件配置、42 项�
 - **前沿序列、位置编码与深度机制（`244` 预设 + `method.json` 插件）**——局部块注意力（`chunk_attn`）、注意力温度缩放（`irope`、`ssmax`、`yarn_mscale`）、异构局部/全局 RoPE 与 KV 共享、层级标量、`SequentialMTPModule` 多步草稿、`PoPE` + CLA/CED、`output_z_loss`、Talking-Heads muP 恒等保持以及多模态 `PatchEmbedProjector`。
 - **28 种优化器与闭环等算力协议（预检 `±1%`、累计 `±2%`）**——新增 `psgd_kron`、`shampoo_hybrid`、`polar_express_hybrid`、`newton_muon`，支持 `BitNet` `apply_qk_clip`、WSD 学习率调度、变长文档边界隔离（`check_doc_boundary_isolation`）、`WeightedMixtureDataset`、`CORE-22` 评测、`SpikeForensicsTracker` 与 KV/PTQ 量化仿真。
 - **RLVR、后训练、Eagle-3 解码与系统边界（`16` 套硬件档案）**——覆盖 `DPO`/`SimPO`/`ORPO`/`Implicit PRM`/`Decoupled GAE`/`OPO`、`Sampled OPD`/`Generalized JSD`/`Tail SFT`、`rsLoRA`/`DoRA`/`LoRA+`、`Eagle3DraftHead` + 树状投机验证、`BoundedPrefixCacheSimulator`、新增 `vera_rubin_nvl72` 与 `tpu_v7_ironwood`、CP 策略对比、EP All-to-All Roofline 与 Sarathi 分块好吞吐。
-- **可分发算子 / TPU 后端与 CLI 工程体验**——支持矩形因果一致性检查的 `dispatch_attention` 与 `tpu_splash_attention`、XLA 分桶、`lmhub doctor`、`lmhub diff`、`lmhub new-method`、`lmhub merge-checkpoints`、`prepare.py` 与 `Makefile`。
-- **42 项确定性验证实验室、竞技场档案与签名 Gym（`lmhub/gym/`）**——配备 `BudgetLedger` 预算锁、AST 静态安检、隔离执行环境与 HMAC-SHA256 防篡改凭据。
+- **可分发算子 / TPU 后端与 CLI 工程体验**——支持矩形因果一致性检查的 `dispatch_attention` 与 `tpu_splash_attention`、XLA 分桶、可选 `--speedups exact`（`check-speedups`）、`lmhub megatron-export`、`launch/scaling/` 多机脚本、`lmhub doctor`、`lmhub diff`、`lmhub new-method`、`lmhub merge-checkpoints`、`prepare.py` 与 `Makefile`。
+- **42 项确定性验证实验室、竞技场档案与签名 Gym（`lmhub/gym/`）**——配备 `BudgetLedger` 预算锁、AST 静态安检、多层隔离（`subprocess_rlimit` / Linux `bwrap` / Landlock 探测 / 非 root 加固 `Dockerfile`）与 HMAC-SHA256 防篡改凭据，并在观测台内置 `CORE-22` 任务拆解面板与步进名次跃迁图。
 
 ## 交互式观测台
 

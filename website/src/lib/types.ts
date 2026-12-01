@@ -155,6 +155,13 @@ export interface TripleAlignmentSummary {
   [k: string]: unknown;
 }
 
+export interface CoreTaskScore {
+  raw_acc: number;
+  centered_score: number;
+  metric?: string;
+  examples?: number;
+}
+
 export interface IsoFlopRow {
   preset: string;
   config_fingerprint: string;
@@ -199,6 +206,7 @@ export interface IsoFlopRow {
   health: HealthSnapshot;
   calibration?: CalibrationInfo | null;
   triple_alignment?: TripleAlignmentSummary | null;
+  core_tasks?: Record<string, CoreTaskScore>;
 }
 
 export interface OptimizerRow {
@@ -497,6 +505,7 @@ export interface AblationArm {
   comparison_status: string;
   calibration?: CalibrationInfo | null;
   triple_alignment?: TripleAlignmentSummary | null;
+  core_tasks?: Record<string, CoreTaskScore>;
 }
 
 export interface AblationSuite {

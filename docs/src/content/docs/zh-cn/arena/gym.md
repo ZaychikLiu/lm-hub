@@ -15,4 +15,17 @@ description: 面向 Agent 的 MCP/HTTP 隔离实验台、插件安全加载、SQ
 python3 -m lmhub gym-demo
 ```
 
+## 容器隔离与内核能力
+
+`lmhub/gym/isolation.py` 提供 `probe_isolation_capabilities()`（探查 Linux Landlock ABI、`bwrap` 与 Docker 可用性且绝不静默降级）、`build_docker_command()` 与 `validate_gpu_resources()`：
+
+- `subprocess_rlimit`：面向受信任本地代码的跨平台 CPU/文件/FD 上限隔离（Linux 含 `RLIMIT_AS`）。
+- `bwrap`：Linux Bubblewrap 非特权命名空间与只读运行时挂载隔离。
+- `docker`：基于 `lmhub/gym/Dockerfile` 构建的非 root 加固容器（`--network=none`、`--read-only`、`--cap-drop=ALL`、`--security-opt=no-new-privileges:true`、`--user 65532:65532`），并在 `lmhub/gym/examples/` 提供会话模板与多卡资源清单。
+
+```bash
+docker build -f lmhub/gym/Dockerfile --target worker -t lmhub-gym-worker:local .
+docker build -f lmhub/gym/Dockerfile --target verifier -t lmhub-gym-verifier:local .
+```
+
 Gym 试验是有预算上限的本地验证。签名凭据用于验证已记录证据的完整性，不能据此认定 T3 已完成或取得了加速器实测性能。
