@@ -8,8 +8,9 @@ import torch
 from torch import nn
 
 from lmhub.models.config import LMConfig
+from lmhub.models.norms import ParamFreeRMSNorm, RMSNorm, ZeroCenteredRMSNorm
 from lmhub.models.registry import build_model
-from lmhub.optim import Pion
+from lmhub.optim import HyperballOptimizer, MuonH, MuonR, Pion
 from lmhub.optim.optimizers import (
     HybridOptimizer,
     SUPPORTED_OPTIMIZERS,
@@ -20,7 +21,8 @@ from lmhub.protocol.compute import (
     OPTIMIZER_COST_KEYS,
     audit_model_cost,
 )
-from lmhub.scaling.mup import apply_mup_scaling
+from lmhub.scaling.mup import apply_completep_scaling, apply_mup_scaling
+from lmhub.train import _validate_fsdp2_optimizer
 
 
 def test_pion_registered_and_exported():
@@ -46,7 +48,6 @@ def test_pion_registered_and_exported():
         {"ns_steps": 2.5},
         {"eps": 0.0},
         {"eps": -1e-6},
-        {"lr": 0.0},
         {"lr": -1e-3},
         {"lr": float("inf")},
         {"lr": float("nan")},
@@ -135,7 +136,8 @@ def test_pion_strict_descent_on_orthogonal_orbit_objective(retraction, use_msign
     )
 
     losses = []
-    for _ in range(12):
+    n_steps = 25 if (not use_msign and normalize_skew) else 12
+    for _ in range(n_steps):
         opt.zero_grad()
         loss = 0.5 * (w - target).square().sum()
         losses.append(loss.item())
@@ -204,22 +206,43 @@ def test_pion_fp32_state_skew_symmetry_and_state_dict_roundtrip():
     assert torch.isfinite(w2).all()
 
 
-def test_pion_normalize_skew_scales_generator_norm():
+def test_pion_normalize_skew_bounds_large_and_preserves_small_residuals():
     torch.manual_seed(29)
-    w = nn.Parameter(torch.randn(6, 4))
+    # Large gradient: normalize_skew=True clamps generator Frobenius norm <= 1.0.
+    w = nn.Parameter(torch.randn(16, 4))
     w_unnorm = nn.Parameter(w.detach().clone())
-    g = 1e-4 * torch.randn_like(w)
-    w.grad = g.clone()
-    w_unnorm.grad = g.clone()
+    g_large = 100.0 * torch.randn_like(w)
+    w.grad = g_large.clone()
+    w_unnorm.grad = g_large.clone()
 
     opt_norm = Pion([w], lr=0.05, momentum=0.0, use_msign=False, normalize_skew=True)
     opt_raw = Pion([w_unnorm], lr=0.05, momentum=0.0, use_msign=False, normalize_skew=False)
     opt_norm.step()
     opt_raw.step()
 
-    delta_norm = (w.detach() - w_unnorm.detach()).norm().item()
-    assert delta_norm > 1e-4
-    assert math.isfinite(delta_norm)
+    step_norm = (w.detach() - w_unnorm.detach()).norm().item()
+    assert math.isfinite(step_norm)
+    assert step_norm > 0.1
+
+    # Near-stationary small residual (1e-7): normalize_skew=True must NOT amplify to sqrt(m).
+    w_small = nn.Parameter(torch.randn(16, 4))
+    before_small = w_small.detach().clone()
+    w_small.grad = 1e-7 * torch.randn_like(w_small)
+    opt_small = Pion([w_small], lr=0.05, momentum=0.0, use_msign=False, normalize_skew=True)
+    opt_small.step()
+    delta_small = (w_small.detach() - before_small).norm().item()
+    assert delta_small < 1e-4
+
+    # When use_msign=True, spectral norm of msign(A) is bounded by ~1 (not sqrt(m)).
+    w_msign = nn.Parameter(torch.randn(64, 8))
+    w_msign.grad = 50.0 * torch.randn_like(w_msign)
+    opt_msign = Pion([w_msign], lr=1e-3, momentum=0.0, use_msign=True, normalize_skew=True)
+    before_msign = w_msign.detach().clone()
+    opt_msign.step()
+    # ||exp(-lr * a_out) W exp(-lr * a_in) - W||_2 <= lr * (||a_out||_2 + ||a_in||_2) * ||W||_2 + O(lr^2)
+    step_spec = torch.linalg.matrix_norm(w_msign.detach() - before_msign, ord=2).item()
+    w_spec = torch.linalg.matrix_norm(before_msign, ord=2).item()
+    assert step_spec <= 2.2 * 1e-3 * w_spec
 
 
 @pytest.mark.parametrize("group_mode", ["matrix", "headwise", "joint_qk"])
@@ -273,3 +296,102 @@ def test_pion_works_with_mup_scaling():
     opt.step()
     assert all(torch.isfinite(p).all() for p in model.parameters())
     assert not torch.equal(before, model.token_embedding.weight)
+
+
+def test_pion_lr_zero_and_first_order_descent_polarity():
+    torch.manual_seed(11)
+    w = nn.Parameter(torch.randn(6, 4))
+    before = w.detach().clone()
+    opt_zero = Pion([w], lr=0.0, momentum=0.5)
+    w.grad = torch.randn_like(w)
+    opt_zero.step()
+    torch.testing.assert_close(w.detach(), before)
+    assert opt_zero.state[w]["step"] == 1
+
+    # Verify analytical first-order directional derivative df/dlr|_0 < 0 with Lie-algebra msign.
+    w_lin = torch.randn(6, 4)
+    g = torch.randn(6, 4)
+    w_p = nn.Parameter(w_lin.clone())
+    w_p.grad = g.clone()
+    lr = 1e-4
+    opt = Pion([w_p], lr=lr, momentum=0.0, use_msign=True, retraction="exp")
+    opt.step()
+    df = (g * (w_p.detach() - w_lin)).sum().item()
+    assert df < -1e-4
+
+
+def test_pion_adam_lr_and_fsdp2_guard():
+    cfg = LMConfig(vocab_size=32, seq_len=8, d_model=16, n_layers=2, n_heads=2, n_kv_heads=2, head_dim=8, d_ff=24)
+    model = build_model(cfg)
+    opt = build_optimizer(model, name="pion", lr=0.05, adam_lr=0.002, weight_decay=0.05)
+    assert opt.optimizers[0].param_groups[0]["lr"] == pytest.approx(0.05)
+    assert all(g["lr"] == pytest.approx(0.002) for g in opt.optimizers[1].param_groups)
+    with pytest.raises(NotImplementedError, match="Pion"):
+        _validate_fsdp2_optimizer(opt)
+    muonr_opt = build_optimizer(model, name="muonr_hybrid", lr=0.01)
+    with pytest.raises(NotImplementedError, match="MuonR"):
+        _validate_fsdp2_optimizer(muonr_opt)
+
+
+def test_hyperball_radius_scaling_matches_muonh():
+    torch.manual_seed(17)
+    w0 = torch.randn(8, 8) * 5.0
+    g = torch.randn(8, 8)
+    p_hb = nn.Parameter(w0.clone())
+    p_mh = nn.Parameter(w0.clone())
+    p_hb.grad = g.clone()
+    p_mh.grad = g.clone()
+    opt_hb = HyperballOptimizer([p_hb], lr=0.05, momentum=0.0, ns_mode="quintic")
+    opt_mh = MuonH([{"params": [p_mh], "group_type": "muonh"}], lr=0.05, momentum=0.0, nesterov=False, ns_mode="quintic")
+    opt_hb.step()
+    opt_mh.step()
+    torch.testing.assert_close(p_hb.detach(), p_mh.detach(), atol=1e-5, rtol=1e-5)
+
+
+def test_zero_centered_rmsnorm_wd_qknorm_dispatch_and_value_embed_init():
+    cfg_zc = LMConfig(
+        vocab_size=32, seq_len=8, d_model=16, n_layers=2, n_heads=2, n_kv_heads=2,
+        head_dim=8, d_ff=24, norm="zero_centered_rmsnorm", qk_norm=True, use_value_embed=True,
+    )
+    model_zc = build_model(cfg_zc)
+    assert isinstance(model_zc.blocks[0].mixer.q_norm, ZeroCenteredRMSNorm)
+    assert isinstance(model_zc.blocks[0].mixer.k_norm, ZeroCenteredRMSNorm)
+    ve_std = model_zc.blocks[0].mixer.value_embed.weight.detach().std().item()
+    assert ve_std < 0.05
+
+    for opt_name in ("adamw", "pion", "muonh"):
+        opt = build_optimizer(model_zc, name=opt_name, lr=1e-3, weight_decay=0.1)
+        zc_id = id(model_zc.final_norm.weight)
+        groups = [g for g in opt.param_groups if any(id(p) == zc_id for p in g["params"])]
+        assert len(groups) == 1
+        assert groups[0]["weight_decay"] == pytest.approx(0.1)
+
+    cfg_pf = cfg_zc.with_updates(qk_norm_param_free=True)
+    model_pf = build_model(cfg_pf)
+    assert isinstance(model_pf.blocks[0].mixer.q_norm, ParamFreeRMSNorm)
+
+    cfg_rms = cfg_zc.with_updates(norm="rmsnorm", qk_norm_param_free=False)
+    model_rms = build_model(cfg_rms)
+    assert type(model_rms.blocks[0].mixer.q_norm) is RMSNorm
+    opt_rms = build_optimizer(model_rms, name="pion", lr=1e-3, weight_decay=0.1)
+    rms_id = id(model_rms.final_norm.weight)
+    rms_groups = [g for g in opt_rms.param_groups if any(id(p) == rms_id for p in g["params"])]
+    assert rms_groups[0]["weight_decay"] == 0.0
+
+
+@pytest.mark.parametrize("opt_name", ["pion", "muonh"])
+def test_mup_and_completep_preserve_o1_lr_and_pion_eps(opt_name):
+    cfg = LMConfig(vocab_size=32, seq_len=8, d_model=32, n_layers=2, n_heads=4, n_kv_heads=2, head_dim=8, d_ff=48)
+    model = build_model(cfg)
+    model, opt = apply_completep_scaling(
+        model, base_width=8, base_depth=1, base_lr=0.02, optimizer_name=opt_name, weight_decay=0.1, base_eps=1e-8
+    )
+    matrix_ids = {id(p) for p in model.parameter_groups_by_role()["matrix_muon"]}
+    children = opt.optimizers if isinstance(opt, HybridOptimizer) else [opt]
+    for child in children:
+        for g in child.param_groups:
+            if any(id(p) in matrix_ids for p in g["params"]):
+                assert g["lr"] == pytest.approx(0.02)
+                assert g["weight_decay"] == 0.0
+                if isinstance(child, Pion):
+                    assert g["eps"] == pytest.approx(1e-8)

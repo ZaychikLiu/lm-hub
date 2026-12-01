@@ -18,11 +18,7 @@ import torch.nn.functional as F
 
 from .eval import _device, _evaluation, _logits
 from .tokenizer import ByteTokenizer
-from ..scaling.universal import (
-    log_perplexity,
-    logit_accuracy,
-    transform_downstream_trajectory,
-)
+from ..scaling.universal import transform_downstream_trajectory
 
 CORE_22_TASKS: tuple[dict[str, Any], ...] = (
     # Commonsense reasoning
@@ -76,12 +72,20 @@ def compute_core_logit_trajectory(
         raise ValueError(f"Unknown CORE-22 task_id {task_id!r}")
     task = _CORE_22_BY_ID[task_id]
     floor = float(task["random_baseline"])
-    traj = transform_downstream_trajectory(steps, accuracies, metric="acc", random_chance_floor=floor)
+    traj = transform_downstream_trajectory(
+        steps,
+        accuracies,
+        metric="acc",
+        random_chance_floor=floor,
+        offset=0.0,
+    )
     return {
         "task_id": task_id,
         "category": task["category"],
         "metric": task["metric"],
         "random_baseline": floor,
+        "offset": traj["offset"],
+        "shift": traj["shift"],
         "steps": traj["steps"],
         "accuracies": [float(a) for a in accuracies],
         "logit_accuracies": traj["transformed"],

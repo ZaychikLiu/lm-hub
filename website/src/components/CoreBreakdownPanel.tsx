@@ -2,7 +2,6 @@ import React, { useMemo, useState } from 'react';
 import type { CoreTaskScore, IsoFlopRow, Lang, PresetRecord, Theme } from '../lib/types';
 import { t } from '../lib/i18n';
 import {
-  buildSyntheticSmokeSample,
   CORE_22_CATALOG,
   isMds6Payload,
   parseCoreEvalPayload,
@@ -13,12 +12,15 @@ import {
 } from '../lib/coreTasks';
 import { extractMds6Scores, MDS6_AXES } from '../lib/tracks';
 import { fmtNum } from '../lib/math';
+import { TabList } from './TabList';
+import { TermTooltip } from './TermTooltip';
 
 interface CoreBreakdownPanelProps {
   runs: IsoFlopRow[];
   presets: Map<string, PresetRecord>;
   lang: Lang;
   theme: Theme;
+  defaultOpen?: boolean;
 }
 
 type PanelView = 'spec' | 'pair' | 'matrix' | 'mds6';
@@ -33,6 +35,7 @@ export const CoreBreakdownPanel: React.FC<CoreBreakdownPanelProps> = ({
   presets,
   lang,
   theme,
+  defaultOpen = false,
 }) => {
   const realTaskRuns = useMemo(
     () => runs.filter((r) => r.core_tasks && Object.keys(r.core_tasks).length > 0),
@@ -42,12 +45,11 @@ export const CoreBreakdownPanel: React.FC<CoreBreakdownPanelProps> = ({
     () => runs.filter((r) => Boolean(extractMds6Scores(r.mds6))),
     [runs],
   );
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(defaultOpen);
   const [view, setView] = useState<PanelView>(realTaskRuns.length >= 2 ? 'pair' : 'spec');
   const [scoreMode, setScoreMode] = useState<ScoreMode>('centered');
   const [sortMode, setSortMode] = useState<SortMode>('category');
   const [category, setCategory] = useState<CategoryFilter>('all');
-  const [showSmoke, setShowSmoke] = useState(false);
   const [imported, setImported] = useState<ParsedCoreEval | null>(null);
   const [importedMds6, setImportedMds6] = useState<ParsedMds6Report | null>(null);
   const [importOpen, setImportOpen] = useState(false);
@@ -64,30 +66,20 @@ export const CoreBreakdownPanel: React.FC<CoreBreakdownPanelProps> = ({
   const activeRef = runs.some((r) => r.preset === refPreset) ? refPreset : defaultRef;
   const activeCand = runs.some((r) => r.preset === candPreset && r.preset !== activeRef) ? candPreset : defaultCand;
 
-  const smokeBundle = useMemo(
-    () => (showSmoke ? buildSyntheticSmokeSample(activeRef, activeCand) : null),
-    [showSmoke, activeRef, activeCand],
-  );
-
   const refRun = runs.find((r) => r.preset === activeRef);
   const candRun = runs.find((r) => r.preset === activeCand);
 
   const refScores: Record<string, CoreTaskScore> | null =
-    refRun?.core_tasks && Object.keys(refRun.core_tasks).length > 0
-      ? refRun.core_tasks
-      : smokeBundle?.reference ?? null;
+    refRun?.core_tasks && Object.keys(refRun.core_tasks).length > 0 ? refRun.core_tasks : null;
 
   const candScores: Record<string, CoreTaskScore> | null = imported
     ? imported.tasks
     : candRun?.core_tasks && Object.keys(candRun.core_tasks).length > 0
       ? candRun.core_tasks
-      : smokeBundle?.candidate ?? null;
+      : null;
 
   const hasComparableData = Boolean(refScores && candScores);
-  const isSyntheticActive = Boolean(
-    (!imported && (!refRun?.core_tasks || !candRun?.core_tasks) && smokeBundle) ||
-      imported?.isSyntheticSmoke,
-  );
+  const isSyntheticActive = Boolean(imported?.isSyntheticSmoke);
 
   const presetTitle = (slug: string) => presets.get(slug)?.title ?? slug;
 
@@ -150,13 +142,10 @@ export const CoreBreakdownPanel: React.FC<CoreBreakdownPanelProps> = ({
       if (out.some((m) => m.id === r.preset)) continue;
       if (r.core_tasks && Object.keys(r.core_tasks).length > 0) {
         out.push({ id: r.preset, label: presetTitle(r.preset), tasks: r.core_tasks, smoke: false });
-      } else if (smokeBundle) {
-        const extra = buildSyntheticSmokeSample(activeRef, r.preset);
-        out.push({ id: r.preset, label: presetTitle(r.preset), tasks: extra.candidate, smoke: true });
       }
     }
     return out;
-  }, [refScores, candScores, imported, runs, activeRef, activeCand, refRun, candRun, smokeBundle]);
+  }, [refScores, candScores, imported, runs, activeRef, activeCand, refRun, candRun]);
 
   const candMds6Report = useMemo<ParsedMds6Report | null>(() => {
     if (importedMds6) return importedMds6;
@@ -220,9 +209,9 @@ export const CoreBreakdownPanel: React.FC<CoreBreakdownPanelProps> = ({
         <div>
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
             <strong style={{ fontSize: 15.5, color: 'var(--ink-strong)' }}>
-              {t(lang, 'corePanelTitle')}
+              <TermTooltip term="core22" lang={lang}>{t(lang, 'corePanelTitle')}</TermTooltip>
             </strong>
-            <span className={`status-badge ${realTaskRuns.length ? 'ok' : isSyntheticActive ? 'warn' : 'info'}`}>
+            <span className={`status-badge ${realTaskRuns.length ? 'ok' : isSyntheticActive ? 'warn' : 'open'}`}>
               {realTaskRuns.length
                 ? `${realTaskRuns.length} ${lang === 'zh' ? '条实测记录' : 'measured'}`
                 : isSyntheticActive
@@ -232,8 +221,8 @@ export const CoreBreakdownPanel: React.FC<CoreBreakdownPanelProps> = ({
           </div>
           <p className="core-panel-sub">
             {lang === 'zh'
-              ? '严格区分公开 22 项任务规范（当前 T0 参考套未谎报大尺度分）与本地 lmhub core-eval 实测导入或合成冒烟预览。'
-              : 'Keeps real large-scale CORE-22 cells strictly OPEN until cluster evals land; supports client-side lmhub core-eval JSON import or deterministic synthetic smoke preview.'}
+              ? '严格保持 22 项 T2-50B 能力评测在集群结果落地前为 OPEN（T0 绝不虚报分数），同时支持导入本地 lmhub core-eval 或 MDS-6 JSON 报告。'
+              : 'Keeps real large-scale CORE-22 cells strictly OPEN until cluster evals land; supports client-side lmhub core-eval & MDS-6 JSON import.'}
           </p>
         </div>
 
@@ -250,44 +239,27 @@ export const CoreBreakdownPanel: React.FC<CoreBreakdownPanelProps> = ({
       {open && (
         <div className="core-panel-body">
           <div className="core-toolbar">
-            <div className="seg-group" role="tablist" aria-label={lang === 'zh' ? 'CORE / MDS-6 视图' : 'CORE / MDS-6 breakdown view'}>
-              {(
-                [
-                  ['spec', t(lang, 'coreViewSpec')],
-                  ['pair', t(lang, 'coreViewPair')],
-                  ['matrix', t(lang, 'coreViewMatrix')],
-                  ['mds6', lang === 'zh' ? `MDS-6 六维诊断${mds6Runs.length ? ` (${mds6Runs.length})` : ''}` : `MDS-6 Breakdown${mds6Runs.length ? ` (${mds6Runs.length})` : ''}`],
-                ] as Array<[PanelView, string]>
-              ).map(([id, label]) => (
-                <button
-                  key={id}
-                  type="button"
-                  role="tab"
-                  aria-selected={view === id}
-                  className={`seg-btn ${view === id ? 'active' : ''}`}
-                  onClick={() => setView(id)}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
+            <TabList
+              ariaLabel={lang === 'zh' ? 'CORE / MDS-6 视图' : 'CORE / MDS-6 breakdown view'}
+              variant="segmented"
+              value={view}
+              onChange={setView}
+              options={[
+                { id: 'spec', label: t(lang, 'coreViewSpec') },
+                { id: 'pair', label: t(lang, 'coreViewPair') },
+                { id: 'matrix', label: t(lang, 'coreViewMatrix') },
+                {
+                  id: 'mds6',
+                  label: lang === 'zh' ? 'MDS-6 六维诊断' : 'MDS-6 Breakdown',
+                  count: mds6Runs.length || undefined,
+                },
+              ]}
+            />
 
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
               <button
                 type="button"
-                className={`suite-chip ${showSmoke ? 'active' : ''}`}
-                onClick={() => {
-                  const next = !showSmoke;
-                  setShowSmoke(next);
-                  if (next && view === 'spec') setView('pair');
-                }}
-              >
-                {showSmoke ? t(lang, 'coreHideSmoke') : t(lang, 'corePreviewSmoke')}
-              </button>
-
-              <button
-                type="button"
-                className={`suite-chip ${importOpen || imported || importedMds6 ? 'active' : ''}`}
+                className={`btn btn-sm ${importOpen || imported || importedMds6 ? 'btn-primary' : ''}`}
                 onClick={() => setImportOpen((v) => !v)}
               >
                 {imported || importedMds6 ? t(lang, 'coreImportedBtn') : t(lang, 'coreImportBtn')}
@@ -424,19 +396,19 @@ export const CoreBreakdownPanel: React.FC<CoreBreakdownPanelProps> = ({
             )}
           </div>
 
-          {view !== 'spec' && !hasComparableData && (
+          {view !== 'spec' && view !== 'mds6' && !hasComparableData && (
             <div className="empty-state" style={{ padding: 20 }}>
               <p style={{ margin: '0 0 10px' }}>
                 {lang === 'zh'
-                  ? 'T0 候选尚未录入真实下游 CORE-22 题集分数（T2-50B / T3 跑数仍为 OPEN）。你可以先载入确定性合成冒烟预览检查交互界面，或导入本地 lmhub core-eval JSON。'
-                  : 'No measured downstream CORE-22 run scores are attached to T0 rows yet (T2-50B / T3 remain OPEN). Enable the deterministic Synthetic Smoke preview or import local lmhub core-eval JSON.'}
+                  ? 'T0-v2 候选尚未附带大尺度 CORE-22 下游分（T2-50B / T3 保持 OPEN）。可切换「MDS-6 六维诊断」或点击右上角导入本地 lmhub core-eval JSON。'
+                  : 'No measured downstream CORE-22 scores are attached to T0 rows (T2-50B / T3 remain OPEN). View MDS-6 diagnostics or import local lmhub core-eval JSON.'}
               </p>
               <button
                 type="button"
                 className="btn-secondary"
-                onClick={() => setShowSmoke(true)}
+                onClick={() => setImportOpen(true)}
               >
-                {t(lang, 'corePreviewSmoke')}
+                {t(lang, 'coreImportBtn')}
               </button>
             </div>
           )}
@@ -465,7 +437,7 @@ export const CoreBreakdownPanel: React.FC<CoreBreakdownPanelProps> = ({
           {view === 'pair' && hasComparableData && (
             <div>
               {isSyntheticActive && (
-                <div className="core-smoke-banner">
+                <div className="scope-banner warn" style={{ marginBottom: 10 }}>
                   <strong>{t(lang, 'coreSmokeBadge')}</strong> ·{' '}
                   {lang === 'zh'
                     ? '以下对比曲线由前端确定性哈希合成，仅作界面交互与居中算法演示，不代表真实预训练能力。'
@@ -498,6 +470,7 @@ export const CoreBreakdownPanel: React.FC<CoreBreakdownPanelProps> = ({
                       <button
                         type="button"
                         className="core-pair-row"
+                        aria-expanded={expanded}
                         onClick={() => setExpandedTaskId(expanded ? null : task.id)}
                       >
                         <span className="core-pair-label">
@@ -531,11 +504,11 @@ export const CoreBreakdownPanel: React.FC<CoreBreakdownPanelProps> = ({
                         </span>
                       </button>
                       {expanded && (
-                        <div className="core-task-detail mono">
-                          <span>id={task.id}</span>
-                          <span>category={catLabel(task.category)}</span>
-                          <span>metric={task.metric}</span>
-                          <span>random_baseline={(task.random_baseline * 100).toFixed(1)}%</span>
+                        <div className="core-task-detail mono" style={{ display: 'flex', flexWrap: 'wrap', gap: 10, marginTop: 6 }}>
+                          <span>{lang === 'zh' ? '任务' : 'id'}: {task.id}</span>
+                          <span>{lang === 'zh' ? '分类' : 'category'}: {catLabel(task.category)}</span>
+                          <span>{lang === 'zh' ? '指标' : 'metric'}: {task.metric}</span>
+                          <span>{lang === 'zh' ? '随机基线' : 'random_baseline'}: {(task.random_baseline * 100).toFixed(1)}%</span>
                         </div>
                       )}
                     </div>
@@ -587,13 +560,12 @@ export const CoreBreakdownPanel: React.FC<CoreBreakdownPanelProps> = ({
                           const val = scoreVal(m.tasks, task.id);
                           const gap = m.id !== activeRef && val !== undefined && rVal !== undefined ? val - rVal : undefined;
                           const tint = gap ?? (val ?? 0);
-                          const alpha = Math.min(0.32, 0.05 + Math.abs(tint) * 0.45);
                           const bg =
                             m.id === activeRef
                               ? 'var(--surface-subtle)'
                               : tint >= 0
-                                ? `rgba(111, 93, 136, ${alpha.toFixed(2)})`
-                                : `rgba(164, 96, 108, ${alpha.toFixed(2)})`;
+                                ? 'var(--ok-tint)'
+                                : 'var(--err-tint)';
                           return (
                             <td key={m.id} className="num mono" style={{ background: bg }}>
                               <div>{m.id === activeRef ? fmtPctScore(val) : fmtDeltaScore(gap)}</div>

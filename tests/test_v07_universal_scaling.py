@@ -12,12 +12,10 @@ from lmhub.checks.public import scan_text
 from lmhub.data.core_eval import (
     CORE_22_TASKS,
     compute_core_logit_trajectory,
-    log_perplexity as core_log_perplexity,
-    logit_accuracy as core_logit_accuracy,
 )
 from lmhub.models.registry import PRESETS
 from lmhub.optim.optimizers import SUPPORTED_OPTIMIZERS
-from lmhub.protocol.spec import PROTOCOLS
+from lmhub.protocol.spec import PROTOCOL_METADATA, PROTOCOLS
 from lmhub.scaling import (
     closed_form_phi,
     fit_closed_form_phi,
@@ -121,6 +119,7 @@ def test_scale_regime_guard_warns_on_micro_scale_and_constant_schedule():
 
     const_runs = make_synthetic_scaling_family(schedule="constant")
     const_res = fit_universal_collapse(const_runs, schedule="constant", fit_parametric=False)
+    assert const_res["collapse_r2"] < 0.85
     const_guard = const_res["scale_regime_guard"]
     assert const_guard["extrapolation_valid"] is False
     assert any("Constant" in w or "constant" in w for w in const_guard["warnings"])
@@ -129,6 +128,82 @@ def test_scale_regime_guard_warns_on_micro_scale_and_constant_schedule():
     low_tpp_res = fit_universal_collapse(low_tpp_runs, schedule="cosine", fit_parametric=False)
     assert low_tpp_res["scale_regime_guard"]["extrapolation_valid"] is False
     assert any("TPP" in w for w in low_tpp_res["scale_regime_guard"]["warnings"])
+
+    # Cannot bypass scale_regime_guard by omitting params/tpp on one run
+    bypass_runs = make_synthetic_scaling_family(schedule="cosine")
+    bypass_runs[0].pop("params", None)
+    bypass_runs[0].pop("compute", None)
+    bypass_runs[0].pop("tpp", None)
+    bypass_guard = fit_universal_collapse(bypass_runs, schedule="cosine", fit_parametric=False)["scale_regime_guard"]
+    assert bypass_guard["extrapolation_valid"] is False
+
+    # Mixed schedules fail extrapolation_valid
+    mixed_runs = make_synthetic_scaling_family(schedule="cosine")
+    mixed_runs[1]["schedule"] = "constant"
+    mixed_guard = fit_universal_collapse(mixed_runs, schedule="cosine", fit_parametric=False)["scale_regime_guard"]
+    assert mixed_guard["extrapolation_valid"] is False
+
+
+def test_universal_collapse_edge_cases_ulp_shared_horizon_and_lstar_bounds():
+    # 1. Large token horizon (2.5e11) must not drop x=1.0 due to 1e-12 ULP tolerance
+    large_runs = make_synthetic_scaling_family(
+        schedule="cosine",
+        params_list=(125e6, 350e6, 1e9, 2.5e9),
+        tpp=100.0,
+        tokens_per_step=1.0,  # steps == tokens (~2.5e11)
+        n_checkpoints=21,
+    )
+    large_collapse = fit_universal_collapse(large_runs, schedule="cosine", fit_parametric=False)
+    assert large_collapse["valid_support_fraction"] == pytest.approx(1.0)
+    assert large_collapse["collapse_r2"] > 0.9999
+
+    # 2. Shared horizon fixes T_offset = 0.0 and emits warning
+    grid_x = np.linspace(0.05, 1.0, 21)
+    phi = np.asarray(closed_form_phi(grid_x, schedule="cosine"), dtype=np.float64)
+    shared_runs = [
+        {
+            "params": n,
+            "tokens": 20.0 * n,
+            "tpp": 20.0,
+            "schedule": "cosine",
+            "steps": (grid_x * 1000.0).tolist(),
+            "losses": (1.8 + 12.0 * ((6.0 * 20.0 * n * n) ** (-0.08)) * phi).tolist(),
+        }
+        for n in (20e6, 60e6, 180e6)
+    ]
+    shared_collapse = fit_universal_collapse(shared_runs, schedule="cosine", fit_parametric=False)
+    assert shared_collapse["T_offset"] == 0.0
+    assert "shared_horizon_t_offset_fixed_zero" in shared_collapse["warnings"]
+
+    # 3. fit_closed_form_phi recovers R=0 cleanly without saddle trap
+    phi_r0 = closed_form_phi(np.linspace(0.1, 1.0, 40), A=1.0, Q=0.5, R=0.0, S0=0.05, schedule="cosine")
+    fit_r0 = fit_closed_form_phi(np.linspace(0.1, 1.0, 40), phi_r0, schedule="cosine")
+    assert fit_r0["rmse"] < 1e-4
+    assert fit_r0["R"] < 1e-3
+
+    # 4. fit_universal_scaling_law enforces 0 <= L_star < min(y_all) - 1e-6
+    steep_runs = make_synthetic_scaling_family(schedule="cosine", L_star=0.02, alpha=4.0, beta=0.35)
+    steep_law = fit_universal_scaling_law(steep_runs, scale_key="compute", schedule="cosine")
+    min_loss = min(min(r["losses"]) for r in steep_runs)
+    assert 0.0 <= steep_law["L_star"] < min_loss - 1e-6
+
+    # 5. Early-stop fallback when parametric_phi is None and observed steps precede grid_x[0]
+    law_no_param = fit_universal_scaling_law(
+        make_synthetic_scaling_family(schedule="cosine")[:-1],
+        scale_key="compute",
+        schedule="cosine",
+        fit_parametric=False,
+    )
+    early_fallback = predict_early_stop_trajectory(
+        law_no_param,
+        1e20,
+        observed_steps=[10.0, 20.0],
+        observed_losses=[3.5, 3.4],
+        total_steps=1000.0,
+    )
+    assert early_fallback["extrapolation_valid"] is True
+    assert any("parametric_phi is unavailable" in w for w in early_fallback["warnings"])
+    assert early_fallback["anchored_terminal_loss"] == pytest.approx(early_fallback["predicted_terminal_loss"])
 
 
 def test_early_stop_prediction_and_anomaly_detection():
@@ -173,24 +248,34 @@ def test_early_stop_prediction_and_anomaly_detection():
     assert spiked_pred["relative_deviation"] > 0.05
 
 
-def test_downstream_logit_accuracy_and_core_eval_exports():
-    assert core_logit_accuracy is logit_accuracy
-    assert core_log_perplexity is log_perplexity
-
+def test_downstream_logit_accuracy_and_cross_scale_separation():
     accs = np.array([0.35, 0.55, 0.75, 0.90])
     logits = logit_accuracy(accs, random_chance_floor=0.25)
     recovered = inverse_logit_accuracy(logits, random_chance_floor=0.25)
     np.testing.assert_allclose(recovered, accs, atol=1e-12)
     assert log_perplexity(math.e) == pytest.approx(1.0, abs=1e-12)
 
+    with pytest.raises(ValueError):
+        logit_accuracy(-0.05)
+    with pytest.raises(ValueError):
+        logit_accuracy(1.05)
+    # Smooth clamp_eps=1e-3 avoids -13.8 cliff at random chance floor
+    assert logit_accuracy(0.25, random_chance_floor=0.25) > -7.5
+
     steps = [100, 200, 400, 800, 1000]
-    traj = compute_core_logit_trajectory("hellaswag", steps, [0.30, 0.38, 0.48, 0.58, 0.63])
+    traj_small = compute_core_logit_trajectory("hellaswag", steps, [0.30, 0.38, 0.48, 0.58, 0.63])
+    traj_large = compute_core_logit_trajectory("hellaswag", steps, [0.35, 0.48, 0.62, 0.76, 0.85])
     expected_floor = next(t["random_baseline"] for t in CORE_22_TASKS if t["id"] == "hellaswag")
-    assert traj["random_baseline"] == expected_floor
-    assert all(x > 0 for x in traj["losses"])
+    assert traj_small["random_baseline"] == expected_floor
+    assert all(x > 0 for x in traj_small["losses"])
+    assert all(x > 0 for x in traj_large["losses"])
+    # Cross-scale terminal separation must be preserved (never pinned to 1.0)
+    assert traj_small["losses"][-1] > traj_large["losses"][-1]
+    assert traj_large["losses"][-1] != pytest.approx(1.0, abs=1e-3)
 
     ppl_traj = transform_downstream_trajectory(steps, [40.0, 25.0, 16.0, 11.0, 9.0], metric="ppl")
     assert np.allclose(ppl_traj["transformed"], np.log([40.0, 25.0, 16.0, 11.0, 9.0]))
+    assert ppl_traj["offset"] == 0.0 and ppl_traj["shift"] == 0.0
 
 
 def test_batch_lr_theorem1_symmetric_horizon_scaling_and_backwards_compat():
@@ -204,14 +289,24 @@ def test_batch_lr_theorem1_symmetric_horizon_scaling_and_backwards_compat():
     assert legacy["cumulative_decay_exposure_ratio"] == pytest.approx(1.0)
 
     # Fixed batch, 4x longer horizon -> Theorem 1 symmetric 1/sqrt(4) = 0.5 scaling on both LR and WD
-    thm1 = scale_lr_wd_for_batch_and_horizon(
+    thm1_decay = scale_lr_wd_for_batch_and_horizon(
+        1e-3, 0.1, 4096, 4096, base_steps=1000, target_steps=4000, horizon_rule="sqrt_t", optimizer="muon_hybrid"
+    )
+    assert thm1_decay["horizon_ratio"] == pytest.approx(0.25)
+    assert thm1_decay["horizon_lr_scale"] == pytest.approx(0.5)
+    assert thm1_decay["lr"] == pytest.approx(5e-4)
+    assert thm1_decay["weight_decay"] == pytest.approx(0.05)
+    assert thm1_decay["cumulative_decay_exposure_ratio"] == pytest.approx(1.0)
+
+    # Norm-preserving optimizers force weight_decay=0.0, wd_scale=0.0, emit note; pion has beta2=None
+    thm1_muonh = scale_lr_wd_for_batch_and_horizon(
         1e-3, 0.1, 4096, 4096, base_steps=1000, target_steps=4000, horizon_rule="sqrt_t", optimizer="muonh"
     )
-    assert thm1["horizon_ratio"] == pytest.approx(0.25)
-    assert thm1["horizon_lr_scale"] == pytest.approx(0.5)
-    assert thm1["lr"] == pytest.approx(5e-4)
-    assert thm1["weight_decay"] == pytest.approx(0.05)
-    assert thm1["cumulative_decay_exposure_ratio"] == pytest.approx(1.0)
+    assert thm1_muonh["lr"] == pytest.approx(5e-4)
+    assert thm1_muonh["weight_decay"] == 0.0
+    assert thm1_muonh["wd_scale"] == 0.0
+    assert thm1_muonh["beta2"] is not None
+    assert "note" in thm1_muonh and "weight_decay" in thm1_muonh["note"]
 
     # CompleteP 1/T^(1/3) horizon rule + pion optimizer support
     cp = scale_lr_wd_for_batch_and_horizon(
@@ -219,7 +314,21 @@ def test_batch_lr_theorem1_symmetric_horizon_scaling_and_backwards_compat():
     )
     assert cp["horizon_lr_scale"] == pytest.approx(0.5)
     assert cp["lr"] == pytest.approx(5e-4)
+    assert cp["weight_decay"] == 0.0
+    assert cp["wd_scale"] == 0.0
+    assert cp["beta2"] is None
     assert cp["cumulative_decay_exposure_ratio"] == pytest.approx(1.0)
+    assert "note" in cp
+
+    # Fixed target_steps with finite b_noise: increasing batch size monotonically increases LR (up to saturation)
+    sat_small = scale_lr_wd_for_batch_and_horizon(
+        1e-3, 0.1, 4096, 8192, base_steps=1000, target_steps=1000, b_noise=4096, horizon_rule="sqrt_t", optimizer="adamw"
+    )
+    sat_large = scale_lr_wd_for_batch_and_horizon(
+        1e-3, 0.1, 4096, 65536, base_steps=1000, target_steps=1000, b_noise=4096, horizon_rule="sqrt_t", optimizer="adamw"
+    )
+    assert sat_large["lr"] > sat_small["lr"] > 1e-3
+    assert sat_large["weight_decay"] < sat_small["weight_decay"] < 0.1
 
 
 def test_verify_scaling_ladder_with_and_without_trajectories():
@@ -240,7 +349,35 @@ def test_verify_scaling_ladder_with_and_without_trajectories():
     res_traj = verify_scaling_ladder(traj_rungs, max_collapse_rmse=0.05)
     assert res_traj["valid"] is True
     assert res_traj["checks"]["trajectory_collapse_ok"] is True
+    assert res_traj["checks"]["scale_regime_valid"] is True
     assert res_traj["universal_collapse"]["collapse_r2"] > 0.999
+
+    # Sequence tokens + unsorted steps must extract terminal D and terminal loss cleanly
+    unsorted_rungs = [
+        {
+            "N": r["params"],
+            "tokens": list(reversed([r["tokens"] * (s / r["steps"][-1]) for s in r["steps"]])),
+            "steps": list(reversed(r["steps"])),
+            "losses": list(reversed(r["losses"])),
+            "schedule": "cosine",
+        }
+        for r in runs
+    ]
+    res_unsorted = verify_scaling_ladder(unsorted_rungs, max_collapse_rmse=0.05)
+    assert res_unsorted["valid"] is True
+    assert res_unsorted["rungs"][-1]["loss"] == pytest.approx(runs[-1]["losses"][-1])
+
+    # Mixed schedules rejected
+    bad_mixed = [dict(traj_rungs[0]), dict(traj_rungs[1], schedule="wsd_linear"), dict(traj_rungs[2])]
+    with pytest.raises(ValueError, match="Mixed schedules"):
+        verify_scaling_ladder(bad_mixed)
+
+    # Micro-scale trajectory rungs fail scale_regime_valid
+    micro = make_synthetic_scaling_family(schedule="cosine", params_list=(5e5, 2e6, 8e6))
+    micro_rungs = [{"N": r["params"], "D": r["tokens"], "steps": r["steps"], "losses": r["losses"], "schedule": "cosine"} for r in micro]
+    res_micro = verify_scaling_ladder(micro_rungs)
+    assert res_micro["checks"]["scale_regime_valid"] is False
+    assert res_micro["valid"] is False
 
 
 def test_protocols_and_fixed_tpp_ladder_config():
@@ -258,6 +395,10 @@ def test_protocols_and_fixed_tpp_ladder_config():
         assert name in PROTOCOLS
         assert PROTOCOLS[name].lr_schedule in ("cosine", "wsd_linear")
         assert PROTOCOLS[name].lr_schedule != "constant"
+    assert PROTOCOL_METADATA["fixed-tpp-20-v1"]["token_budget_scope"] == "per_rung"
+    assert PROTOCOL_METADATA["fixed-tpp-20-v1"]["target_tpp_active"] == 20
+    assert PROTOCOL_METADATA["fixed-tpp-100-v1"]["token_budget_scope"] == "per_rung"
+    assert PROTOCOL_METADATA["fixed-tpp-100-v1"]["target_tpp_active"] == 100
 
     ladder = json.loads((ROOT / "configs" / "scaling" / "fixed_tpp_ladder.json").read_text(encoding="utf-8"))
     assert ladder["schema"] == "lmhub-fixed-tpp-ladder-v1"
@@ -267,7 +408,10 @@ def test_protocols_and_fixed_tpp_ladder_config():
     assert ladder["horizon_rule"] == "sqrt_t"
     assert ladder["tracks"]["tpp_20"]["lr_schedule"] == "cosine"
     assert ladder["tracks"]["tpp_100"]["lr_schedule"] == "wsd_linear"
+    assert ladder["families"] == ["baseline", "linear", "hybrid", "looped", "residual", "moe"]
     assert len(ladder["scale_rungs"]) == 4
+    for rung in ladder["scale_rungs"]:
+        assert abs(rung["dense_active_params"] - rung["active_params"]) / rung["active_params"] <= 0.05
 
     cells = ladder["cells"]
     assert len(cells) == 80
@@ -283,6 +427,10 @@ def test_protocols_and_fixed_tpp_ladder_config():
         assert cell["core_score"] is None
         assert cell["width"] // cell["depth"] == 64
         assert cell["width"] % cell["head_dim"] == 0
+        assert "d_ff" in cell and "vocab_size" in cell
+        if cell["optimizer"] == "pion":
+            assert cell["horizon_rule"] == "pion_lr_sqrt_t_no_wd"
+            assert cell["weight_decay"] == 0.0
 
 
 def test_owned_files_have_zero_forbidden_terms():

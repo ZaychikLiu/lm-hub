@@ -13,7 +13,7 @@ from typing import Any
 
 from lmhub.data.diagnostics import run_mds6_diagnostics
 from lmhub.data.eval import compare_against_noise_floor, paired_clustered_bootstrap
-from lmhub.protocol.fairness import FairnessLedger, evaluate_fairness_ledger
+from lmhub.protocol.fairness import _CRITICAL_ALERTS, FairnessLedger, evaluate_fairness_ledger
 
 
 def _finite_rank_value(val: Any, lower_is_better: bool) -> float:
@@ -28,13 +28,51 @@ def _finite_rank_value(val: Any, lower_is_better: bool) -> float:
 
 def _is_run_healthy(run: dict[str, Any]) -> bool:
     health = run.get("health") or {}
-    alerts = list(health.get("alerts", []))
-    critical = {"nan_inf", "grad_explosion", "activation_explosion"}
-    if any(a in critical for a in alerts):
+    alerts = list(health.get("alerts") or [])
+    if bool(health.get("spike_detected")) or any(str(a) in _CRITICAL_ALERTS for a in alerts):
         return False
-    final_loss = run.get("final_loss")
-    if final_loss is not None and not math.isfinite(float(final_loss)):
-        return False
+
+    for entry in run.get("health_curve") or ():
+        if not isinstance(entry, dict):
+            continue
+        if bool(entry.get("spike_detected")) or any(str(a) in _CRITICAL_ALERTS for a in (entry.get("alerts") or ())):
+            return False
+        gn = entry.get("pre_clip_grad_norm")
+        if gn is None:
+            gn = entry.get("grad_norm")
+        if gn is not None:
+            try:
+                gn_val = float(gn)
+            except (TypeError, ValueError):
+                return False
+            if not math.isfinite(gn_val) or gn_val > 100.0:
+                return False
+
+    for metric_key in ("final_loss", "val_loss", "val_bpb"):
+        val = run.get(metric_key)
+        if val is not None:
+            try:
+                fval = float(val)
+            except (TypeError, ValueError):
+                return False
+            if not math.isfinite(fval):
+                return False
+
+    curve_losses: list[float] = []
+    for pt in run.get("learning_curve") or ():
+        if isinstance(pt, dict) and pt.get("train_loss") is not None:
+            try:
+                lv = float(pt["train_loss"])
+            except (TypeError, ValueError):
+                return False
+            if not math.isfinite(lv):
+                return False
+            curve_losses.append(lv)
+    if len(curve_losses) >= 4:
+        med = statistics.median(curve_losses)
+        if max(curve_losses) > max(5.0 * abs(med), med + 10.0):
+            return False
+
     return True
 
 
@@ -148,10 +186,11 @@ def _extract_sample_vector(
     if metric_key == "val_bpb" and all(isinstance(r.get("val_bpb_samples"), Sequence) and len(r["val_bpb_samples"]) > 0 for r in runs):
         vals: list[float] = []
         clusters: list[int] = []
-        for seed_idx, (seed, r) in enumerate(zip(seeds, runs)):
-            for sample_idx, v in enumerate(r["val_bpb_samples"]):
+        for seed, r in zip(seeds, runs):
+            for v in r["val_bpb_samples"]:
                 vals.append(float(v))
-                clusters.append(seed_idx * 10000 + sample_idx)
+                # Cluster at seed granularity so intra-seed validation batches are not treated as independent seeds.
+                clusters.append(int(seed))
         return vals, clusters
     vals = [float(r[metric_key]) for r in runs]
     clusters = [int(s) for s in seeds[: len(vals)]]
@@ -199,6 +238,10 @@ def run_multiseed_crn(
     base_samples: list[float] | None = None
     if baseline_runs is not None:
         base_runs_list = list(baseline_runs)
+        if base_runs_list and all("seed" in br for br in base_runs_list):
+            by_seed = {int(br["seed"]): br for br in base_runs_list}
+            if all(s in by_seed for s in seed_list):
+                base_runs_list = [by_seed[s] for s in seed_list]
         if len(base_runs_list) == len(runs):
             base_samples, _ = _extract_sample_vector(base_runs_list, metric_key, seed_list)
     elif baseline_scores is not None:
@@ -244,7 +287,15 @@ def run_multiseed_crn(
 
     # Compute per-metric seed standard deviations when present on all seed runs.
     metric_seed_stds: dict[str, float] = {metric_key: float(std)}
-    for extra_key in ("val_loss", "mqar_acc", "induction_acc", "copy_induction", "state_tracking"):
+    for extra_key in (
+        "val_loss",
+        "mqar_acc",
+        "induction_acc",
+        "copy_induction",
+        "state_tracking",
+        "extrap_val_bpb",
+        "extrap_mqar_acc",
+    ):
         if all(extra_key in r and isinstance(r[extra_key], (int, float)) and math.isfinite(float(r[extra_key])) for r in runs):
             vals = [float(r[extra_key]) for r in runs]
             metric_seed_stds[extra_key] = float(statistics.stdev(vals)) if len(vals) >= 2 else 0.0
@@ -277,6 +328,11 @@ def run_multiseed_crn(
             {
                 "floor": float(random_chance_floor if random_chance_floor is not None else noise_stats["baseline_mean"]),
                 "noise_floor": float(noise_stats["noise_floor"]),
+                "delta_noise_band": (
+                    float(paired_boot.get("std_error", 0.0)) * float(z_threshold)
+                    if paired_boot is not None
+                    else float(std) * float(z_threshold)
+                ),
                 "z_score": float(noise_stats["z_score"]),
                 "above_noise_floor": above_noise_floor,
                 "clears_noise_floor": bool(noise_stats["clears_noise_floor"]),
@@ -300,6 +356,8 @@ def evaluate_run_fairness(
     anchor_tokens: float | None = None,
     cumulative_flops: float | None = None,
     expected_cumulative_flops: float | None = None,
+    cache_bytes_ratio: float | None = None,
+    anchor_protocol_valid: bool = True,
     losses: Sequence[float] | None = None,
     final_loss: float | None = None,
     max_grad_norm: float | None = None,
@@ -321,6 +379,9 @@ def evaluate_run_fairness(
     hpo_schedule: str | None = None,
     eval_mode: str = "unweighted_bpb_probe",
     probe_loss_weight_eval: float = 1.0,
+    is_anchor: bool = False,
+    max_rel_flops_err: float = 0.01,
+    max_rel_params_err: float | None = 0.15,
     seed: int = 42,
     mds6_trials: int = 8,
     mds6_bootstrap: int = 100,
@@ -350,6 +411,8 @@ def evaluate_run_fairness(
         anchor_tokens=anchor_tokens,
         cumulative_flops=cumulative_flops,
         expected_cumulative_flops=expected_cumulative_flops,
+        cache_bytes_ratio=cache_bytes_ratio,
+        anchor_protocol_valid=anchor_protocol_valid,
         losses=losses,
         final_loss=final_loss,
         max_grad_norm=max_grad_norm,
@@ -372,6 +435,9 @@ def evaluate_run_fairness(
         hpo_schedule=hpo_schedule,
         eval_mode=eval_mode,
         probe_loss_weight_eval=probe_loss_weight_eval,
+        is_anchor=is_anchor,
+        max_rel_flops_err=max_rel_flops_err,
+        max_rel_params_err=max_rel_params_err,
     )
     return {
         "mds6": mds6,

@@ -1,9 +1,12 @@
 import { z } from 'zod';
-import type { CiBounds, Ci95Value, FairnessLedger, Mds6AxisResult, Mds6Diagnostics, NoiseFloorInfo, LearningPoint, HealthSnapshot, CalibrationInfo, ParityCheckSummary, TripleAlignmentSummary, CoreTaskScore, IsoFlopRow, OptimizerRow, ParityRow, ScalingRung, ScalingModel, MuPWidthRow, MuPSlope, MuPData, RooflineRow, PrefillCrossoverRow, SpecDecodeRow, PdTurnRow, PdDisaggRow, ParallelismPlan, KvWallPoint, KvWallBlock, KernelCapabilities, T2WeightsCell, T2WeightsManifest, FixedTppScaleRung, FixedTppTrack, FixedTppCell, FixedTppLadderManifest, UniversalScheduleFit, UniversalScalingReference, MultimodalDemo, SystemsData, AblationArm, AblationSuite, ConjectureLab, DlmCurveSeries, VerticalTracks, BenchmarkData, PresetRecord, PluginRecord, DomainInfo, DesignMilestone, EngineeringRule, ResearchAtlas, T3BudgetSpec, T3Cell, T3ScalingManifest, ArenaCard } from './types';
+import type { CiBounds, Ci95Value, FairnessLedger, Mds6AxisResult, Mds6Diagnostics, NoiseFloorInfo, LearningPoint, HealthSnapshot, CalibrationInfo, ParityCheckSummary, TripleAlignmentSummary, CoreTaskScore, IsoFlopRow, OptimizerRow, ParityRow, ScalingRung, ScalingModel, MuPWidthRow, MuPSlope, MuPData, RooflineRow, PrefillCrossoverRow, SpecDecodeRow, PdTurnRow, PdDisaggRow, ParallelismPlan, KvWallPoint, KvWallBlock, KernelCapabilities, T2WeightsCell, T2WeightsManifest, FixedTppScaleRung, FixedTppTrack, FixedTppCell, FixedTppLadderManifest, UniversalScheduleFit, UniversalScalingReference, MultimodalDemo, SystemsData, AblationArm, AblationSuite, ConjectureLab, DlmCurveSeries, VerticalTracks, BenchmarkData, PresetRecord, PluginRecord, DomainInfo, DesignMilestone, EngineeringRule, ResearchAtlas, T3BudgetSpec, T3Cell, T3ScalingManifest, ArenaCard, CoreResults, AblationsPayload, LabsTracksPayload, ScalingSystemsPayload, SearchIndex } from './types';
 
 export const FairnessLedgerSchema: z.ZodType<FairnessLedger> = z.object({
   schema: z.string().optional(),
   admitted: z.boolean(),
+  protocol_valid: z.boolean().optional(),
+  vs_anchor: z.string().optional(),
+  is_anchor: z.boolean().optional(),
   badge: z.string(),
   eval_mode: z.string().optional(),
   triple_aligned: z.boolean().optional(),
@@ -72,6 +75,7 @@ export const NoiseFloorSchema: z.ZodType<number | NoiseFloorInfo> = z.union([
   z.object({
     floor: z.number().finite().optional(),
     noise_floor: z.number().finite().optional(),
+    delta_noise_band: z.number().finite().optional(),
     z_score: z.number().finite().optional(),
     above_noise_floor: z.boolean().optional(),
     clears_noise_floor: z.boolean().optional(),
@@ -334,15 +338,19 @@ export const IsoFlopRowSchema: z.ZodType<IsoFlopRow> = z.object({
 
 export const OptimizerRowSchema: z.ZodType<OptimizerRow> = z.object({
   optimizer: z.string(),
-  config_fingerprint: z.string(),
+  config_fingerprint: z.string().optional(),
   val_loss: z.number().finite(),
   val_bpb: z.number().finite(),
+  delta_val_bpb: z.number().finite().optional(),
   mqar_acc: z.number().finite(),
   induction_acc: z.number().finite(),
   tokens_per_sec: z.number().finite(),
-  max_attn_logit: z.number().finite(),
+  max_attn_logit: z.number().finite().optional(),
   update_to_weight_rms: z.number().finite(),
   effective_rank: z.number().finite(),
+  admitted: z.boolean().optional(),
+  optimizer_step_flops_overhead_pct: z.number().finite().optional(),
+  fairness: z.union([z.lazy(() => FairnessLedgerSchema), z.null()]).optional(),
   throughput_scope: z.string().optional(),
   learning_curve: z.array(z.lazy(() => LearningPointSchema)),
   health: z.lazy(() => HealthSnapshotSchema).optional(),
@@ -642,6 +650,31 @@ export const AblationArmSchema: z.ZodType<AblationArm> = z.object({
   ci_95: Ci95Schema.optional(),
   ci_low: z.number().finite().optional(),
   ci_high: z.number().finite().optional(),
+  delta_ci_95: z.union([
+    z.object({
+      ci_low: z.number().finite().optional(),
+      ci_high: z.number().finite().optional(),
+      std_error: z.number().finite().optional(),
+    }).passthrough(),
+    z.null(),
+  ]).optional(),
+  paired_bootstrap: z.union([
+    z.object({
+      mean_diff: z.number().finite().optional(),
+      ci_low: z.number().finite().optional(),
+      ci_high: z.number().finite().optional(),
+      p_value: z.number().finite().optional(),
+      significant: z.boolean().optional(),
+      std_error: z.number().finite().optional(),
+    }).passthrough(),
+    z.null(),
+  ]).optional(),
+  extrap_val_bpb: z.number().finite().optional(),
+  optimizer_step_flops_overhead_pct: z.number().finite().optional(),
+  tuned_lr: z.number().finite().optional(),
+  tuned_wd: z.number().finite().optional(),
+  horizon_rule: z.string().optional(),
+  lr_schedule_requested: z.string().optional(),
   seed_std: z.union([z.number().finite(), z.record(z.string(), z.number().finite())]).optional(),
   fairness: z.union([z.lazy(() => FairnessLedgerSchema), z.null()]).optional(),
   mds6: z.union([z.lazy(() => Mds6DiagnosticsSchema), z.null()]).optional(),
@@ -669,6 +702,7 @@ export const AblationSuiteSchema: z.ZodType<AblationSuite> = z.object({
 export const ConjectureLabSchema: z.ZodType<ConjectureLab> = z.object({
   id: z.string(),
   title: z.string(),
+  zh_title: z.string().optional(),
   category: z.string(),
   source_provenance: z.string(),
   hypothesis: z.string(),
@@ -815,6 +849,18 @@ export const UniversalScheduleFitSchema: z.ZodType<UniversalScheduleFit> = z.obj
     schedule: z.string().optional(),
     extrapolation_valid: z.boolean(),
     warnings: z.array(z.string()),
+  }).passthrough().optional(),
+  scale_trajectories: z.array(z.object({
+    params: z.number().finite(),
+    compute: z.number().finite(),
+    steps: z.array(z.number().finite()),
+    losses: z.array(z.number().finite()),
+  }).passthrough()).optional(),
+  held_out_trajectory: z.object({
+    params: z.number().finite(),
+    compute: z.number().finite(),
+    steps: z.array(z.number().finite()),
+    losses: z.array(z.number().finite()),
   }).passthrough().optional(),
 }).passthrough();
 
@@ -1061,7 +1107,130 @@ export const ArenaCardSchema: z.ZodType<ArenaCard> = z.object({
 }).passthrough(),
 }).passthrough();
 
+const IsoFlopSectionSchema = z.object({
+  tier: z.string().optional(),
+  tier_label: z.string().optional(),
+  anchor: z.string().optional(),
+  anchor_flops_per_token: z.number().finite().optional(),
+  batch_size: z.number().finite().optional(),
+  dataset: z.record(z.string(), z.unknown()).optional(),
+  preflight_tolerance: z.number().finite().optional(),
+  cumulative_tolerance: z.number().finite().optional(),
+  cost_scope: z.string().optional(),
+  eval_mode: z.string().optional(),
+  noise_floor: NoiseFloorSchema.optional(),
+  results: z.array(z.lazy(() => IsoFlopRowSchema)),
+  baseline: z.string().optional(),
+  scope: z.string().optional(),
+}).passthrough();
+
+const OptimizersSectionSchema = z.object({
+  results: z.array(z.lazy(() => OptimizerRowSchema)),
+}).passthrough();
+
+const ParitySectionSchema = z.object({
+  precision: z.record(z.string(), z.unknown()).optional(),
+  precision_scope: z.string().optional(),
+  results: z.array(z.lazy(() => ParityRowSchema)),
+}).passthrough();
+
+const ScalingSectionSchema = z.object({
+  tier: z.string().optional(),
+  seed: z.number().finite().optional(),
+  results: z.array(z.lazy(() => ScalingModelSchema)),
+  scope: z.string().optional(),
+  budget_scope: z.string().optional(),
+}).passthrough();
+
+const AblationsSectionSchema = z.object({
+  suite_count: z.number().finite().optional(),
+  suites: z.union([z.record(z.string(), z.lazy(() => AblationSuiteSchema)), z.array(z.lazy(() => AblationSuiteSchema))]),
+}).passthrough();
+
+const ConjecturesSectionSchema = z.object({
+  schema: z.string(),
+  lab_count: z.number().finite(),
+  labs: z.union([z.record(z.string(), z.lazy(() => ConjectureLabSchema)), z.array(z.lazy(() => ConjectureLabSchema))]),
+}).passthrough();
+
+export const ObservatoryMetaSchema = z.object({
+  version: z.string(),
+  preset_count: z.number().finite(),
+  optimizer_count: z.number().finite(),
+  ablation_suite_count: z.number().finite(),
+  conjecture_lab_count: z.number().finite(),
+  family_count: z.number().finite(),
+  rule_count: z.number().finite(),
+}).passthrough();
+
+export const CoreResultsSchema: z.ZodType<CoreResults> = z.object({
+  schema: z.string().optional(),
+  meta: ObservatoryMetaSchema,
+  config_defaults: z.record(z.string(), z.unknown()).optional(),
+  isoflop: IsoFlopSectionSchema,
+  optimizers: OptimizersSectionSchema,
+  parity: ParitySectionSchema,
+}).passthrough();
+
+export const AblationsPayloadSchema: z.ZodType<AblationsPayload> = z.object({
+  schema: z.string().optional(),
+  meta: ObservatoryMetaSchema,
+  ablations: AblationsSectionSchema,
+}).passthrough();
+
+export const LabsTracksPayloadSchema: z.ZodType<LabsTracksPayload> = z.object({
+  schema: z.string().optional(),
+  meta: ObservatoryMetaSchema,
+  conjectures: ConjecturesSectionSchema,
+  vertical_tracks: z.lazy(() => VerticalTracksSchema),
+}).passthrough();
+
+export const ScalingSystemsPayloadSchema: z.ZodType<ScalingSystemsPayload> = z.object({
+  schema: z.string().optional(),
+  meta: ObservatoryMetaSchema,
+  scaling: ScalingSectionSchema,
+  mup: z.lazy(() => MuPDataSchema),
+  systems: z.lazy(() => SystemsDataSchema),
+  universal_scaling_reference: z.lazy(() => UniversalScalingReferenceSchema).optional(),
+}).passthrough();
+
+export const SearchIndexSchema: z.ZodType<SearchIndex> = z.object({
+  schema: z.string().optional(),
+  meta: ObservatoryMetaSchema,
+  presets: z.array(z.object({
+    name: z.string(),
+    title: z.string(),
+    family: z.string(),
+    track: z.string(),
+  }).passthrough()),
+  suites: z.array(z.object({
+    suite: z.string(),
+    title: z.string(),
+    axis: z.string(),
+    anchor_arm: z.string(),
+  }).passthrough()),
+  labs: z.array(z.object({
+    id: z.string(),
+    title: z.string(),
+    zh_title: z.string(),
+    category: z.string(),
+    verdict: z.string(),
+  }).passthrough()),
+  rules: z.array(z.object({
+    rank: z.number().finite().optional(),
+    domain: z.string(),
+    zh_domain: z.string(),
+    rule: z.string(),
+  }).passthrough()),
+  optimizers: z.array(z.string()),
+}).passthrough();
+
 export function parseBenchmarkData(raw: unknown): z.infer<typeof BenchmarkDataSchema> { return BenchmarkDataSchema.parse(raw); }
+export function parseCoreResults(raw: unknown): CoreResults { return CoreResultsSchema.parse(raw); }
+export function parseAblationsPayload(raw: unknown): AblationsPayload { return AblationsPayloadSchema.parse(raw); }
+export function parseLabsTracksPayload(raw: unknown): LabsTracksPayload { return LabsTracksPayloadSchema.parse(raw); }
+export function parseScalingSystemsPayload(raw: unknown): ScalingSystemsPayload { return ScalingSystemsPayloadSchema.parse(raw); }
+export function parseSearchIndex(raw: unknown): SearchIndex { return SearchIndexSchema.parse(raw); }
 export function parseResearchAtlas(raw: unknown): z.infer<typeof ResearchAtlasSchema> { return ResearchAtlasSchema.parse(raw); }
 export function parseT2Scaling(raw: unknown): z.infer<typeof T2WeightsManifestSchema> { return T2WeightsManifestSchema.parse(raw); }
 export function parseT3Scaling(raw: unknown): z.infer<typeof T3ScalingManifestSchema> { return T3ScalingManifestSchema.parse(raw); }

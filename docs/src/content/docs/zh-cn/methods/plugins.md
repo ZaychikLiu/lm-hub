@@ -1,6 +1,6 @@
 ---
 title: 即插即用方法插件开发指南
-description: 基于 method.json 清单与模块钩子零改动扩展 LM Hub（v0.7 已内置 16 个参考插件）。
+description: 基于 method.json 清单与模块钩子零改动扩展 LM Hub（v0.8 已内置 16 个参考插件）。
 ---
 
 通过 `lmhub/methods/<name>/` 插件接口，开发者无需修改共享核心 `lmhub/models/lm.py` 与 `config.py`，即可注入全新的序列混合器、FFN、整块 Block、训练阶段配置或整套模型架构。
@@ -22,7 +22,7 @@ description: 基于 method.json 清单与模块钩子零改动扩展 LM Hub（v0
 
 ## 标准模块钩子（`lmhub/models/plugins.py`）
 
-LM Hub 通过模块级钩子加载插件（非基类继承），
+LM Hub 通过模块级钩子加载插件（非基类继承）：
 
 | 钩子名称 | 类型/签名 | 作用 |
 |---|---|---|
@@ -50,7 +50,7 @@ def init(model):
             setattr(p, "_lmhub_role", "gate_1d")
 ```
 
-使用以下命令检查发现的插件。
+使用以下命令检查发现的插件：
 
 ```bash
 python3 -m lmhub plugins --audit

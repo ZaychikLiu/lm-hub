@@ -24,6 +24,9 @@ class ZeroCenteredRMSNorm(RMSNorm):
     def __init__(self, dim: int, eps: float = 1e-6):
         super().__init__(dim, eps)
         nn.init.zeros_(self.weight)
+        # Offset parameter is centered around 0 (effective scale 1 + weight), so
+        # decoupled weight decay pulls the effective scale toward 1 rather than 0.
+        self.weight._lmhub_allow_wd = True
 
     def forward(self, x: Tensor) -> Tensor:
         return _rms(x, self.eps) * (1.0 + self.weight).to(x.dtype)

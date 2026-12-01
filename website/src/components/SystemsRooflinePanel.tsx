@@ -5,6 +5,7 @@ import { fmtBytes, fmtNum, fmtPct } from '../lib/math';
 import { KvWallChart } from './KvWallChart';
 import { hardwareProfiles, estimateRoofline, ceilingTflops, groupHardwareByVendor, hardwareLabel } from '../lib/roofline';
 import type { Precision, HardwareProfile, RooflineArch } from '../lib/roofline';
+import { EpistemicBadge } from './EpistemicBadge';
 
 const KERNEL_CAP_LABELS: Record<string, string> = {
   torch: 'PyTorch',
@@ -84,9 +85,12 @@ return (
           <div className="card" style={{ padding: 14 }}>
             <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
               <div>
-                <strong style={{ fontSize: 13.5, color: 'var(--ink-strong)', display: 'block' }}>
-                  {t(lang, 'hardwareLabel')} ({allHwKeys.length} {tr('targets', '款加速器')})
-                </strong>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                  <strong style={{ fontSize: 13.5, color: 'var(--ink-strong)' }}>
+                    {t(lang, 'hardwareLabel')} ({allHwKeys.length} {tr('targets', '款加速器')})
+                  </strong>
+                  <EpistemicBadge kind="analytical" lang={lang} detail={`${allHwKeys.length} GPUs`} />
+                </div>
                 {activeProfile && (
                   <div className="mono" style={{ fontSize: 12, color: 'var(--muted)', marginTop: 3 }}>
                     {hardwareLabel(activeProfile.id)} · {activeProfile.memoryGb} GB HBM · {activeProfile.bandwidthTb} TB/s · BF16 {activeProfile.bf16}T
@@ -158,7 +162,7 @@ return (
                 )}
               </div>
               <div className="table-wrap">
-                <table className="ed-table">
+                <table className="ed-table compact-first">
                   <thead>
                     <tr>
                       <th className="num">{tr('Seq Len', '序列长度')}</th>
@@ -260,7 +264,7 @@ return (
                 {t(lang, 'pdHeading')}
               </h3>
               <div className="table-wrap" style={{ marginBottom: 16 }}>
-                <table className="ed-table">
+                <table className="ed-table compact-first">
                   <thead>
                     <tr>
                       <th className="num">{tr('Input Len', '输入长度')}</th>
@@ -399,7 +403,19 @@ function InteractiveRoofline({ hwId, profiles, lang }: { hwId: string; profiles:
       <text x={x(model.ridge)} y={y(model.peak) - 12} textAnchor="middle" fill="var(--ink-strong)" fontSize={11}>{tr('Ridge', '屋脊拐点')} {fmtNum(model.ridge, 1)} FLOP/B</text>
       <text x={650} y={y(model.peak) + 17} textAnchor="end" fill="var(--muted)" fontSize={11}>{tr('Compute ceiling', '算力上限')} {model.peak} TFLOP/s</text>
       <text x={90} y={280} fill="var(--muted)" fontSize={11}>{tr('Bandwidth ramp', '带宽斜坡')} · {hw.bandwidthTb} TB/s</text>
-      {[model.prefill, model.decode].map((point, i) => <g key={point.phase}><circle cx={x(point.ai)} cy={y(point.tflops)} r={7} fill={i === 0 ? 'var(--purple)' : 'var(--blue)'} tabIndex={0}><title>{`${point.phase}: ${fmtNum(point.ai, 2)} FLOP/B; ${fmtNum(point.tflops, 2)} TFLOP/s; ${point.bottleneck}`}</title></circle><text x={x(point.ai)} y={y(point.tflops) + 28 + i * 14} textAnchor="middle" fill={i === 0 ? 'var(--purple)' : 'var(--blue)'} fontSize={12}>{point.phase}</text></g>)}
+      {[model.prefill, model.decode].map((point, i) => {
+        const px = x(point.ai);
+        const py = y(point.tflops);
+        const labelY = py > 248 ? py - 14 - i * 14 : py + 24 + i * 14;
+        return (
+          <g key={point.phase}>
+            <circle cx={px} cy={py} r={7} fill={i === 0 ? 'var(--purple)' : 'var(--blue)'} tabIndex={0}>
+              <title>{`${point.phase}: ${fmtNum(point.ai, 2)} FLOP/B; ${fmtNum(point.tflops, 2)} TFLOP/s; ${point.bottleneck}`}</title>
+            </circle>
+            <text x={px} y={labelY} textAnchor="middle" fill={i === 0 ? 'var(--purple)' : 'var(--blue)'} fontSize={12}>{point.phase}</text>
+          </g>
+        );
+      })}
       <text x={350} y={348} textAnchor="middle" fill="var(--muted)" fontSize={12}>{tr('Arithmetic intensity (FLOP/byte, log)', '算术强度 (FLOP/byte, 对数)')}</text>
       <text transform="translate(16 175) rotate(-90)" textAnchor="middle" fill="var(--muted)" fontSize={12}>{tr('Throughput (TFLOP/s, log)', '有效吞吐 (TFLOP/s, 对数)')}</text>
     </svg>

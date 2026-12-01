@@ -157,7 +157,7 @@ def scale_lr_wd_for_batch_and_horizon(
         )
     batch_lr_scale = linear_factor if optimizer == "sgd" else math.sqrt(linear_factor)
     step_ratio = steps_base / steps_target
-    horizon_ratio = step_ratio / batch_ratio
+    horizon_ratio = step_ratio
     if horizon_rule == "wd_only":
         horizon_lr_scale = 1.0
     elif horizon_rule == "sqrt_t":
@@ -168,11 +168,23 @@ def scale_lr_wd_for_batch_and_horizon(
     lr_scale = batch_lr_scale * horizon_lr_scale
     scaled_lr = float(base_lr) * lr_scale
 
-    wd_scale = step_ratio / lr_scale
-    scaled_wd = float(base_wd) * wd_scale
-    scaled_beta2 = float(base_beta2 ** batch_ratio)
+    is_norm_preserving = optimizer in {"pion", "muonh"}
+    if is_norm_preserving:
+        wd_scale = 0.0
+        scaled_wd = 0.0
+        decay_exposure_ratio = 1.0
+    else:
+        wd_scale = step_ratio / lr_scale
+        scaled_wd = float(base_wd) * wd_scale
+        decay_exposure_ratio = (
+            (scaled_lr * scaled_wd * steps_target) / (base_lr * base_wd * steps_base)
+            if base_wd > 0
+            else 1.0
+        )
 
-    return {
+    scaled_beta2: float | None = None if optimizer == "pion" else float(base_beta2 ** batch_ratio)
+
+    out: dict[str, Any] = {
         "lr": scaled_lr,
         "weight_decay": scaled_wd,
         "beta2": scaled_beta2,
@@ -186,11 +198,7 @@ def scale_lr_wd_for_batch_and_horizon(
         "step_ratio": float(step_ratio),
         "base_steps": float(steps_base),
         "target_steps": float(steps_target),
-        "cumulative_decay_exposure_ratio": (
-            (scaled_lr * scaled_wd * steps_target) / (base_lr * base_wd * steps_base)
-            if base_wd > 0
-            else 1.0
-        ),
+        "cumulative_decay_exposure_ratio": float(decay_exposure_ratio),
         "optimizer": optimizer,
         "b_noise": b_noise,
         "assumptions": {
@@ -198,6 +206,16 @@ def scale_lr_wd_for_batch_and_horizon(
             "horizon_rule": horizon_rule,
             "horizon_ratio": float(horizon_ratio),
             "horizon_lr_scale": float(horizon_lr_scale),
-            "wd_rule": "invariant cumulative decay exposure lr * wd * steps",
+            "wd_rule": (
+                "zero_weight_decay_norm_preserving_invariance"
+                if is_norm_preserving
+                else "invariant cumulative decay exposure lr * wd * steps"
+            ),
         },
     }
+    if is_norm_preserving:
+        out["note"] = (
+            f"Norm-preserving optimizer {optimizer!r} operates on invariant spectral/hyperball manifolds; "
+            "weight_decay and wd_scale are forced to 0.0."
+        )
+    return out

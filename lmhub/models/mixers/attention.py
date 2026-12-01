@@ -7,10 +7,22 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from ..config import LMConfig
-from ..norms import RMSNorm, ParamFreeRMSNorm
+from ..norms import RMSNorm, ParamFreeRMSNorm, build_norm
 from ..macro.moe import ResidualShortConv1d
 from ..pe import RotaryEmbedding, RoPE2D, GRAPERotaryEmbedding, DroPE, InklingRelPosBias, apply_rotary_emb, build_alibi_bias
 from .modifiers import OutputGate, CausalShortConv1d, DiffAttnV2, apply_learnable_sink, apply_xsa, _safe_float
+
+
+def _is_fake(x: Tensor) -> bool:
+    from torch._subclasses.fake_tensor import FakeTensor
+    return isinstance(x, FakeTensor) or x.device.type == "meta"
+
+
+def _build_qk_norm(config: LMConfig, dim: int) -> nn.Module:
+    if getattr(config, "qk_norm_param_free", False):
+        return ParamFreeRMSNorm(dim, config.norm_eps)
+    norm_type = "gated_norm" if config.norm == "gatednorm" else config.norm
+    return build_norm(norm_type, dim, config.norm_eps)
 
 
 def effective_swa_window(cfg: LMConfig, seq_len_s: int) -> int:
@@ -306,7 +318,6 @@ class StandardAttentionMixer(nn.Module):
         self.conv_on_attn_kv = bool(getattr(config, "conv_on_attn_kv", False))
         self.conv_on_attn_out = bool(getattr(config, "conv_on_attn_out", False))
         self.q_scale = float(getattr(config, "q_scale", 1.0))
-        norm_cls = ParamFreeRMSNorm if getattr(config, "qk_norm_param_free", False) else RMSNorm
         if self.is_shared_kv_consumer:
             self.k_proj = None
             self.v_proj = None
@@ -336,9 +347,9 @@ class StandardAttentionMixer(nn.Module):
             else:
                 self.k_conv = nn.Identity()
                 self.v_conv = nn.Identity()
-            self.k_norm = norm_cls(self.head_dim, config.norm_eps) if config.qk_norm or config.key_norm_only or mixer_type == "gva" else nn.Identity()
-            self.v_norm = norm_cls(self.head_dim, config.norm_eps) if config.v_norm else nn.Identity()
-        self.q_norm = norm_cls(self.head_dim, config.norm_eps) if config.qk_norm and not config.key_norm_only else nn.Identity()
+            self.k_norm = _build_qk_norm(config, self.head_dim) if config.qk_norm or config.key_norm_only or mixer_type == "gva" else nn.Identity()
+            self.v_norm = _build_qk_norm(config, self.head_dim) if config.v_norm else nn.Identity()
+        self.q_norm = _build_qk_norm(config, self.head_dim) if config.qk_norm and not config.key_norm_only else nn.Identity()
         self.r_proj = nn.Linear(config.d_model, self.n_heads * self.head_dim, bias=False) if mixer_type == "parallax" else None
         if getattr(config, "talking_heads", False):
             self.talking_pre = nn.Parameter(torch.eye(self.n_heads))
@@ -368,6 +379,8 @@ class StandardAttentionMixer(nn.Module):
         self.q2_proj = nn.Linear(config.d_model, self.n_heads * self.head_dim, bias=False) if config.use_softdelta else None
         self.delta_logit = nn.Parameter(torch.zeros(self.n_heads)) if config.use_softdelta else None
         self.value_embed = nn.Embedding(config.vocab_size, self.n_kv_heads * self.head_dim) if _has_value_embed(config, layer_idx) else None
+        if self.value_embed is not None:
+            nn.init.normal_(self.value_embed.weight, mean=0.0, std=config.init_std)
         self.ve_canon = ResidualShortConv1d(self.n_kv_heads * self.head_dim, config.conv_kernel_size) if getattr(config, "canon_ve", False) and self.value_embed is not None else None
         self.inkling = InklingRelPosBias(config.d_model, self.n_heads,
             d_rel=getattr(config, "inkling_d_rel", 16), rel_extent=getattr(config, "inkling_rel_extent", 128),
@@ -557,7 +570,13 @@ class StandardAttentionMixer(nn.Module):
         t, s = q.shape[-2], k.shape[-2]
         if t > s:
             raise ValueError("Query length cannot exceed key/value length")
+        kv_quant = getattr(cfg, "kv_quant_mode", "none")
         k, v = _expand_heads(k, self.n_heads), _expand_heads(v, self.n_heads)
+        if kv_quant != "none" and not _is_fake(k):
+            from ...optim.precision import quantize_kv_cache
+            kq, vq = quantize_kv_cache(k, v, kv_quant, group_size=min(16, s))
+            k = k + (kq - k).detach()
+            v = v + (vq - v).detach()
         if t != s and (getattr(cfg, "key_offset", False) or self._is_pko_active()):
             raise NotImplementedError("key_offset and PKO do not support un-cached t != s incremental decode")
         if getattr(cfg, "paired_heads", False):
@@ -571,6 +590,7 @@ class StandardAttentionMixer(nn.Module):
                     and not cfg.learnable_sink and not cfg.use_xsa
                     and not cfg.use_softdelta and not cfg.use_diff_attn_v2
                     and cfg.output_gate == "none" and _attn_softcap(cfg) == 0
+                    and kv_quant == "none"
                     and not getattr(cfg, "paired_heads", False)
                     and not getattr(cfg, "talking_heads", False))
         if cfg.backend not in {"reference", "reference_cpu", "eager"} and standard:
@@ -776,9 +796,8 @@ class MLAMixer(nn.Module):
         else:
             self.register_parameter("ssmax_scale", None)
         self.q_scale = float(getattr(config, "q_scale", 1.0))
-        norm_cls = ParamFreeRMSNorm if getattr(config, "qk_norm_param_free", False) else RMSNorm
-        self.q_norm = norm_cls(d, config.norm_eps) if config.mla_qk_norm else nn.Identity()
-        self.k_norm = norm_cls(d, config.norm_eps) if config.mla_qk_norm else nn.Identity()
+        self.q_norm = _build_qk_norm(config, d) if config.mla_qk_norm else nn.Identity()
+        self.k_norm = _build_qk_norm(config, d) if config.mla_qk_norm else nn.Identity()
         self.out_proj = nn.Linear(h * vd, config.d_model, bias=False)
         self.output_gate = OutputGate(config.d_model, h, vd, config.output_gate)
         if getattr(config, "attn_head_gate_zero_init", False) and self.output_gate.proj is not None:
@@ -786,6 +805,8 @@ class MLAMixer(nn.Module):
             if self.output_gate.proj.bias is not None:
                 nn.init.zeros_(self.output_gate.proj.bias)
         self.value_embed = nn.Embedding(config.vocab_size, config.n_kv_heads * vd) if _has_value_embed(config, layer_idx) else None
+        if self.value_embed is not None:
+            nn.init.normal_(self.value_embed.weight, mean=0.0, std=config.init_std)
         self.ve_canon = ResidualShortConv1d(config.n_kv_heads * vd, config.conv_kernel_size) if getattr(config, "canon_ve", False) and self.value_embed is not None else None
         self.last_telemetry = {}
 

@@ -24,10 +24,10 @@
   "internetUsed": false,
   "llms": [],
   "methodId": "loop_circle",
-  "modelHash": "88be4ad80ccebe4f",
+  "modelHash": "1177ea6007a319ee",
   "noveltySummary": "Tied depth with circle recurrence.",
   "protocolHash": "ffc080f4172eaa1c4679abee7524dbe4cbc700ac1ca3b0cbf8561bc1430c1490",
-  "record_fingerprint": "f890e5cba7db2a4d7c0535c20bbc89cd83568563fb2d32f21aa2ea05d6a0080f",
+  "record_fingerprint": "3fbc4fcb585a152b698e0f5e65c7958d79cc267785000000a6e626b13c16f7fc",
   "researchers": [],
   "runIds": [
     "t0_v2_loop_circle"
@@ -40,12 +40,12 @@
   "track": "dense",
   "verification": "t0-measured",
   "verificationMetrics": {
-    "dev_bpb": 2.8192443503775344,
-    "fairness_badge": "DISQUALIFIED",
+    "dev_bpb": 2.81924,
+    "fairness_badge": "INFERIOR",
     "flops_per_token": 523733.48828125,
     "induction_acc": 0.140625,
-    "mds6_composite": 0.22859519809754794,
-    "mqar_acc": 0.057291666666666664,
+    "mds6_composite": 0.231581,
+    "mqar_acc": 0.0572917,
     "params_total": 17809
   }
 }

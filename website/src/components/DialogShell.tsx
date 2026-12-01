@@ -1,60 +1,105 @@
-import { useEffect, useRef, type ReactNode } from 'react';
+import React, { useEffect, useRef } from 'react';
+import { createPortal } from 'react-dom';
 
 interface DialogShellProps {
-  children: ReactNode;
-  label: string;
+  open: boolean;
   onClose: () => void;
-  drawer?: boolean;
+  ariaLabel: string;
+  children: React.ReactNode;
+  dialogClassName?: string;
+  backdropClassName?: string;
 }
 
-const dialogStack: symbol[] = [];
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
 
-/** Mounted only while open; keeps keyboard focus in the topmost dialog and restores its opener. */
-export function DialogShell({ children, label, onClose, drawer = false }: DialogShellProps) {
-  const panel = useRef<HTMLDivElement>(null);
-  const close = useRef(onClose);
-  close.current = onClose;
+export const DialogShell: React.FC<DialogShellProps> = ({
+  open,
+  onClose,
+  ariaLabel,
+  children,
+  dialogClassName = 'dialog-card',
+  backdropClassName = 'dialog-backdrop',
+}) => {
+  const cardRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
   useEffect(() => {
-    const token = Symbol('dialog');
-    dialogStack.push(token);
-    const isTop = () => dialogStack[dialogStack.length - 1] === token;
-    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const previousOverflow = document.body.style.overflow;
+    if (!open) return;
+    const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const appRoot = document.getElementById('obs-app-root');
+    if (appRoot) appRoot.setAttribute('inert', '');
+
+    const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
-    const focusable = () => Array.from(panel.current?.querySelectorAll<HTMLElement>(
-      'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex="0"]',
-    ) ?? []).filter((el) => el.getClientRects().length > 0);
-    if (!panel.current?.contains(document.activeElement)) (focusable()[0] ?? panel.current)?.focus();
-    const keydown = (event: KeyboardEvent) => {
-      if (!isTop()) return;
-      if (event.key === 'Escape') { event.preventDefault(); close.current(); }
-      if (event.key !== 'Tab') return;
-      const items = focusable();
-      const first = items[0];
-      const last = items[items.length - 1];
-      if (!first || !last) { event.preventDefault(); panel.current?.focus(); return; }
-      if (event.shiftKey && (document.activeElement === first || document.activeElement === panel.current)) {
-        event.preventDefault(); last.focus();
-      } else if (!event.shiftKey && (document.activeElement === last || !panel.current?.contains(document.activeElement))) {
-        event.preventDefault(); first.focus();
+
+    const focusTimer = window.setTimeout(() => {
+      const card = cardRef.current;
+      if (!card) return;
+      const first = card.querySelector<HTMLElement>(FOCUSABLE_SELECTOR);
+      (first ?? card).focus();
+    }, 0);
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onCloseRef.current();
+        return;
+      }
+      if (e.key !== 'Tab' || !cardRef.current) return;
+      const nodes = Array.from(cardRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+        (el) => el.offsetParent !== null || el === document.activeElement,
+      );
+      if (nodes.length === 0) {
+        e.preventDefault();
+        return;
+      }
+      const first = nodes[0];
+      const last = nodes[nodes.length - 1];
+      if (!first || !last) return;
+      if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
       }
     };
-    const focusin = (event: FocusEvent) => {
-      if (!isTop()) return;
-      if (event.target instanceof Node && !panel.current?.contains(event.target)) (focusable()[0] ?? panel.current)?.focus();
-    };
-    document.addEventListener('focusin', focusin);
-    document.addEventListener('keydown', keydown);
+
+    window.addEventListener('keydown', handleKeyDown);
     return () => {
-      const idx = dialogStack.lastIndexOf(token);
-      if (idx >= 0) dialogStack.splice(idx, 1);
-      document.removeEventListener('keydown', keydown);
-      document.removeEventListener('focusin', focusin);
-      if (dialogStack.length === 0) document.body.style.overflow = previousOverflow;
-      if (opener?.isConnected) opener.focus();
+      window.clearTimeout(focusTimer);
+      window.removeEventListener('keydown', handleKeyDown);
+      document.body.style.overflow = prevOverflow;
+      if (appRoot) appRoot.removeAttribute('inert');
+      if (prev && typeof prev.focus === 'function') prev.focus();
     };
-  }, []);
-  return <div className={drawer ? 'drawer-backdrop' : 'modal-backdrop'} onClick={onClose}>
-    <div ref={panel} className={drawer ? 'drawer-panel' : 'modal-dialog'} role="dialog" aria-modal="true" aria-label={label} tabIndex={-1} onClick={(event) => event.stopPropagation()}>{children}</div>
-  </div>;
-}
+  }, [open]);
+
+  if (!open) return null;
+
+  const dialogTree = (
+    <div
+      className={backdropClassName}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onCloseRef.current();
+      }}
+    >
+      <div
+        ref={cardRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={ariaLabel}
+        tabIndex={-1}
+        className={dialogClassName}
+      >
+        {children}
+      </div>
+    </div>
+  );
+
+  return typeof document !== 'undefined' && document.body
+    ? createPortal(dialogTree, document.body)
+    : dialogTree;
+};

@@ -127,10 +127,36 @@ def _local_tensor(t: Tensor) -> Tensor:
 
 def _frobenius_norm(items: Sequence[tuple[str, Tensor]]) -> float:
     sq = 0.0
+    has_distributed = False
+    dist_device: torch.device | None = None
     for _, p in items:
-        pl = _local_tensor(p.detach()).float()
+        t = p.detach()
+        if hasattr(t, "to_local"):
+            has_distributed = True
+            pl = t.to_local().float()
+            dist_device = pl.device
+        else:
+            pl = t.float()
         sq += float(pl.square().sum())
-    return math.sqrt(sq)
+    if (
+        has_distributed
+        and torch.distributed.is_available()
+        and torch.distributed.is_initialized()
+    ):
+        dev = dist_device if dist_device is not None else torch.device("cpu")
+        sq_tensor = torch.tensor(sq, dtype=torch.float64, device=dev)
+        torch.distributed.all_reduce(sq_tensor, op=torch.distributed.ReduceOp.SUM)
+        sq = float(sq_tensor.item())
+    return math.sqrt(max(0.0, sq))
+
+
+def _is_moe_router_param(name: str, param: Tensor) -> bool:
+    low = name.lower()
+    if getattr(param, "_lmhub_role", None) == "router":
+        return True
+    if "router" in low:
+        return True
+    return (".moe." in low or low.startswith("moe.")) and ".gate." in low
 
 
 class InternalHealthMonitor:
@@ -142,11 +168,38 @@ class InternalHealthMonitor:
     def __init__(self):
         self._weights: dict[str, Tensor] = {}
         self._init_role_norms: dict[str, float] | None = None
+        self._tied_lm_head: bool = False
+
+    def state_dict(self) -> dict[str, Any]:
+        """Serialize persistent monitor anchors for checkpointing."""
+        return {
+            "init_role_norms": dict(self._init_role_norms) if self._init_role_norms is not None else None,
+            "tied_lm_head": bool(self._tied_lm_head),
+        }
+
+    def load_state_dict(self, state: Mapping[str, Any]) -> None:
+        """Restore persistent monitor anchors from a checkpoint state dict."""
+        if not isinstance(state, Mapping):
+            raise ValueError("state must be a mapping")
+        raw_norms = state.get("init_role_norms")
+        if raw_norms is None:
+            self._init_role_norms = None
+        elif isinstance(raw_norms, Mapping):
+            restored: dict[str, float] = {}
+            for k, v in raw_norms.items():
+                val = float(v)
+                if not math.isfinite(val) or val < 0.0:
+                    raise ValueError(f"Invalid role norm anchor for {k!r}: {v!r}")
+                restored[str(k)] = val
+            self._init_role_norms = restored
+        else:
+            raise ValueError("init_role_norms must be a mapping or None")
+        self._tied_lm_head = bool(state.get("tied_lm_head", False))
 
     def _role_param_map(self, model) -> dict[str, list[tuple[str, Tensor]]]:
         from lmhub.optim.optimizers import _infer_roles_from_named_parameters
 
-        named = list(model.named_parameters())
+        named = [(name, p) for name, p in model.named_parameters() if p.requires_grad]
         id_to_name = {id(p): name for name, p in named}
         raw_roles = (
             model.parameter_groups_by_role()
@@ -154,43 +207,76 @@ class InternalHealthMonitor:
             else _infer_roles_from_named_parameters(model)
         )
         role_map: dict[str, list[tuple[str, Tensor]]] = {}
+        assigned_ids: set[int] = set()
         for role, params in raw_roles.items():
             seen_role: set[int] = set()
             items: list[tuple[str, Tensor]] = []
             for idx, p in enumerate(params):
+                if not p.requires_grad:
+                    continue
                 pid = id(p)
                 if pid in seen_role:
                     continue
                 seen_role.add(pid)
+                assigned_ids.add(pid)
                 items.append((id_to_name.get(pid, f"{role}_{idx}"), p))
             if items:
                 role_map[role] = items
+
+        # Expose lm_head explicitly even when tie_embeddings=True shares token_embedding.weight,
+        # while keeping total deduplicated by id(p).
+        lm_head_mod = getattr(model, "lm_head", None)
+        tok_emb_mod = getattr(model, "token_embedding", None)
+        tied = False
+        if isinstance(lm_head_mod, torch.nn.Module):
+            lm_w = getattr(lm_head_mod, "weight", None)
+            tok_w = getattr(tok_emb_mod, "weight", None) if isinstance(tok_emb_mod, torch.nn.Module) else None
+            if lm_w is not None and tok_w is not None and lm_w is tok_w:
+                tied = True
+            head_items = [
+                (f"lm_head.{n}" if n else "lm_head", p)
+                for n, p in lm_head_mod.named_parameters()
+                if p.requires_grad
+            ]
+            if head_items:
+                emb_ids = {id(p) for _, p in role_map.get("embedding", ())}
+                if any(id(p) in emb_ids for _, p in head_items):
+                    tied = True
+                if "lm_head" not in role_map or not role_map["lm_head"]:
+                    role_map["lm_head"] = head_items
+        self._tied_lm_head = tied
 
         qknorm_items: list[tuple[str, Tensor]] = []
         moe_router_items: list[tuple[str, Tensor]] = []
         total_items: list[tuple[str, Tensor]] = []
         seen_total: set[int] = set()
+        seen_qknorm: set[int] = set()
+        seen_router: set[int] = set()
         for name, p in named:
             pid = id(p)
             if pid not in seen_total:
                 seen_total.add(pid)
                 total_items.append((name, p))
-                low = name.lower()
-                if "q_norm" in low or "k_norm" in low:
-                    qknorm_items.append((name, p))
-                if "router" in low or ".gate." in low:
-                    moe_router_items.append((name, p))
+            low = name.lower()
+            if pid not in seen_qknorm and ("q_norm" in low or "k_norm" in low):
+                seen_qknorm.add(pid)
+                qknorm_items.append((name, p))
+            if pid not in seen_router and _is_moe_router_param(name, p):
+                seen_router.add(pid)
+                moe_router_items.append((name, p))
         for items in role_map.values():
             for name, p in items:
                 pid = id(p)
                 if pid not in seen_total:
                     seen_total.add(pid)
                     total_items.append((name, p))
-                    low = name.lower()
-                    if "q_norm" in low or "k_norm" in low:
-                        qknorm_items.append((name, p))
-                    if "router" in low or ".gate." in low:
-                        moe_router_items.append((name, p))
+                low = name.lower()
+                if pid not in seen_qknorm and ("q_norm" in low or "k_norm" in low):
+                    seen_qknorm.add(pid)
+                    qknorm_items.append((name, p))
+                if pid not in seen_router and _is_moe_router_param(name, p):
+                    seen_router.add(pid)
+                    moe_router_items.append((name, p))
         if qknorm_items:
             role_map["q_norm_k_norm"] = qknorm_items
         if moe_router_items:
@@ -214,7 +300,16 @@ class InternalHealthMonitor:
         self._weights = {name: _local_tensor(p.detach()).clone() for name, p in model.named_parameters() if p.requires_grad}
 
     @torch.no_grad()
-    def collect_step(self, model, outputs, step, compute_svd=False) -> dict[str, Any]:
+    def collect_step(
+        self,
+        model,
+        outputs,
+        step,
+        compute_svd=False,
+        *,
+        pre_clip_grad_norm: float | None = None,
+        loss: float | None = None,
+    ) -> dict[str, Any]:
         if self._init_role_norms is None:
             self.record_initial_anchors(model)
         role_map = self._role_param_map(model)
@@ -265,8 +360,13 @@ class InternalHealthMonitor:
             "weight_frobenius_by_role": current_by_role,
             "weight_frobenius_init_by_role": init_by_role,
             "weight_frobenius_delta_by_role": delta_by_role,
+            "tied_lm_head": bool(self._tied_lm_head),
             "effective_rank": None, "nll_p99": None, "alerts": [],
         }
+        if pre_clip_grad_norm is not None:
+            result["pre_clip_grad_norm"] = float(pre_clip_grad_norm)
+        if loss is not None:
+            result["loss"] = float(loss)
         # Pre-normalization/residual observations expose outliers that a later
         # normalization can hide. Keep per-observation ratios before reducing.
         activation_names = ("pre_norm", "pre_norm_activations", "prenorm_activations",
@@ -353,20 +453,22 @@ class InternalHealthMonitor:
         return result
 
 
-def normalized_weight_norm_trajectories(history: Sequence[Mapping[str, Any]]) -> dict[str, list[float]]:
-    """Compute (M_r(t) - M_r(0)) / (M_r(T) - M_r(0)) for each role in telemetry history."""
-    if not history:
-        return {}
+def _extract_role_norm_series(
+    history: Sequence[Mapping[str, Any]],
+) -> tuple[list[str], dict[str, list[float]], dict[str, float]]:
     roles: list[str] = []
     seen_roles: set[str] = set()
     for entry in history:
         by_role = entry.get("weight_frobenius_by_role")
         if isinstance(by_role, Mapping):
             for role in by_role:
-                if role not in seen_roles:
-                    seen_roles.add(role)
-                    roles.append(str(role))
-    trajectories: dict[str, list[float]] = {}
+                rname = str(role)
+                if rname not in seen_roles:
+                    seen_roles.add(rname)
+                    roles.append(rname)
+
+    role_series: dict[str, list[float]] = {}
+    role_inits: dict[str, float] = {}
     for role in roles:
         series: list[float] = []
         init_val: float | None = None
@@ -386,10 +488,37 @@ def normalized_weight_norm_trajectories(history: Sequence[Mapping[str, Any]]) ->
                 series.append(init_val)
         if not series:
             continue
-        m0 = series[0] if init_val is None else init_val
+        role_series[role] = series
+        role_inits[role] = series[0] if init_val is None else init_val
+    return roles, role_series, role_inits
+
+
+def _is_norm_invariant(series: Sequence[float], init_val: float) -> bool:
+    if not series or not math.isfinite(init_val):
+        return False
+    end_val = series[-1]
+    if not all(math.isfinite(v) for v in series):
+        return False
+    end_tol = max(1e-6, 1e-3 * max(abs(init_val), 1.0))
+    flat_tol = 5e-3 * max(abs(init_val), 1e-6)
+    max_dev = max(abs(v - init_val) for v in series)
+    return abs(end_val - init_val) <= end_tol and max_dev <= flat_tol
+
+
+def normalized_weight_norm_trajectories(history: Sequence[Mapping[str, Any]]) -> dict[str, list[float]]:
+    """Compute (M_r(t) - M_r(0)) / (M_r(T) - M_r(0)) for each role in telemetry history."""
+    if not history:
+        return {}
+    roles, role_series, role_inits = _extract_role_norm_series(history)
+    trajectories: dict[str, list[float]] = {}
+    for role in roles:
+        series = role_series.get(role)
+        if not series:
+            continue
+        m0 = role_inits[role]
         mt = series[-1]
         denom = mt - m0
-        if not math.isfinite(denom) or abs(denom) <= 1e-12:
+        if _is_norm_invariant(series, m0) or not math.isfinite(denom) or abs(denom) <= 1e-12:
             trajectories[role] = [0.0] * len(series)
         else:
             trajectories[role] = [float((v - m0) / denom) for v in series]
@@ -400,27 +529,91 @@ def detect_role_norm_anomalies(
     history: Sequence[Mapping[str, Any]],
     *,
     threshold: float = 0.25,
+    spike_thresh: float = 0.5,
+    max_rel_growth: float = 10.0,
+    min_rel_floor: float = 0.25,
 ) -> dict[str, Any]:
-    """Compare each role's normalized norm trajectory against 'total' via RMS L2 deviation."""
+    """Detect norm-trajectory shape divergence, mid-training spikes, explosions, and collapses.
+
+    Norm-preserving roles whose norms remain flat within tolerance around their
+    initial anchors are marked ``status="invariant"`` and are not flagged for
+    shape deviation against growing roles.
+    """
     if isinstance(threshold, bool) or not math.isfinite(threshold) or threshold < 0:
         raise ValueError("threshold must be finite and nonnegative")
+    if isinstance(spike_thresh, bool) or not math.isfinite(spike_thresh) or spike_thresh <= 0:
+        raise ValueError("spike_thresh must be finite and positive")
+    if isinstance(max_rel_growth, bool) or not math.isfinite(max_rel_growth) or max_rel_growth <= 1.0:
+        raise ValueError("max_rel_growth must be finite and > 1.0")
+    if isinstance(min_rel_floor, bool) or not math.isfinite(min_rel_floor) or not 0.0 <= min_rel_floor < 1.0:
+        raise ValueError("min_rel_floor must lie in [0.0, 1.0)")
+
+    roles, role_series, role_inits = _extract_role_norm_series(history)
     trajectories = normalized_weight_norm_trajectories(history)
     ref = trajectories.get("total")
     if not ref:
-        return {"deviations": {}, "anomalous_roles": [], "threshold": float(threshold)}
+        return {
+            "deviations": {},
+            "anomalous_roles": [],
+            "invariant_roles": [],
+            "role_statuses": {},
+            "failure_modes": {},
+            "threshold": float(threshold),
+        }
+
     deviations: dict[str, float] = {}
     anomalous_roles: list[str] = []
+    invariant_roles: list[str] = []
+    role_statuses: dict[str, str] = {}
+    failure_modes: dict[str, list[str]] = {}
     n_steps = len(ref)
-    for role, traj in trajectories.items():
-        if role == "total" or len(traj) != n_steps:
+
+    for role in roles:
+        series = role_series.get(role)
+        traj = trajectories.get(role)
+        if not series or traj is None or len(traj) != n_steps:
             continue
-        rms = math.sqrt(sum((a - b) ** 2 for a, b in zip(traj, ref)) / n_steps)
-        deviations[role] = float(rms)
-        if rms > threshold:
-            anomalous_roles.append(role)
+        m0 = role_inits[role]
+        mt = series[-1]
+        if _is_norm_invariant(series, m0):
+            invariant_roles.append(role)
+            role_statuses[role] = "invariant"
+            if role != "total":
+                deviations[role] = 0.0
+            continue
+
+        reasons: list[str] = []
+        base = max(abs(m0), 1e-6)
+        max_abs_dev = max(abs(v - m0) for v in series)
+        end_abs_diff = abs(mt - m0)
+        near_zero_endpoint = end_abs_diff <= max(1e-6, 1e-3 * max(abs(m0), 1.0))
+        if (max_abs_dev / base) > spike_thresh and (near_zero_endpoint or max_abs_dev > 1.5 * end_abs_diff):
+            reasons.append("mid_training_reversion_spike")
+        if (max(series) / base) > max_rel_growth:
+            reasons.append("relative_magnitude_explosion")
+        if abs(m0) > 1e-6 and (mt / abs(m0)) < min_rel_floor:
+            reasons.append("monotone_norm_collapse")
+
+        if role != "total":
+            rms = math.sqrt(sum((a - b) ** 2 for a, b in zip(traj, ref)) / n_steps)
+            deviations[role] = float(rms)
+            if rms > threshold:
+                reasons.append("trajectory_shape_deviation")
+
+        if reasons:
+            failure_modes[role] = reasons
+            role_statuses[role] = "anomalous"
+            if role != "total":
+                anomalous_roles.append(role)
+        else:
+            role_statuses[role] = "healthy"
+
     return {
         "deviations": deviations,
         "anomalous_roles": anomalous_roles,
+        "invariant_roles": invariant_roles,
+        "role_statuses": role_statuses,
+        "failure_modes": failure_modes,
         "threshold": float(threshold),
     }
 

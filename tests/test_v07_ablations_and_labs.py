@@ -58,7 +58,7 @@ def test_v07_four_new_ablation_suites_execute_and_admit_fast(suite_name):
     if suite_name == "optimizer_pion_horizon_ablation":
         assert rows["Pion (msign, cosine)"]["factor_settings"] == {"optimizer": "pion", "lr_schedule": "cosine"}
         assert rows["Pion (msign, WSD-linear)"]["lr_schedule_requested"] == "wsd_linear"
-        assert rows["Pion (msign, WSD-linear)"]["lr_schedule"]["name"] == "wsd"
+        assert rows["Pion (msign, WSD-linear)"]["lr_schedule"]["name"] == "wsd_linear"
         const_lrs = rows["Muon (constant)"]["lr_schedule"]["learning_rates"]
         assert rows["Muon (constant)"]["lr_schedule"]["name"] == "constant"
         assert all(lr == pytest.approx(const_lrs[0]) for lr in const_lrs)
@@ -147,21 +147,27 @@ def test_export_observatory_includes_fixed_tpp_and_universal_scaling(monkeypatch
     bench_path, _ = module.export_observatory_data(tmp_path, fast=True)
     exported = json.loads(bench_path.read_text(encoding="utf-8"))
 
+    scaling_sys = json.loads((tmp_path / "scaling_systems_data.json").read_text(encoding="utf-8"))
     ref = exported["universal_scaling_reference"]
+    assert ref == scaling_sys["universal_scaling_reference"]
     assert ref["synthetic_reference"] is True
     assert ref["t0_micro_extrapolation_prohibited"] is True
     for sched in ("cosine", "wsd_linear"):
         assert ref["schedules"][sched]["collapse_r2"] > 0.99
         assert ref["schedules"][sched]["early_stop_20pct"]["terminal_rel_error"] < 0.01
+        assert len(ref["schedules"][sched]["held_out_trajectory"]["losses"]) == 21
     assert ref["schedules"]["constant_contrast"]["scale_regime_guard"]["extrapolation_valid"] is False
     assert set(ref["horizon_scaling_rules"]) == {"wd_only", "sqrt_t", "completep"}
 
-    ladder = exported["fixed_tpp_ladder"]
+    assert "fixed_tpp_ladder" not in exported
+    assert (tmp_path / "fixed_tpp_ladder.json").is_file()
+    ladder = json.loads((tmp_path / "fixed_tpp_ladder.json").read_text(encoding="utf-8"))
     assert ladder["status"] == "open"
     assert len(ladder["cells"]) == 80
     assert all(cell["status"] == "open" for cell in ladder["cells"])
     assert all(cell["protocol"].startswith("fixed-tpp-") for cell in ladder["cells"])
-    assert (tmp_path / "fixed_tpp_ladder.json").is_file()
+    for fname in ("core_results.json", "ablations_data.json", "labs_tracks_data.json", "scaling_systems_data.json", "search_index.json"):
+        assert (tmp_path / fname).is_file()
 
 
 def test_v07_wave2_owned_files_have_zero_forbidden_terms():

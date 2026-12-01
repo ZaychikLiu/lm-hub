@@ -52,7 +52,7 @@ bash launch/watchdog.sh --preset dense_gqa --output runs/restartable
 ## 4. 分析系统边界与垂直赛道
 
 ```bash
-python3 -m lmhub roofline --hw b200_sxm --arch mla --seq-len 32768
+python3 -m lmhub roofline --hw h100_sxm --arch mla --seq-len 32768
 python3 -m lmhub parallelism --n-gpus 64 --params-total 671 --params-active 37 --ep 8
 python3 -m lmhub mup-check --preset dense_gqa
 python3 -m lmhub universal-fit --demo --schedule cosine --horizon-rule sqrt_t

@@ -17,19 +17,20 @@ from torch.optim import Optimizer
 from ..models.registry import build_model, get_preset
 from ..optim.parity import check_chunk_vs_recurrent_parity
 from ..optim.optimizers import (build_optimizer, HybridOptimizer, Muon, HyperballOptimizer,
-                                SUPPORTED_OPTIMIZERS, SSO, MuonR, Scion, Anvil, StreamingMuon,
-                                ScheduledMuon, TransportMuon, Dion, Echelon, PolarAdamW,
-                                PSGDKron, Shampoo, NewtonMuon, SOAP, GaLoreOptimizer,
-                                ScheduleFreeAdamW)
+                                SUPPORTED_OPTIMIZERS, SSO, MuonR, MuonH, Pion, Scion, Anvil,
+                                StreamingMuon, ScheduledMuon, TransportMuon, Dion, Echelon,
+                                PolarAdamW, PSGDKron, Shampoo, NewtonMuon, SOAP,
+                                GaLoreOptimizer, ScheduleFreeAdamW)
 
 
 _MATRIX_ONLY_OPTIMIZERS = (
     Muon, Anvil, StreamingMuon, HyperballOptimizer, PSGDKron, Shampoo, NewtonMuon,
-    SOAP, Dion, SSO, GaLoreOptimizer, ScheduledMuon, TransportMuon, MuonR, PolarAdamW, Scion, Echelon,
+    SOAP, Dion, SSO, GaLoreOptimizer, ScheduledMuon, TransportMuon, MuonR, MuonH, Pion,
+    PolarAdamW, Scion, Echelon,
 )
 _PRE_SCALED_SPECTRAL_OPTIMIZERS = (Muon, Anvil, StreamingMuon, PSGDKron, Shampoo, NewtonMuon)
 _UNIT_SPECTRAL_REFERENCE_OPTIMIZERS = (ScheduledMuon, TransportMuon, Dion, Echelon, PolarAdamW, SSO)
-_DIRECT_SPECTRAL_REFERENCE_OPTIMIZERS = (Scion, MuonR)
+_DIRECT_SPECTRAL_REFERENCE_OPTIMIZERS = (Scion, MuonR, MuonH, Pion, HyperballOptimizer)
 
 
 def _apply_parameterized_mup(
@@ -80,7 +81,7 @@ def _apply_parameterized_mup(
     if isinstance(optimizer, HybridOptimizer):
         nonmatrix = []
         for child in list(children):
-            if isinstance(child, _MATRIX_ONLY_OPTIMIZERS):
+            if isinstance(child, _MATRIX_ONLY_OPTIMIZERS) and not isinstance(child, MuonH):
                 for group in child.param_groups:
                     moved = [p for p in group["params"] if p.ndim != 2]
                     nonmatrix.extend(moved)
@@ -98,9 +99,12 @@ def _apply_parameterized_mup(
                 role = role_by_id.get(id(p), original.get("role", "unclassified"))
                 group = {**original, "params": [p], "role": role}
                 lr, decay = base_lr, weight_decay
-                if role in {"norm_1d", "gate_1d", "memory_no_wd"} or p.ndim < 2:
+                if (role in {"norm_1d", "gate_1d", "memory_no_wd"} or p.ndim < 2) and not getattr(p, "_lmhub_allow_wd", False):
                     decay = 0.0
                     if base_eps is not None and role in {"norm_1d", "gate_1d", "router"}:
+                        lr *= depth_lr_mult
+                elif role in {"norm_1d", "norm_1d_wd"} and getattr(p, "_lmhub_allow_wd", False):
+                    if base_eps is not None:
                         lr *= depth_lr_mult
                 elif role in {"matrix_muon", "lm_head", "router"}:
                     # 2D router/gate projections have width fan-in and scale LR as 1/width under Adam.
@@ -119,15 +123,21 @@ def _apply_parameterized_mup(
                     lr = base_lr * depth_lr_mult * math.sqrt(ratio)
                     decay = 0.0 if isinstance(child, SSO) else weight_decay
                 elif isinstance(child, _DIRECT_SPECTRAL_REFERENCE_OPTIMIZERS):
-                    # Scion applies sqrt(out/in) internally; MuonR rotates orthogonally in place.
-                    lr = base_lr * depth_lr_mult
-                    decay = 0.0
-                if isinstance(child, HyperballOptimizer):
-                    decay = 0.0
-                if base_eps is not None and "eps" in group:
+                    if not isinstance(child, MuonH) or original.get("group_type") == "muonh":
+                        # Scion applies sqrt(out/in) internally; MuonR/Pion/Hyperball/MuonH matrix groups keep O(1) LR.
+                        lr = base_lr * depth_lr_mult
+                        decay = 0.0
+                    elif original.get("group_type") == "adamh":
+                        decay = 0.0
+                if (
+                    base_eps is not None
+                    and "eps" in group
+                    and not isinstance(child, Pion)
+                    and not (isinstance(child, MuonH) and original.get("group_type") == "muonh")
+                ):
                     if role == "matrix_muon":
                         group["eps"] = max(1e-12, base_eps * res_mult * (base_width / width))
-                    elif role in {"norm_1d", "gate_1d", "router"}:
+                    elif role in {"norm_1d", "norm_1d_wd", "gate_1d", "router"}:
                         group["eps"] = max(1e-12, base_eps * res_mult)
                     else:
                         group["eps"] = base_eps

@@ -272,28 +272,31 @@ def fit_closed_form_phi(
     candidates: list[tuple[float, float, float, float]] = []
     for q_init in (0.15, 0.35, 0.5, 0.8, 1.3, 2.0):
         for s0_init in (0.005, 0.02, 0.05, 0.15, 0.4):
-            for r_init in (0.0, 0.05, 0.2, 0.6, 1.5):
+            for r_init in (0.02, 0.08, 0.25, 0.75, 1.5):
                 pred = eval_phi(q_init, s0_init, r_init)
                 sse = float(np.sum((pred - target) ** 2))
                 candidates.append((sse, q_init, s0_init, r_init))
     candidates.sort(key=lambda item: item[0])
 
+    r_log_lo = math.log(1e-8)
+    r_log_hi = math.log(25.0)
+
     def unpack(theta: np.ndarray) -> tuple[float, float, float]:
         q_v = float(math.exp(np.clip(theta[0], math.log(0.02), math.log(5.0))))
         s0_v = float(math.exp(np.clip(theta[1], math.log(1e-4), math.log(10.0))))
-        r_v = float(np.clip(theta[2], 0.0, 5.0) ** 2)
+        r_v = float(math.exp(np.clip(theta[2], r_log_lo, r_log_hi)))
         return q_v, s0_v, r_v
 
     def bound(theta: np.ndarray) -> np.ndarray:
         out = theta.copy()
         out[0] = np.clip(out[0], math.log(0.02), math.log(5.0))
         out[1] = np.clip(out[1], math.log(1e-4), math.log(10.0))
-        out[2] = np.clip(out[2], 0.0, 5.0)
+        out[2] = np.clip(out[2], r_log_lo, r_log_hi)
         return out
 
     best: tuple[float, tuple[float, float, float], np.ndarray] | None = None
     for _, q_init, s0_init, r_init in candidates[:3]:
-        theta = np.array([math.log(q_init), math.log(s0_init), math.sqrt(r_init)], dtype=np.float64)
+        theta = np.array([math.log(q_init), math.log(s0_init), math.log(max(r_init, 0.02))], dtype=np.float64)
         damping = 1e-3
         for _ in range(100):
             q_v, s0_v, r_v = unpack(theta)
@@ -444,41 +447,55 @@ def _build_scale_regime_guard(
 
     params_vals = [r["params"] for r in parsed if r["params"] is not None]
     tpp_vals = [r["tpp"] for r in parsed if r["tpp"] is not None]
-    min_params = float(min(params_vals)) if params_vals else None
-    min_tpp = float(min(tpp_vals)) if tpp_vals else None
+    min_params = float(min(params_vals)) if len(params_vals) == len(parsed) and params_vals else None
+    min_tpp = float(min(tpp_vals)) if len(tpp_vals) == len(parsed) and tpp_vals else None
 
-    if min_params is None:
-        warnings.append("Parameter count (params/N) omitted; cannot verify >=10M parameter scale regime.")
+    if len(params_vals) < len(parsed):
+        warnings.append("Parameter count (params/N) omitted on one or more runs; cannot verify >=10M parameter scale regime.")
         extrapolation_valid = False
-    elif min_params < MIN_PARAMS_THRESHOLD:
+    elif min_params is not None and min_params < MIN_PARAMS_THRESHOLD:
         warnings.append(
             f"Micro-scale regime detected (min params={min_params:.0f} < {MIN_PARAMS_THRESHOLD}, e.g. T0): "
             "extrapolation from micro-scale runs is not valid for large-scale predictions."
         )
         extrapolation_valid = False
 
-    if min_tpp is None:
-        warnings.append("Tokens-per-parameter (tpp) omitted; cannot verify >=10 TPP regime.")
+    if len(tpp_vals) < len(parsed):
+        warnings.append("Tokens-per-parameter (tpp) omitted on one or more runs; cannot verify >=10 TPP regime.")
         extrapolation_valid = False
-    elif min_tpp < MIN_TPP_THRESHOLD:
+    elif min_tpp is not None and min_tpp < MIN_TPP_THRESHOLD:
         warnings.append(
             f"Under-trained regime (min TPP={min_tpp:.2f} < {MIN_TPP_THRESHOLD}): "
             "collapse exponents may reflect transient under-training."
         )
         extrapolation_valid = False
 
-    if schedule == "constant":
+    run_schedules = {
+        str(r["raw"].get("schedule")).lower()
+        for r in parsed
+        if r["raw"].get("schedule") is not None
+    }
+    if schedule == "constant" or "constant" in run_schedules:
         warnings.append(
             "Constant learning-rate schedule lacks an explicit decay phase; "
             "universal scaling collapse and terminal extrapolation are invalid under constant LR."
+        )
+        extrapolation_valid = False
+    if len(run_schedules) > 1 or (len(run_schedules) == 1 and next(iter(run_schedules)) != str(schedule).lower()):
+        warnings.append(
+            f"Mixed or mismatched run schedules ({sorted(run_schedules)}) vs fit schedule {schedule!r}; "
+            "extrapolation is invalid."
         )
         extrapolation_valid = False
 
     return {
         "min_params_threshold": MIN_PARAMS_THRESHOLD,
         "min_tpp_threshold": MIN_TPP_THRESHOLD,
-        "observed_min_params": min_params,
-        "observed_min_tpp": min_tpp,
+        "observed_min_params": float(min(params_vals)) if params_vals else None,
+        "observed_min_tpp": float(min(tpp_vals)) if tpp_vals else None,
+        "all_runs_have_params": len(params_vals) == len(parsed),
+        "all_runs_have_tpp": len(tpp_vals) == len(parsed),
+        "observed_run_schedules": sorted(run_schedules),
         "schedule": schedule,
         "extrapolation_valid": extrapolation_valid,
         "warnings": warnings,
@@ -591,8 +608,19 @@ def fit_universal_collapse(
     l_lower = min(0.0, min_l_t - 4.0 * l_span) - 0.5 * l_span
 
     min_T = min(r["T"] for r in parsed)
+    max_T = max(r["T"] for r in parsed)
+    shared_horizon = (max_T - min_T) <= 1e-9 * max(1.0, max_T)
+    collapse_warnings: list[str] = []
+    if shared_horizon:
+        collapse_warnings.append("shared_horizon_t_offset_fixed_zero")
+
     t_full_support_upper = min((x_min * r["T"] - float(r["steps"][0])) / (1.0 - x_min) for r in parsed)
-    t_upper = max(0.5 * min_T, t_full_support_upper) if t_full_support_upper > 0.0 else 0.5 * min_T
+    if shared_horizon or t_full_support_upper <= 0.0:
+        t_upper = 0.0
+        if not shared_horizon:
+            collapse_warnings.append("t_offset_clamped_zero_by_first_checkpoint")
+    else:
+        t_upper = float(t_full_support_upper)
 
     def evaluate(t_off: float, l_off: float) -> tuple[float, np.ndarray, np.ndarray, np.ndarray, float, float]:
         if t_off < 0.0 or l_off >= min_l_t - 1e-9:
@@ -604,7 +632,8 @@ def fit_universal_collapse(
             t_vals = grid_x * (r["T"] + t_off) - t_off
             s_arr = r["steps"]
             l_arr = r["losses"]
-            valid[i] = (t_vals >= s_arr[0] - 1e-12) & (t_vals <= r["T"] + 1e-12)
+            tol = 1e-9 * max(1.0, float(r["T"]))
+            valid[i] = (t_vals >= s_arr[0] - tol) & (t_vals <= r["T"] + tol)
             interp_l = np.interp(np.clip(t_vals, s_arr[0], r["T"]), s_arr, l_arr)
             denom = r["L_T"] - l_off
             y_mat[i] = (interp_l - l_off) / denom
@@ -639,15 +668,6 @@ def fit_universal_collapse(
             obj = sse
         return obj, mean_phi, y_mat, valid, rmse, r2
 
-    t_grid = np.unique(
-        np.concatenate(
-            [
-                np.array([0.0]),
-                np.linspace(0.0, t_upper, 13),
-                np.geomspace(max(1e-6, 1e-3 * min_T), max(1e-5, t_upper), 12),
-            ]
-        )
-    )
     l_grid = np.unique(
         np.concatenate(
             [
@@ -657,32 +677,68 @@ def fit_universal_collapse(
         )
     )
 
-    coarse: list[tuple[float, float, float]] = []
-    for t_cand in t_grid:
-        for l_cand in l_grid:
-            obj, *_ = evaluate(float(t_cand), float(l_cand))
-            coarse.append((obj, float(t_cand), float(l_cand)))
-    coarse.sort(key=lambda item: item[0])
-
-    # Always include best candidate at T_offset=0 as a seed too
-    zero_t_best = min((item for item in coarse if item[1] == 0.0), key=lambda item: item[0])
-    seeds = coarse[:3] + [zero_t_best]
-
-    best_opt: tuple[float, float, float] | None = None
-    step_t = max(1e-4, 0.1 * t_upper)
-    step_l = max(1e-4, 0.1 * (l_upper - l_lower))
-    for _, t_seed, l_seed in seeds:
-        val, t_res, l_res = _nelder_mead_2d(
-            lambda t_v, l_v: evaluate(t_v, l_v)[0],
-            (t_seed, l_seed),
-            (step_t, step_l),
-            ((0.0, t_upper), (l_lower, l_upper)),
+    if t_upper <= 0.0:
+        l_coarse = [(evaluate(0.0, float(l_cand))[0], float(l_cand)) for l_cand in l_grid]
+        best_l_idx = min(range(len(l_grid)), key=lambda idx: l_coarse[idx][0])
+        lo = float(l_grid[max(0, best_l_idx - 1)])
+        hi = float(l_grid[min(len(l_grid) - 1, best_l_idx + 1)])
+        ratio = (math.sqrt(5.0) - 1.0) / 2.0
+        left = hi - ratio * (hi - lo)
+        right = lo + ratio * (hi - lo)
+        fl = evaluate(0.0, left)[0]
+        fr = evaluate(0.0, right)[0]
+        for _ in range(60):
+            if fl < fr:
+                hi, right, fr = right, left, fl
+                left = hi - ratio * (hi - lo)
+                fl = evaluate(0.0, left)[0]
+            else:
+                lo, left, fl = left, right, fr
+                right = lo + ratio * (hi - lo)
+                fr = evaluate(0.0, right)[0]
+        best_t = 0.0
+        best_l = 0.5 * (lo + hi)
+    else:
+        t_grid = np.unique(
+            np.clip(
+                np.concatenate(
+                    [
+                        np.array([0.0]),
+                        np.linspace(0.0, t_upper, 13),
+                        np.geomspace(min(t_upper, max(1e-6, 1e-3 * min_T)), t_upper, 12),
+                    ]
+                ),
+                0.0,
+                t_upper,
+            )
         )
-        if best_opt is None or val < best_opt[0]:
-            best_opt = (val, t_res, l_res)
 
-    assert best_opt is not None
-    _, best_t, best_l = best_opt
+        coarse: list[tuple[float, float, float]] = []
+        for t_cand in t_grid:
+            for l_cand in l_grid:
+                obj, *_ = evaluate(float(t_cand), float(l_cand))
+                coarse.append((obj, float(t_cand), float(l_cand)))
+        coarse.sort(key=lambda item: item[0])
+
+        # Always include best candidate at T_offset=0 as a seed too
+        zero_t_best = min((item for item in coarse if item[1] == 0.0), key=lambda item: item[0])
+        seeds = coarse[:3] + [zero_t_best]
+
+        best_opt: tuple[float, float, float] | None = None
+        step_t = max(1e-4, 0.1 * t_upper)
+        step_l = max(1e-4, 0.1 * (l_upper - l_lower))
+        for _, t_seed, l_seed in seeds:
+            val, t_res, l_res = _nelder_mead_2d(
+                lambda t_v, l_v: evaluate(t_v, l_v)[0],
+                (t_seed, l_seed),
+                (step_t, step_l),
+                ((0.0, t_upper), (l_lower, l_upper)),
+            )
+            if best_opt is None or val < best_opt[0]:
+                best_opt = (val, t_res, l_res)
+
+        assert best_opt is not None
+        _, best_t, best_l = best_opt
     _, mean_phi, y_mat, valid, collapse_rmse, collapse_r2 = evaluate(best_t, best_l)
     per_run_rmse = [
         float(math.sqrt(float(np.mean((y_mat[i, valid[i]] - mean_phi[valid[i]]) ** 2))))
@@ -711,8 +767,11 @@ def fit_universal_collapse(
         "collapse_r2": float(collapse_r2),
         "per_run_rmse": per_run_rmse,
         "normalized_curves": [row.tolist() for row in y_mat],
+        "valid_support_fraction": float(valid.mean()),
+        "valid_mask": valid.tolist(),
         "parametric_phi": parametric_phi,
         "scale_regime_guard": _build_scale_regime_guard(parsed, schedule=schedule),
+        "warnings": collapse_warnings,
         "schedule": schedule,
         "x_min": float(x_min),
         "n_grid": int(n_grid),
@@ -778,7 +837,8 @@ def fit_universal_scaling_law(
         t_vals = grid_x * (r["T"] + t_off) - t_off
         s_arr = r["steps"]
         l_arr = r["losses"]
-        valid[i] = (t_vals >= s_arr[0] - 1e-12) & (t_vals <= r["T"] + 1e-12)
+        tol = 1e-9 * max(1.0, float(r["T"]))
+        valid[i] = (t_vals >= s_arr[0] - tol) & (t_vals <= r["T"] + tol)
         interp_l = np.interp(np.clip(t_vals, s_arr[0], r["T"]), s_arr, l_arr)
         loss_mat[i] = interp_l
 
@@ -797,6 +857,8 @@ def fit_universal_scaling_law(
     rel_log_s = log_scales - log_s_ref
 
     y_all = loss_mat[valid]
+    y_min = float(np.min(y_all))
+    l_star_upper = max(0.0, y_min - 1e-6 - 1e-12) if y_min > 1e-6 else 0.99 * y_min
     y_mean = float(np.mean(y_all))
     y_centered = y_all - y_mean
     sst = float(np.sum(y_centered ** 2))
@@ -809,12 +871,20 @@ def fit_universal_scaling_law(
         z_centered = z_all - z_mean
         var_z = float(np.sum(z_centered ** 2))
         if var_z <= 1e-30:
-            return 1e30, y_mean, 0.0
+            return 1e30, min(max(y_mean, 0.0), l_star_upper), 0.0
+        z_sq_sum = max(float(np.sum(z_all ** 2)), 1e-30)
         cov_zy = float(np.sum(z_centered * y_centered))
         alpha_tilde = cov_zy / var_z
+        l_star = y_mean - alpha_tilde * z_mean
+        if l_star < 0.0:
+            l_star = 0.0
+            alpha_tilde = float(np.sum(z_all * y_all)) / z_sq_sum
+        elif l_star > l_star_upper:
+            l_star = l_star_upper
+            alpha_tilde = float(np.sum(z_all * (y_all - l_star))) / z_sq_sum
         if alpha_tilde <= 0.0:
             alpha_tilde = 1e-12
-        l_star = y_mean - alpha_tilde * z_mean
+            l_star = min(max(y_mean - alpha_tilde * z_mean, 0.0), l_star_upper)
         residuals = y_all - (l_star + alpha_tilde * z_all)
         sse = float(np.sum(residuals ** 2))
         return sse, float(l_star), float(alpha_tilde)
@@ -864,6 +934,8 @@ def fit_universal_scaling_law(
         "collapse_r2": float(collapse["collapse_r2"]),
         "parametric_phi": collapse["parametric_phi"],
         "scale_regime_guard": collapse["scale_regime_guard"],
+        "valid_support_fraction": collapse["valid_support_fraction"],
+        "warnings": list(collapse.get("warnings", [])),
         "schedule": collapse["schedule"],
     }
 
@@ -890,9 +962,38 @@ def predict_early_stop_trajectory(
     grid_x = np.asarray(law["grid_x"], dtype=np.float64)
     mean_phi = np.asarray(law["mean_phi"], dtype=np.float64)
 
+    guard = law.get("scale_regime_guard")
+    if isinstance(guard, dict):
+        extrapolation_valid = bool(guard.get("extrapolation_valid", True))
+        warnings = list(guard.get("warnings", []))
+    else:
+        extrapolation_valid = True
+        warnings = []
+
     amp = alpha * (float(target_scale) ** (-beta))
-    predicted_losses = l_star + amp * mean_phi
-    predicted_terminal = float(l_star + amp * float(mean_phi[-1]))
+    param_phi = law.get("parametric_phi")
+    if isinstance(param_phi, dict):
+        phi_grid = np.asarray(
+            closed_form_phi(
+                grid_x,
+                A=float(param_phi["A"]),
+                Q=float(param_phi["Q"]),
+                R=float(param_phi["R"]),
+                S0=float(param_phi["S0"]),
+                schedule=str(param_phi.get("schedule", law.get("schedule", "cosine"))),
+                warmup_frac=float(param_phi.get("warmup_frac", 0.05)),
+                decay_frac=float(param_phi.get("decay_frac", 0.2)),
+                min_lr_ratio=param_phi.get("min_lr_ratio"),
+            ),
+            dtype=np.float64,
+        )
+        phi_terminal = 1.0
+    else:
+        phi_grid = mean_phi
+        phi_terminal = float(mean_phi[-1])
+
+    predicted_losses = l_star + amp * phi_grid
+    predicted_terminal = float(l_star + amp * phi_terminal)
 
     result: dict[str, Any] = {
         "target_scale": float(target_scale),
@@ -900,6 +1001,8 @@ def predict_early_stop_trajectory(
         "steps_norm": grid_x.tolist(),
         "predicted_losses": predicted_losses.tolist(),
         "predicted_terminal_loss": predicted_terminal,
+        "extrapolation_valid": extrapolation_valid,
+        "warnings": warnings,
     }
 
     obs_flags = (observed_steps is not None, observed_losses is not None, total_steps is not None)
@@ -919,9 +1022,10 @@ def predict_early_stop_trajectory(
             raise ValueError("observed_losses must be finite")
 
         x_obs = (obs_s + t_off) / (float(total_steps) + t_off)
-        param_phi = law.get("parametric_phi")
-        if isinstance(param_phi, dict) and np.any(x_obs < grid_x[0]):
-            phi_param = np.asarray(
+        prefix_fraction = float(np.max(obs_s) / float(total_steps))
+
+        if isinstance(param_phi, dict):
+            phi_obs = np.asarray(
                 closed_form_phi(
                     np.clip(x_obs, 0.0, 1.0),
                     A=float(param_phi["A"]),
@@ -935,23 +1039,38 @@ def predict_early_stop_trajectory(
                 ),
                 dtype=np.float64,
             )
-            phi_interp = np.interp(x_obs, grid_x, mean_phi)
-            phi_obs = np.where(x_obs < grid_x[0], phi_param, phi_interp)
+            obs_l_fit = obs_l
+            has_fit_support = True
         else:
-            phi_obs = np.interp(x_obs, grid_x, mean_phi)
+            in_support = (x_obs >= float(grid_x[0]) - 1e-12) & (x_obs <= 1.0 + 1e-12)
+            has_fit_support = bool(np.any(in_support))
+            if has_fit_support:
+                phi_obs = np.interp(x_obs[in_support], grid_x, mean_phi)
+                obs_l_fit = obs_l[in_support]
+            else:
+                warnings.append(
+                    "All observed steps precede collapse support [x_min, 1.0] and parametric_phi is unavailable; "
+                    "falling back to unanchored law prediction."
+                )
+                phi_obs = np.empty(0, dtype=np.float64)
+                obs_l_fit = np.empty(0, dtype=np.float64)
 
-        pred_obs = l_star + amp * phi_obs
-        prefix_rmse = float(math.sqrt(float(np.mean((obs_l - pred_obs) ** 2))))
-        prefix_fraction = float(np.max(obs_s) / float(total_steps))
-
-        phi_sq_sum = float(np.sum(phi_obs ** 2))
-        hat_delta = float(np.sum(phi_obs * (obs_l - l_star))) / max(phi_sq_sum, 1e-15)
-        anchored_terminal = float(l_star + hat_delta * float(mean_phi[-1]))
-        anchored_losses = l_star + hat_delta * mean_phi
-
-        term_rel_dev = abs(anchored_terminal - predicted_terminal) / max(abs(predicted_terminal), 1e-12)
-        prefix_rel_rmse = prefix_rmse / max(float(np.mean(np.abs(pred_obs))), 1e-12)
-        relative_deviation = float(max(term_rel_dev, prefix_rel_rmse))
+        if has_fit_support:
+            pred_obs = l_star + amp * phi_obs
+            prefix_rmse = float(math.sqrt(float(np.mean((obs_l_fit - pred_obs) ** 2))))
+            phi_sq_sum = float(np.sum(phi_obs ** 2))
+            hat_delta = max(float(np.sum(phi_obs * (obs_l_fit - l_star))) / max(phi_sq_sum, 1e-15), 1e-9)
+            anchored_terminal = float(l_star + hat_delta * phi_terminal)
+            anchored_losses = l_star + hat_delta * phi_grid
+            term_rel_dev = abs(anchored_terminal - predicted_terminal) / max(abs(predicted_terminal), 1e-12)
+            prefix_rel_rmse = prefix_rmse / max(float(np.mean(np.abs(pred_obs))), 1e-12)
+            relative_deviation = float(max(term_rel_dev, prefix_rel_rmse))
+        else:
+            prefix_rmse = 0.0
+            anchored_terminal = predicted_terminal
+            anchored_losses = predicted_losses
+            term_rel_dev = 0.0
+            relative_deviation = 0.0
 
         result.update(
             {
@@ -972,7 +1091,7 @@ def logit_accuracy(
     acc: float | Sequence[float] | np.ndarray,
     random_chance_floor: float = 0.0,
     *,
-    clamp_eps: float = 1e-6,
+    clamp_eps: float = 1e-3,
 ) -> float | np.ndarray:
     """Compute chance-floor-adjusted logit(p) = log(p / (1 - p))."""
     if isinstance(random_chance_floor, bool) or not math.isfinite(random_chance_floor) or not 0.0 <= random_chance_floor < 1.0:
@@ -983,6 +1102,9 @@ def logit_accuracy(
     arr = np.asarray(acc, dtype=np.float64)
     if not np.all(np.isfinite(arr)):
         raise ValueError("acc must be finite")
+    if np.any(arr < -1e-9) or np.any(arr > 1.0 + 1e-9):
+        raise ValueError("acc must lie in [0.0, 1.0]")
+    arr = np.clip(arr, 0.0, 1.0)
     p = (arr - float(random_chance_floor)) / (1.0 - float(random_chance_floor))
     p = np.clip(p, clamp_eps, 1.0 - clamp_eps)
     out = np.log(p / (1.0 - p))
@@ -1028,6 +1150,7 @@ def transform_downstream_trajectory(
     *,
     metric: str = "acc",
     random_chance_floor: float = 0.0,
+    offset: float = 0.0,
 ) -> dict[str, Any]:
     """Transform downstream accuracy or perplexity checkpoints into scaling-law coordinates."""
     s_arr = np.asarray(steps, dtype=np.float64)
@@ -1038,17 +1161,18 @@ def transform_downstream_trajectory(
         raise ValueError("steps must be finite and positive")
     if not np.all(np.isfinite(v_arr)):
         raise ValueError("values must be finite")
+    if isinstance(offset, bool) or not math.isfinite(offset):
+        raise ValueError("offset must be finite")
 
+    off = float(offset)
     kind = metric.lower()
     if kind in ("acc", "accuracy", "acc_norm", "em"):
         transformed = np.asarray(logit_accuracy(v_arr, random_chance_floor=random_chance_floor), dtype=np.float64)
         neg = -transformed
-        shift = max(0.0, 1.0 - float(np.min(neg)))
-        loss_proxy = neg + shift
+        loss_proxy = np.logaddexp(0.0, neg + off)
     elif kind in ("ppl", "perplexity"):
         transformed = np.asarray(log_perplexity(v_arr), dtype=np.float64)
-        shift = max(0.0, 1e-3 - float(np.min(transformed)))
-        loss_proxy = transformed + shift
+        loss_proxy = np.maximum(transformed + off, 1e-12)
     else:
         raise ValueError(f"Unsupported downstream metric {metric!r}; expected 'acc' or 'ppl'")
 
@@ -1056,6 +1180,8 @@ def transform_downstream_trajectory(
         "steps": s_arr.tolist(),
         "metric": metric,
         "random_chance_floor": float(random_chance_floor),
+        "offset": off,
+        "shift": off,
         "transformed": transformed.tolist(),
         "losses": loss_proxy.tolist(),
     }
@@ -1082,6 +1208,7 @@ def make_synthetic_scaling_family(
     decay_frac: float = 0.2,
     min_lr_ratio: float | None = None,
     noise_std: float = 0.0,
+    include_constant_lr_variance: bool = True,
     seed: int = 42,
 ) -> list[dict[str, Any]]:
     """Deterministic generator producing fixed-TPP multi-scale runs obeying Universal Scaling Law."""
@@ -1106,8 +1233,9 @@ def make_synthetic_scaling_family(
         raise ValueError("T_offset must be finite and nonnegative")
 
     rng = np.random.default_rng(seed)
+    n_scales = len(params_list)
     runs: list[dict[str, Any]] = []
-    for n_params in params_list:
+    for idx, n_params in enumerate(params_list):
         n_val = float(n_params)
         d_val = n_val * float(tpp)
         c_val = 6.0 * n_val * d_val
@@ -1129,7 +1257,20 @@ def make_synthetic_scaling_family(
             dtype=np.float64,
         )
         scale_val = {"compute": c_val, "params": n_val, "tokens": d_val}.get(scale_key, c_val)
-        losses = float(L_star) + float(alpha) * (scale_val ** (-float(beta))) * phi_vals
+        amp = float(alpha) * (scale_val ** (-float(beta)))
+        if schedule == "constant" and include_constant_lr_variance:
+            rel = idx / max(1, n_scales - 1)
+            plateau_mix = (1.0 - rel) * 0.75
+            effective_phi = (1.0 - plateau_mix) * phi_vals + plateau_mix * (
+                1.0 + 0.15 * np.sin(2.5 * math.pi * x_vals)
+            )
+            lr_noise = amp * (0.08 + 0.14 * (1.0 - rel)) * np.cos(4.0 * math.pi * x_vals + idx)
+            losses = np.maximum(
+                1e-4,
+                float(L_star) + amp * effective_phi + lr_noise + rng.normal(0.0, 0.03 * amp, size=x_vals.shape),
+            )
+        else:
+            losses = float(L_star) + amp * phi_vals
         if noise_std > 0.0:
             losses = np.maximum(1e-4, losses + rng.normal(0.0, noise_std, size=losses.shape))
         runs.append(

@@ -288,17 +288,16 @@ def _clip_gradients(
     optimizer_name: str,
     matrix_ids: set[int],
     max_grad_norm: float | None,
-) -> None:
+) -> float:
+    """Clip all trainable gradients uniformly and return the pre-clip global L2 norm."""
+    del optimizer_name, matrix_ids
+    params = [p for p in model.parameters() if p.grad is not None]
+    if not params:
+        return 0.0
     if max_grad_norm is None:
-        return
-    if optimizer_name in _HYPERBALL_OPTIMIZERS:
-        non_hyperball = [p for p in model.parameters() if p.grad is not None and id(p) not in matrix_ids]
-        if non_hyperball:
-            torch.nn.utils.clip_grad_norm_(non_hyperball, max_grad_norm)
-    else:
-        params = [p for p in model.parameters() if p.grad is not None]
-        if params:
-            torch.nn.utils.clip_grad_norm_(params, max_grad_norm)
+        sq = sum(float(p.grad.detach().float().square().sum()) for p in params)
+        return math.sqrt(sq)
+    return float(torch.nn.utils.clip_grad_norm_(params, max_grad_norm))
 
 
 def _train(
@@ -322,6 +321,7 @@ def _train(
     collect_mds6: bool = False,
     mds6_trials: int = 6,
     mds6_bootstrap: int = 80,
+    extrap_val: dict[str, Any] | None = None,
 ):
     if not math.isfinite(probe_loss_weight) or probe_loss_weight < 1:
         raise ValueError("probe_loss_weight must be finite and >= 1")
@@ -369,13 +369,14 @@ def _train(
         0.0,
     )
     monitor = InternalHealthMonitor()
+    monitor.record_initial_anchors(model)
     curve, health_curve = [], []
     elapsed = 0.0
     train = data["train"]
     count = len(train["input_ids"])
-    if lr_schedule not in ("constant", "cosine", "wsd"):
+    if lr_schedule not in ("constant", "cosine", "wsd", "wsd_linear"):
         raise ValueError("Unknown benchmark learning-rate schedule")
-    floor = lr / 10 if min_lr is None else min_lr
+    floor = (0.0 if lr_schedule == "wsd_linear" else lr / 10) if min_lr is None else min_lr
     if not 0 <= floor <= lr:
         raise ValueError("min_lr must be between zero and peak lr")
     warmup = min(5, max(1, steps // 10))
@@ -389,14 +390,15 @@ def _train(
                 if step <= warmup
                 else floor + (lr - floor) * (1 + math.cos(math.pi * (step - warmup) / max(1, steps - warmup))) / 2
             )
-        elif lr_schedule == "wsd":
+        elif lr_schedule in ("wsd", "wsd_linear"):
             if step <= warmup:
                 rate = lr * step / warmup
             elif step <= decay_start:
                 rate = lr
             else:
                 frac = (step - decay_start) / max(1, steps - decay_start)
-                rate = lr + (floor - lr) * frac
+                target_end = 0.0 if (lr_schedule == "wsd_linear" and min_lr is None) else floor
+                rate = lr + (target_end - lr) * frac
         learning_rates.append(rate)
         for group in optimizer.param_groups:
             group["lr"] = rate
@@ -424,7 +426,7 @@ def _train(
             weights = 1 + (probe_loss_weight - 1) * probe.to(nll.dtype)
             loss = loss - out["ce_loss"] + (nll * weights).sum() / weights.sum()
         loss.backward()
-        _clip_gradients(model, optimizer_name, matrix_ids, max_grad_norm)
+        pre_clip_norm = _clip_gradients(model, optimizer_name, matrix_ids, max_grad_norm)
         if hasattr(optimizer, "optimizers"):
             optimizer.step(step_fraction=(step - 1) / max(1, steps - 1))
         else:
@@ -433,7 +435,16 @@ def _train(
         elapsed += time.perf_counter() - started
         if collect:
             out["nll"] = F.cross_entropy(out["logits"].detach().float().flatten(0, 1), y.flatten(), reduction="none")
-            health = _json_value(monitor.collect_step(model, out, step, compute_svd=step == steps))
+            health = _json_value(
+                monitor.collect_step(
+                    model,
+                    out,
+                    step,
+                    compute_svd=step == steps,
+                    pre_clip_grad_norm=pre_clip_norm,
+                    loss=float(out["ce_loss"].detach()),
+                )
+            )
             health_curve.append(health)
             if hasattr(optimizer, "eval"):
                 optimizer.eval()
@@ -466,6 +477,13 @@ def _train(
         if "state_tracking" not in metrics:
             metrics["state_tracking"] = float(mds6_diag["axis_scores"]["state_tracking"])
             metrics["state_track_acc"] = metrics["state_tracking"]
+    if extrap_val is not None:
+        try:
+            ext_metrics = _evaluate(model, extrap_val)
+            metrics["extrap_val_bpb"] = float(ext_metrics["val_bpb"])
+            metrics["extrap_mqar_acc"] = float(ext_metrics["mqar_acc"])
+        except (RuntimeError, ValueError, IndexError):
+            pass
     protocol = Protocol(
         f"synthetic-training-run-probe-weight-{probe_loss_weight:g}",
         "1",
@@ -973,10 +991,13 @@ def _isoflop_aggregate_row(
     probe_loss_weight: float,
     seeds_used: list[int],
 ) -> dict[str, Any]:
+    seed_order = {s: idx for idx, s in enumerate(seeds_used)}
+    seed_runs = sorted(seed_runs, key=lambda r: seed_order.get(int(r.get("seed", 0)), 0))
+    anchor_runs = sorted(anchor_runs, key=lambda r: seed_order.get(int(r.get("seed", 0)), 0))
+
     audit = calibration["audit"]
     cost = audit["calibration_flops_per_token"]
     cumulative_error = abs(cost / calibration["anchor_flops_per_token"] - 1)
-    admitted = bool(calibration["matched"] and cumulative_error <= 0.02)
 
     crn = run_multiseed_crn(
         lambda s: next(r for r in seed_runs if r["seed"] == s),
@@ -1010,16 +1031,23 @@ def _isoflop_aggregate_row(
             base_samples.append(float(ar["val_bpb"]))
 
     rel_params_err = abs(audit["params_active"] / anchor_audit["params_active"] - 1.0)
+    aligned_audit = {**audit, "flops_per_token": cost}
+    triple_align = _triple_alignment(aligned_audit, anchor_audit, calibration["matched"])
     fair_eval = evaluate_run_fairness(
         None,
         rel_flops_err=calibration["rel_error"],
         cumulative_flops_err=cumulative_error,
         rel_tokens_err=0.0,
         rel_params_err=rel_params_err,
+        cache_bytes_ratio=triple_align["cache_bytes_ratio"],
         losses=[float(p["train_loss"]) for p in rep["learning_curve"]] or [rep["val_loss"]],
         final_loss=rep["val_loss"],
         max_grad_norm=max(
-            (float(h["grad_norm"]) for h in rep["health_curve"] if h.get("grad_norm") is not None),
+            (
+                float(h["pre_clip_grad_norm"] if h.get("pre_clip_grad_norm") is not None else h["grad_norm"])
+                for h in rep["health_curve"]
+                if (h.get("pre_clip_grad_norm") is not None or h.get("grad_norm") is not None)
+            ),
             default=0.0,
         ),
         health_report=rep["health"],
@@ -1033,15 +1061,18 @@ def _isoflop_aggregate_row(
         anchor_lr_tuned=False,
         candidate_hpo_trials=1,
         anchor_hpo_trials=1,
-        wsd_sh_matched=True,
+        wsd_sh_matched=None,
         hpo_budget_matched=True,
-        hpo_schedule="wsd_matched",
+        hpo_schedule="shared_fixed_lr",
         eval_mode="unweighted_bpb_probe" if probe_loss_weight == 1.0 else "weighted_probe",
         probe_loss_weight_eval=float(probe_loss_weight),
+        is_anchor=(preset == "dense_gqa"),
+        max_rel_flops_err=0.01,
+        max_rel_params_err=None,
         seed=seeds_used[0],
     )
+    admitted = bool(calibration["matched"] and cumulative_error <= 0.02 and fair_eval["fairness"]["protocol_valid"])
 
-    aligned_audit = {**audit, "flops_per_token": cost}
     rep.update(
         preset=preset,
         track=preset_track(preset, config),
@@ -1055,12 +1086,18 @@ def _isoflop_aggregate_row(
         actual_flops_per_token=audit["executed_reference_flops_per_token"],
         admitted=admitted,
         calibration=calibration,
-        triple_alignment=_triple_alignment(aligned_audit, anchor_audit, calibration["matched"]),
+        triple_alignment=triple_align,
         crn_seeds=seeds_used,
         seed_std=crn["metric_seed_stds"] if len(seeds_used) > 1 else 0.0,
         ci_low=crn["ci_low"],
         ci_high=crn["ci_high"],
         ci_95=crn["ci_95"],
+        paired_bootstrap=crn["paired_ci"],
+        delta_ci_95=(
+            {"ci_low": crn["paired_ci"]["ci_low"], "ci_high": crn["paired_ci"]["ci_high"], "std_error": crn["paired_ci"]["std_error"]}
+            if crn["paired_ci"] is not None
+            else None
+        ),
         above_noise_floor=crn["above_noise_floor"],
         noise_floor=crn["noise_floor"],
         fairness=fair_eval["fairness"],
@@ -1171,7 +1208,7 @@ def run_isoflop_shootout(
                     for s_val in seeds_used:
                         t_args = (
                             preset, cfg_dict, data_by_seed[s_val], steps, batch_size, s_val,
-                            "wsd", 4e-3, collect_steps if s_val == seeds_used[0] else (steps,),
+                            "wsd", 4e-3, collect_steps,
                             probe_loss_weight, mds6_trials if s_val == seeds_used[0] else None,
                         )
                         heapq.heappush(ready_heap, (_preset_cal_priority(preset), seq_id, "train", t_args))
@@ -1197,7 +1234,7 @@ def run_isoflop_shootout(
                             for s_val in seeds_used:
                                 t_args = (
                                     preset, cfg_dict, data_by_seed[s_val], steps, batch_size, s_val,
-                                    "wsd", 4e-3, collect_steps if s_val == seeds_used[0] else (steps,),
+                                    "wsd", 4e-3, collect_steps,
                                     probe_loss_weight, mds6_trials if s_val == seeds_used[0] else None,
                                 )
                                 heapq.heappush(ready_heap, (_preset_cal_priority(preset), seq_id, "train", t_args))
@@ -1225,7 +1262,7 @@ def run_isoflop_shootout(
                     s_val,
                     "wsd",
                     4e-3,
-                    collect_steps if s_val == seeds_used[0] else (steps,),
+                    collect_steps,
                     probe_loss_weight,
                     mds6_trials if s_val == seeds_used[0] else None,
                 )
@@ -1276,17 +1313,25 @@ def _optimizer_tune_worker(args: tuple[Any, ...]) -> dict[str, Any]:
     opt_name, cfg_dict, data_by_seed, steps, batch_size, seq_len, seeds_used, anchor_cost, lr_grid, rungs = args
     with _cpu_run(seeds_used[0]):
         cfg = LMConfig(**cfg_dict)
+        ref_opt_tokens = max(batch_size * seq_len, 4096)
         calibrated_cfg, calibration = _calibrate_micro_config(
             cfg,
             anchor_cost,
-            optimizer_step_tokens=batch_size * seq_len,
+            optimizer_step_tokens=ref_opt_tokens,
             tolerance=0.015,
             optimizer=opt_name,
             cost_mode="executed",
         )
-        step_flops = float(calibration["audit"]["flops_per_token"]) * batch_size * seq_len
+        cal_audit = calibration["audit"]
+        opt_cost_key = OPTIMIZER_COST_KEYS.get(opt_name, opt_name)
+        adamw_fpt = float(cal_audit["flops_per_token_by_optimizer"].get(OPTIMIZER_COST_KEYS["adamw"], cal_audit["flops_per_token"]))
+        opt_fpt = float(cal_audit["flops_per_token_by_optimizer"].get(opt_cost_key, cal_audit["flops_per_token"]))
+        opt_overhead_pct = ((opt_fpt - adamw_fpt) / max(adamw_fpt, 1e-12)) * 100.0
+        step_flops = float(cal_audit["flops_per_token"]) * batch_size * seq_len
+        multi_collect = tuple(sorted({1, max(1, steps // 3), max(1, (2 * steps) // 3), steps})) if steps >= 10 else (steps,)
 
         def _trial(lr_val: float, wd_val: float, trial_steps: int, trial_seed: int) -> dict[str, Any]:
+            trial_collect = tuple(sorted({1, max(1, trial_steps // 2), trial_steps}))
             return _train(
                 calibrated_cfg,
                 data_by_seed[trial_seed],
@@ -1298,6 +1343,7 @@ def _optimizer_tune_worker(args: tuple[Any, ...]) -> dict[str, Any]:
                 lr=lr_val,
                 min_lr=lr_val * 0.1,
                 weight_decay=wd_val,
+                collect_steps=trial_collect,
                 probe_loss_weight=1.0,
             )
 
@@ -1327,7 +1373,7 @@ def _optimizer_tune_worker(args: tuple[Any, ...]) -> dict[str, Any]:
                 lr=best_lr,
                 min_lr=best_lr * 0.1,
                 weight_decay=best_wd,
-                collect_steps=(None if is_primary else (steps,)),
+                collect_steps=multi_collect,
                 probe_loss_weight=1.0,
                 collect_mds6=is_primary,
                 mds6_trials=4,
@@ -1356,6 +1402,7 @@ def _optimizer_tune_worker(args: tuple[Any, ...]) -> dict[str, Any]:
         rep.update({key: rep["health"][key] for key in ("max_attn_logit", "update_to_weight_rms", "effective_rank")})
         rep["tuned_lr"] = best_lr
         rep["tuned_weight_decay"] = best_wd
+        rep["optimizer_step_flops_overhead_pct"] = opt_overhead_pct
         rep["hpo_summary"] = {
             "hpo_schedule": hpo["hpo_schedule"],
             "trials_evaluated": hpo["trials_evaluated"],
@@ -1401,8 +1448,8 @@ def run_optimizer_shootout(
         else (min(12, os.cpu_count() or 1) if (len(optimizers) >= 8 and not fast and steps > 4) else 1)
     )
     seeds_used = list(crn_seeds) if crn_seeds is not None else ([seed] if (fast or steps < 20) else list(CRN_DEFAULT_SEEDS))
-    lr_grid = (3e-3, 8e-3) if (fast or steps < 10) else (1.5e-3, 3.0e-3, 6.0e-3, 1.0e-2)
-    rungs = [steps] if (fast or steps < 10) else [max(4, steps // 4), max(8, steps // 2)]
+    lr_grid = (3e-3, 1.0e-2) if (fast or steps < 10) else (1.5e-3, 4.0e-3, 1.0e-2, 2.5e-2, 5.0e-2)
+    rungs = [steps] if (fast or steps < 10) else sorted({max(4, steps // 4), max(8, steps // 2), steps})
     n_train = max(96, steps * batch_size)
 
     with _cpu_run(seed):
@@ -1415,7 +1462,8 @@ def run_optimizer_shootout(
             ds["metadata"]["probe_loss_weight"] = 1.0
             ds["metadata"]["eval_mode"] = "unweighted_bpb_probe"
 
-        anchor_audit = audit_model_cost(cfg, optimizer_step_tokens=batch_size * seq_len)
+        ref_opt_tokens = max(batch_size * seq_len, 4096)
+        anchor_audit = audit_model_cost(cfg, optimizer_step_tokens=ref_opt_tokens)
         anchor_cost = anchor_audit["flops_per_token_by_optimizer"][OPTIMIZER_COST_KEYS["adamw"]]
 
         tasks = [
@@ -1434,6 +1482,8 @@ def run_optimizer_shootout(
             rel_params_err = abs(aud["params_active"] / anchor_audit_eff["params_active"] - 1.0)
             cand_samples = row.pop("_sample_scores", [row["val_bpb"]])
             cand_clusters = row.pop("_cluster_ids", None)
+            cand_hpo = row["hpo_summary"]
+            is_anchor_opt = row["optimizer"] == anchor_row["optimizer"]
             ledger = evaluate_run_fairness(
                 None,
                 rel_flops_err=row["rel_flops_err"],
@@ -1443,7 +1493,11 @@ def run_optimizer_shootout(
                 losses=[float(p["train_loss"]) for p in row["learning_curve"]] or [row["val_loss"]],
                 final_loss=row["val_loss"],
                 max_grad_norm=max(
-                    (float(h["grad_norm"]) for h in row["health_curve"] if h.get("grad_norm") is not None),
+                    (
+                        float(h["pre_clip_grad_norm"] if h.get("pre_clip_grad_norm") is not None else h["grad_norm"])
+                        for h in row["health_curve"]
+                        if (h.get("pre_clip_grad_norm") is not None or h.get("grad_norm") is not None)
+                    ),
                     default=0.0,
                 ),
                 health_report=row["health"],
@@ -1452,10 +1506,25 @@ def run_optimizer_shootout(
                 baseline_scores=anchor_samples if (anchor_samples is not None and len(anchor_samples) == len(cand_samples)) else None,
                 random_chance_floor=math.log2(vocab_size),
                 cluster_ids=cand_clusters,
+                lr_tuned=True,
+                anchor_lr_tuned=True,
+                candidate_hpo_trials=cand_hpo.get("trials_evaluated"),
+                anchor_hpo_trials=anchor_hpo.get("trials_evaluated"),
+                candidate_hpo_flops=cand_hpo.get("total_hpo_flops"),
+                anchor_hpo_flops=anchor_hpo.get("total_hpo_flops"),
+                wsd_sh_matched=bool(cand_hpo.get("wsd_sh_matched", True)),
+                hpo_budget_matched=True,
+                hpo_schedule=cand_hpo.get("hpo_schedule", "wsd_sh"),
+                eval_mode="unweighted_bpb_probe",
                 probe_loss_weight_eval=1.0,
+                is_anchor=is_anchor_opt,
+                max_rel_flops_err=0.015,
+                max_rel_params_err=None,
                 seed=seed,
             )
             row["fairness"] = ledger["fairness"]
+            row["admitted"] = bool(row["calibration"]["matched"] and ledger["fairness"]["protocol_valid"])
+            row["delta_val_bpb"] = float(row["val_bpb"] - anchor_row["val_bpb"])
 
         return {
             "preset": preset,

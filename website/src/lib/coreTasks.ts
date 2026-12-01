@@ -115,48 +115,6 @@ export function parseCoreEvalPayload(rawJson: unknown, fallbackPreset = 'importe
   };
 }
 
-function deterministicUnit(seedStr: string): number {
-  let h = 2166136261;
-  for (let i = 0; i < seedStr.length; i += 1) {
-    h ^= seedStr.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return ((h >>> 0) % 10000) / 10000;
-}
-
-export function buildSyntheticSmokeSample(
-  referencePreset: string,
-  candidatePreset: string,
-): {
-  isSyntheticSmoke: true;
-  reference: Record<string, CoreTaskScore>;
-  candidate: Record<string, CoreTaskScore>;
-} {
-  const reference: Record<string, CoreTaskScore> = {};
-  const candidate: Record<string, CoreTaskScore> = {};
-
-  for (const spec of CORE_22_CATALOG) {
-    const refOffset = (deterministicUnit(`${referencePreset}:${spec.id}`) - 0.48) * 0.14;
-    const candOffset = (deterministicUnit(`${candidatePreset}:${spec.id}`) - 0.45) * 0.16;
-    const refRaw = Math.max(0.02, Math.min(0.95, spec.random_baseline + 0.12 + refOffset));
-    const candRaw = Math.max(0.02, Math.min(0.95, spec.random_baseline + 0.13 + candOffset));
-    reference[spec.id] = {
-      raw_acc: Number(refRaw.toFixed(4)),
-      centered_score: Number(centerCoreScore(refRaw, spec.random_baseline).toFixed(4)),
-      metric: spec.metric,
-      examples: 2,
-    };
-    candidate[spec.id] = {
-      raw_acc: Number(candRaw.toFixed(4)),
-      centered_score: Number(centerCoreScore(candRaw, spec.random_baseline).toFixed(4)),
-      metric: spec.metric,
-      examples: 2,
-    };
-  }
-
-  return { isSyntheticSmoke: true, reference, candidate };
-}
-
 export interface ParsedMds6Report {
   kind: 'mds6';
   preset: string;

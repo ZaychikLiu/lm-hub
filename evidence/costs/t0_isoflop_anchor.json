@@ -1,6 +1,6 @@
 {
   "anchor_flops_per_token": 525344.71875,
-  "benchmark_row_fingerprint": "66c4b9c6514359f5c8bc96c778908b5a22a1e52d1459ceece78034c9bc1f6fb5",
+  "benchmark_row_fingerprint": "e5cd2ac8e5d398f3e85f6fd5c55eddf9b237ed8d865e4e97975193032c084ac6",
   "benchmark_section": "isoflop",
   "config": {
     "act_ponder_weight": 0.01,
@@ -81,6 +81,7 @@
     "kv_equal_global_only": false,
     "kv_lora_rank": 8,
     "kv_mirror": false,
+    "kv_quant_mode": "none",
     "kv_share_mode": "none",
     "kv_share_tail_layers": 0,
     "layer_mixers": [],
@@ -221,7 +222,7 @@
     "yarn_scale": 1.0,
     "zero_init_residual": false
   },
-  "config_fingerprint": "8bdcb34ff8f6244c",
+  "config_fingerprint": "b733f99559cdcb2c",
   "cost_proof": {
     "activation_bytes": 12466584,
     "activation_bytes_semantics": "sum of produced non-view tensor bytes, not peak memory",
@@ -246,7 +247,7 @@
       "muonr_hybrid": 665473.3854166667,
       "newton_muon": 525824.71875,
       "normuon_hybrid": 525344.71875,
-      "pion": 713823.3854166667,
+      "pion": 1026102.71875,
       "polar_adamw": 493628.71875,
       "polar_express_hybrid": 525344.71875,
       "psgd_kron": 541326.71875,
@@ -297,7 +298,7 @@
     "backward_flops": 29381921,
     "backward_flops_per_token": 306061.6770833333,
     "batch_size": 1,
-    "config_fingerprint": "8bdcb34ff8f6244c",
+    "config_fingerprint": "b733f99559cdcb2c",
     "effective_depth": 4,
     "executed_reference_flops_per_token": 525344.71875,
     "fixed_state_bytes": 0,
@@ -322,7 +323,7 @@
       "muonr_hybrid": 665473.3854166667,
       "newton_muon": 525824.71875,
       "normuon_hybrid": 525344.71875,
-      "pion": 713823.3854166667,
+      "pion": 1026102.71875,
       "polar_adamw": 493628.71875,
       "polar_express_hybrid": 525344.71875,
       "psgd_kron": 541326.71875,
@@ -468,7 +469,7 @@
       "muonr_hybrid": 144191136,
       "newton_muon": 36940960,
       "normuon_hybrid": 36572320,
-      "pion": 181323936,
+      "pion": 421154464,
       "polar_adamw": 12214432,
       "polar_express_hybrid": 36572320,
       "psgd_kron": 48846496,
@@ -506,14 +507,14 @@
     "executed_reference_flops_per_token": 525344.71875,
     "flops_per_token": 525344.71875,
     "induction_acc": 0.125,
-    "mqar_acc": 0.17708333333333334,
+    "mqar_acc": 0.177083,
     "params_dense_equiv": 47456,
     "params_effective": 47456.0,
     "steps": 60,
     "tokens_seen": 46080,
-    "training_seconds": 1.6677768405061215,
-    "val_bpb": 2.283338212449332,
-    "val_loss": 1.5826894442240398
+    "training_seconds": 1.23405,
+    "val_bpb": 2.28334,
+    "val_loss": 1.58269
   },
   "protocol": {
     "betas": [
@@ -547,9 +548,9 @@
     "weight_decay": 0.01
   },
   "protocol_fingerprint": "a085c258d96d70761606c6230fff19005c8e527983686c01600dbcd0c6094599",
-  "record_fingerprint": "720b98b579bc5ea3d3108a3d44c47bf84febea5c094e8eea2d8856fb2b16a211",
+  "record_fingerprint": "7807e07d07106c114aee8e7c8fe66db025dfbbfe7cdb14abec1224e3e9a3fe65",
   "schema": "lmhub-cost-proof-v1",
-  "source_fingerprint": "115990346e7d262cd8c036f1db2c2fdb8ed4b337267baed904d1d9937ee489fa",
+  "source_fingerprint": "e81bc246f884ab75577d404cde7396315669c7f6c5a9c17e66aeeed35a9e4882",
   "status": "t0-verified",
   "tier": "T0-v2",
   "track": "dense"

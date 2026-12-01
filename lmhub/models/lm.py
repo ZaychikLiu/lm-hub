@@ -59,6 +59,8 @@ class _Sparse24(nn.Module):
 
 class _BitNet158Weight(nn.Module):
     def forward(self, weight: Tensor) -> Tensor:
+        if _is_fake(weight):
+            return weight
         scale = weight.float().abs().mean().clamp_min(1e-5)
         w_q = ((weight.float() / scale).round().clamp(-1.0, 1.0) * scale).to(weight.dtype)
         return weight + (w_q - weight).detach()
@@ -347,6 +349,17 @@ class ModularLM(nn.Module):
             self.lm_head.weight = self.token_embedding.weight
         else:
             nn.init.normal_(self.lm_head.weight, std=config.init_std)
+        already_inited_embeddings = {id(self.token_embedding.weight)}
+        if self.loop.step_embeddings is not None:
+            already_inited_embeddings.add(id(self.loop.step_embeddings.weight))
+        if self.loop.iter_adaln is not None:
+            already_inited_embeddings.add(id(self.loop.iter_adaln.weight))
+        if self.ngram_memory is not None:
+            already_inited_embeddings.update(id(t.weight) for t in self.ngram_memory.tables)
+        for mod_name, module in self.named_modules():
+            if isinstance(module, nn.Embedding) and id(module.weight) not in already_inited_embeddings:
+                if not mod_name.endswith(".value_embed") and not _is_fake(module.weight) and torch.count_nonzero(module.weight) != 0:
+                    nn.init.normal_(module.weight, mean=0.0, std=config.init_std)
 
         self.copy_head = CopyPasteLMHead(config.d_model, config.vocab_size) if config.use_cplm_head else None
         if self.copy_head is not None:
@@ -874,10 +887,10 @@ class ModularLM(nn.Module):
         sim_ctx: Any = contextlib.nullcontext()
         if getattr(self.config, "precision_sim", "fp32") != "fp32" and not _is_fake(input_ids):
             already_hooked = any(
-                getattr(fn, "__name__", "") == "simulate"
+                getattr(m, "_precision_sim_active", False)
+                or any(getattr(fn, "__name__", "") == "simulate" for fn in getattr(m, "_forward_hooks", {}).values())
                 for m in self.modules()
                 if isinstance(m, nn.Linear)
-                for fn in getattr(m, "_forward_hooks", {}).values()
             )
             if not already_hooked:
                 from ..optim.precision import precision_sim_context
@@ -886,6 +899,8 @@ class ModularLM(nn.Module):
                     self.config.precision_sim,
                     stochastic_rounding=bool(getattr(self.config, "stochastic_rounding", False)),
                 )
+        ce_loss = None
+        token_ce_loss = None
         with sim_ctx:
             hidden, result = self._encode(input_ids, exec_mode=exec_mode, collect_telemetry=collect_telemetry)
             exit_logits = [self._logits(h, input_ids) for h in result["exits"]] if self.config.loop_mode == "ouro" else []
@@ -896,35 +911,34 @@ class ModularLM(nn.Module):
                 logits = (torch.stack(exit_logits, dim=-1) * weights.unsqueeze(-2).to(exit_logits[0].dtype)).sum(-1)
             else:
                 logits = self._logits(hidden, input_ids)
-        ce_loss = None
-        token_ce_loss = None
-        aux = result["aux"]
+            aux = result["aux"]
+            if targets is not None:
+                if self.config.loop_mode == "ouro":
+                    per_exit = [compute_lm_loss(exit_logit.float().reshape(-1, self.config.vocab_size),
+                                               targets.reshape(-1), mode=self.config.lm_loss_mode, alpha=self.config.lm_loss_alpha, reduction="none").reshape_as(targets)
+                                for exit_logit in exit_logits]
+                    losses = torch.stack(per_exit, dim=-1)
+                    valid = targets.ne(-100)
+                    token_ce_loss = (weights * losses).sum(-1)
+                    ce_loss = token_ce_loss.sum() / valid.sum().clamp_min(1)
+                    entropy = -(weights * weights.clamp_min(1e-8).log()).sum(-1)
+                    aux = aux - self.config.ouro_entropy_weight * (entropy * valid).sum() / valid.sum().clamp_min(1)
+                else:
+                    losses = compute_lm_loss(logits.float().reshape(-1, self.config.vocab_size),
+                                             targets.reshape(-1), mode=self.config.lm_loss_mode, alpha=self.config.lm_loss_alpha, reduction="sum")
+                    ce_loss = losses / targets.ne(-100).sum().clamp_min(1)
+                if self.mtp_module is not None:
+                    mtp_losses = self.mtp_module(hidden, targets, self.token_embedding, self.final_norm, self.lm_head)
+                    if mtp_losses:
+                        aux = aux + (self.config.mtp_loss_weight / len(mtp_losses)) * sum(mtp_losses)
+                else:
+                    for offset, head in enumerate(self.mtp_heads, 1):
+                        if offset < hidden.shape[1]:
+                            future = targets[:, offset:]
+                            mtp_logits = head(self.final_norm(hidden[:, :-offset])).float()
+                            aux = aux + (self.config.mtp_loss_weight / len(self.mtp_heads)) * compute_lm_loss(mtp_logits.reshape(-1, self.config.vocab_size),
+                                future.reshape(-1), mode=self.config.lm_loss_mode, alpha=self.config.lm_loss_alpha, reduction="sum") / future.ne(-100).sum().clamp_min(1)
         if targets is not None:
-            if self.config.loop_mode == "ouro":
-                per_exit = [compute_lm_loss(exit_logit.float().reshape(-1, self.config.vocab_size),
-                                           targets.reshape(-1), mode=self.config.lm_loss_mode, alpha=self.config.lm_loss_alpha, reduction="none").reshape_as(targets)
-                            for exit_logit in exit_logits]
-                losses = torch.stack(per_exit, dim=-1)
-                valid = targets.ne(-100)
-                token_ce_loss = (weights * losses).sum(-1)
-                ce_loss = token_ce_loss.sum() / valid.sum().clamp_min(1)
-                entropy = -(weights * weights.clamp_min(1e-8).log()).sum(-1)
-                aux = aux - self.config.ouro_entropy_weight * (entropy * valid).sum() / valid.sum().clamp_min(1)
-            else:
-                losses = compute_lm_loss(logits.float().reshape(-1, self.config.vocab_size),
-                                         targets.reshape(-1), mode=self.config.lm_loss_mode, alpha=self.config.lm_loss_alpha, reduction="sum")
-                ce_loss = losses / targets.ne(-100).sum().clamp_min(1)
-            if self.mtp_module is not None:
-                mtp_losses = self.mtp_module(hidden, targets, self.token_embedding, self.final_norm, self.lm_head)
-                if mtp_losses:
-                    aux = aux + (self.config.mtp_loss_weight / len(mtp_losses)) * sum(mtp_losses)
-            else:
-                for offset, head in enumerate(self.mtp_heads, 1):
-                    if offset < hidden.shape[1]:
-                        future = targets[:, offset:]
-                        mtp_logits = head(self.final_norm(hidden[:, :-offset])).float()
-                        aux = aux + (self.config.mtp_loss_weight / len(self.mtp_heads)) * compute_lm_loss(mtp_logits.reshape(-1, self.config.vocab_size),
-                            future.reshape(-1), mode=self.config.lm_loss_mode, alpha=self.config.lm_loss_alpha, reduction="sum") / future.ne(-100).sum().clamp_min(1)
             z_coef = float(getattr(self.config, "lm_z_loss_coef", 0.0))
             if z_coef > 0:
                 aux = aux + z_coef * output_z_loss(logits, targets)

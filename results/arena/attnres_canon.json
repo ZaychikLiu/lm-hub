@@ -24,10 +24,10 @@
   "internetUsed": false,
   "llms": [],
   "methodId": "attnres_canon_abcd",
-  "modelHash": "4ae5750c7130440e",
+  "modelHash": "99a1daba4e4ac3ad",
   "noveltySummary": "Grouped block attention over depth with causal Canon A/B/C/D filters.",
   "protocolHash": "a085c258d96d70761606c6230fff19005c8e527983686c01600dbcd0c6094599",
-  "record_fingerprint": "e06bfde308376ea08d6d0b3ae4aa1d7f79b205fe91588c65bee65d9d3880eeda",
+  "record_fingerprint": "ca4be30701d438b6db9ddbe8594d1b3e683736bfa2e81d40066cb5299c1e457b",
   "researchers": [],
   "runIds": [
     "t0_v2_attnres_canon_abcd"
@@ -40,12 +40,12 @@
   "track": "dense",
   "verification": "t0-measured",
   "verificationMetrics": {
-    "dev_bpb": 2.05309512007309,
+    "dev_bpb": 2.0531,
     "fairness_badge": "ADMITTED",
     "flops_per_token": 526113.6666666667,
-    "induction_acc": 0.14583333333333334,
-    "mds6_composite": 0.2818678142619363,
-    "mqar_acc": 0.15104166666666666,
+    "induction_acc": 0.145833,
+    "mds6_composite": 0.272655,
+    "mqar_acc": 0.151042,
     "params_total": 45896
   }
 }

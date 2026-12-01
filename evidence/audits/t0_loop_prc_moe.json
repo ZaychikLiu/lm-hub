@@ -1,5 +1,5 @@
 {
-  "benchmark_row_fingerprint": "79057f192a2df29e5b584e24acc19ff5df3d2234b04ffbc154492dbeb67af5a7",
+  "benchmark_row_fingerprint": "84f6654cf2ed8bdbbbbb7f5d1842f01fa4bce35afc0d60ba47276bfe3baa3022",
   "benchmark_section": "isoflop",
   "checks": {
     "benchmark_metrics": true,
@@ -86,6 +86,7 @@
     "kv_equal_global_only": false,
     "kv_lora_rank": 8,
     "kv_mirror": false,
+    "kv_quant_mode": "none",
     "kv_share_mode": "none",
     "kv_share_tail_layers": 0,
     "layer_mixers": [],
@@ -226,7 +227,7 @@
     "yarn_scale": 1.0,
     "zero_init_residual": false
   },
-  "config_fingerprint": "bc37e93c79f4f295",
+  "config_fingerprint": "fda021a3e8bf53c9",
   "cost_proof": {
     "activation_bytes": 23623260,
     "activation_bytes_semantics": "sum of produced non-view tensor bytes, not peak memory",
@@ -251,7 +252,7 @@
       "muonr_hybrid": 546698.1145833333,
       "newton_muon": 527638.3645833333,
       "normuon_hybrid": 527026.3645833333,
-      "pion": 593380.3645833333,
+      "pion": 651041.1145833333,
       "polar_adamw": 494457.6145833333,
       "polar_express_hybrid": 527026.3645833333,
       "psgd_kron": 509856.6145833333,
@@ -311,7 +312,7 @@
     "backward_flops": 48885001,
     "backward_flops_per_token": 509218.7604166667,
     "batch_size": 1,
-    "config_fingerprint": "bc37e93c79f4f295",
+    "config_fingerprint": "fda021a3e8bf53c9",
     "effective_depth": 6,
     "executed_reference_flops_per_token": 838066.3645833334,
     "fixed_state_bytes": 0,
@@ -336,7 +337,7 @@
       "muonr_hybrid": 857738.1145833334,
       "newton_muon": 838678.3645833334,
       "normuon_hybrid": 838066.3645833334,
-      "pion": 904420.3645833334,
+      "pion": 962081.1145833334,
       "polar_adamw": 805497.6145833334,
       "polar_express_hybrid": 838066.3645833334,
       "psgd_kron": 820896.6145833334,
@@ -523,7 +524,7 @@
       "muonr_hybrid": 50723784,
       "newton_muon": 36085896,
       "normuon_hybrid": 35615880,
-      "pion": 86575752,
+      "pion": 130859208,
       "polar_adamw": 10603080,
       "polar_express_hybrid": 35615880,
       "psgd_kron": 22429512,
@@ -559,15 +560,15 @@
     "effective_depth": 6,
     "executed_reference_flops_per_token": 838066.3645833334,
     "flops_per_token": 527026.3645833333,
-    "induction_acc": 0.09895833333333333,
+    "induction_acc": 0.0989583,
     "mqar_acc": 0.078125,
     "params_dense_equiv": 38640,
-    "params_effective": 39724.35021495003,
+    "params_effective": 39724.4,
     "steps": 60,
     "tokens_seen": 46080,
-    "training_seconds": 3.8111989623866975,
-    "val_bpb": 2.944292821164782,
-    "val_loss": 2.040828267733256
+    "training_seconds": 2.74864,
+    "val_bpb": 2.94429,
+    "val_loss": 2.04083
   },
   "passed": true,
   "protocol": {
@@ -602,10 +603,10 @@
     "weight_decay": 0.01
   },
   "protocol_fingerprint": "8e4acb482a21d802e7d91d26902e4c33c244bab789de921f919750e2c29d264b",
-  "record_fingerprint": "acafff293a8809abb5c7b798b991ccbe4f9c55f59507aec4c2c950ade8b51011",
+  "record_fingerprint": "72f5a16482f7b06fe7a155755a2cee9eb0b88274f5d53c89957bfa20de90b5ec",
   "schema": "lmhub-benchmark-audit-v1",
   "scope": "Existing exported T0-v2 synthetic experiment; current source cost re-audit. Original runtime directory and checkpoint were not retained in this public record.",
-  "source_fingerprint": "115990346e7d262cd8c036f1db2c2fdb8ed4b337267baed904d1d9937ee489fa",
+  "source_fingerprint": "e81bc246f884ab75577d404cde7396315669c7f6c5a9c17e66aeeed35a9e4882",
   "status": "t0-verified",
   "tier": "T0-v2",
   "track": "moe"

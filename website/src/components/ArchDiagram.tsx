@@ -1,5 +1,5 @@
 import React, { useId } from 'react';
-import type { ConfigSummary } from '../lib/types';
+import type { ConfigSummary, Lang } from '../lib/types';
 import { LINEAR_MIXERS, SPARSE_MIXERS } from '../lib/math';
 
 interface ArchDiagramProps {
@@ -7,6 +7,7 @@ interface ArchDiagramProps {
   family?: string;
   accent?: string;
   compact?: boolean;
+  lang?: Lang;
 }
 
 function trunc(text: string, maxLen = 14): string {
@@ -18,6 +19,7 @@ export const ArchDiagram: React.FC<ArchDiagramProps> = ({
   family,
   accent = 'var(--blue)',
   compact = false,
+  lang = 'en',
 }) => {
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '');
   const arrowId = `${uid}-arrow`;
@@ -187,14 +189,20 @@ export const ArchDiagram: React.FC<ArchDiagramProps> = ({
   const w = 500;
   const h = 126;
   const stages = [
-    { label: 'Embed + PE', sub: `${config.pe ?? 'rope'} · ${config.norm ?? 'rmsnorm'}` },
+    { label: lang === 'zh' ? '词嵌入 + 位置' : 'Embed + PE', sub: `${config.pe ?? 'rope'} · ${config.norm ?? 'rmsnorm'}` },
     {
-      label: isLinear ? 'State Mixer' : isHybrid ? `Hybrid (${hybridRatioLabel})` : isSparse ? 'Sparse Mixer' : 'Mixer',
+      label: isLinear
+        ? (lang === 'zh' ? '状态混合器' : 'State Mixer')
+        : isHybrid
+          ? `${lang === 'zh' ? '混合' : 'Hybrid'} (${hybridRatioLabel})`
+          : isSparse
+            ? (lang === 'zh' ? '稀疏注意力' : 'Sparse Mixer')
+            : (lang === 'zh' ? '序列混合' : 'Mixer'),
       sub: isLinear ? `${mixer} (C=${config.chunk_size ?? 16})` : isKvShared ? `${mixer} · ${kvShare !== 'none' ? kvShare.toUpperCase() : 'share'}` : `${mixer} (H=${config.n_heads ?? 12})`,
     },
-    { label: 'Residual', sub: residual },
+    { label: lang === 'zh' ? '残差通道' : 'Residual', sub: residual },
     {
-      label: isMoe ? `MoE ${config.moe_top_k ?? 2}/${config.moe_num_experts ?? 8}` : 'FFN / Depth',
+      label: isMoe ? `MoE ${config.moe_top_k ?? 2}/${config.moe_num_experts ?? 8}` : (lang === 'zh' ? '前馈 / 深度' : 'FFN / Depth'),
       sub: isLooped ? `loop:${loopMode}` : config.bitnet_ternary ? `${ffn} · 1.58b` : ffn,
     },
   ];

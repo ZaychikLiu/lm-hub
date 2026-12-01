@@ -24,10 +24,10 @@
   "internetUsed": false,
   "llms": [],
   "methodId": "ngram_canon_attnres",
-  "modelHash": "33ca03d497d3cd2b",
+  "modelHash": "58a28260b3ef80df",
   "noveltySummary": "Signed bigram hash memory injected into b0 alongside Full AttnRes, Canon A-D, embed/write/readout/VE taps, and logit softcap 15.",
-  "protocolHash": "ffc080f4172eaa1c4679abee7524dbe4cbc700ac1ca3b0cbf8561bc1430c1490",
-  "record_fingerprint": "b30c7c4148aa2b94aadd89ddb8fe585a84fd4681f7fff5d593a140276cbce4a0",
+  "protocolHash": "a085c258d96d70761606c6230fff19005c8e527983686c01600dbcd0c6094599",
+  "record_fingerprint": "3aa5cf0e9a04bd61ba2a9f64b46acd914ac125ddc762a45ca3f1e4dc2c66a5e6",
   "researchers": [],
   "runIds": [
     "t0_v2_ngram_canon_attnres"
@@ -40,12 +40,12 @@
   "track": "dense",
   "verification": "t0-measured",
   "verificationMetrics": {
-    "dev_bpb": 2.1296763574349855,
+    "dev_bpb": 2.07754,
     "fairness_badge": "ADMITTED",
     "flops_per_token": 529600.6041666667,
-    "induction_acc": 0.14583333333333334,
-    "mds6_composite": 0.27453446916053087,
-    "mqar_acc": 0.16145833333333334,
+    "induction_acc": 0.145833,
+    "mds6_composite": 0.250612,
+    "mqar_acc": 0.166667,
     "params_total": 52376
   }
 }

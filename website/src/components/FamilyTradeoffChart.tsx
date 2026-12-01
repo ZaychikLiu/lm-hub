@@ -5,6 +5,7 @@ import { FAMILY_ORDER, toneForFamily } from '../lib/palette';
 import { COMPOSER_OPTIMIZERS } from '../lib/composerConfig';
 import { fmtBytes, fmtNum, fmtPct } from '../lib/math';
 import { inferRunFamily } from '../lib/tracks';
+import { TabList } from './TabList';
 
 interface FamilyTradeoffChartProps {
   runs: IsoFlopRow[];
@@ -84,10 +85,10 @@ export const FamilyTradeoffChart: React.FC<FamilyTradeoffChartProps> = ({
     return [Math.max(0, lo - pad), hi + pad];
   }, [familyStats, metric]);
 
-  const fw = 540;
+  const fw = 580;
   const fRowH = 26;
   const fh = Math.max(160, 44 + familyStats.length * fRowH);
-  const fpad = { l: 124, r: 90, t: 18, b: 22 };
+  const fpad = { l: 174, r: 92, t: 18, b: 22 };
   const fMapX = (v: number) => {
     const [lo, hi] = famDomain;
     return fpad.l + ((v - lo) / Math.max(1e-6, hi - lo)) * (fw - fpad.l - fpad.r);
@@ -108,7 +109,7 @@ export const FamilyTradeoffChart: React.FC<FamilyTradeoffChartProps> = ({
   const oh = 278;
   const opad = { l: 66, r: 22, t: 20, b: 38 };
   const oxVals = validOpts.map((o) => o.val_bpb);
-  const oyVals = validOpts.map((o) => o[optY]);
+  const oyVals = validOpts.map((o) => Number(o[optY] ?? 0));
   const oxMin = oxVals.length ? Math.min(...oxVals) - Math.max(0.01, (Math.max(...oxVals) - Math.min(...oxVals)) * 0.14) : 0;
   const oxMax = oxVals.length ? Math.max(...oxVals) + Math.max(0.01, (Math.max(...oxVals) - Math.min(...oxVals)) * 0.14) : 1;
   const oyMin = oyVals.length ? Math.min(...oyVals) - Math.max(1e-4, (Math.max(...oyVals) - Math.min(...oyVals)) * 0.14) : 0;
@@ -132,25 +133,18 @@ export const FamilyTradeoffChart: React.FC<FamilyTradeoffChartProps> = ({
               {lang === 'zh' ? '竖线为家族区间，实心点为家族最优，空心环为中位数' : 'Whisker shows spread · solid dot = family best · ring = median'}
             </div>
           </div>
-          <div className="seg-group" role="tablist" aria-label={lang === 'zh' ? '家族对比指标' : 'Family tradeoff metric'}>
-            {([
-              ['val_bpb', t(lang, 'valBpb')],
-              ['mqar_acc', 'MQAR'],
-              ['kv_bytes', 'KV/State'],
-              ['tokens_per_sec', 'tok/s'],
-            ] as Array<[TradeoffMetric, string]>).map(([id, label]) => (
-              <button
-                key={id}
-                type="button"
-                role="tab"
-                aria-selected={metric === id}
-                className={`seg-btn ${metric === id ? 'active' : ''}`}
-                onClick={() => setMetric(id)}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
+          <TabList
+            ariaLabel={lang === 'zh' ? '家族对比指标' : 'Family tradeoff metric'}
+            variant="segmented"
+            value={metric}
+            onChange={setMetric}
+            options={[
+              { id: 'val_bpb', label: t(lang, 'valBpb') },
+              { id: 'mqar_acc', label: 'MQAR' },
+              { id: 'kv_bytes', label: 'KV/State' },
+              { id: 'tokens_per_sec', label: 'tok/s' },
+            ]}
+          />
         </div>
 
         <div className="plot-shell">
@@ -177,13 +171,13 @@ export const FamilyTradeoffChart: React.FC<FamilyTradeoffChartProps> = ({
                   onMouseEnter={() => setHoverFam(st.family)}
                   onClick={() => onSelectRun?.(st.bestRow)}
                 >
-                  <text x={fpad.l - 8} y={y + 4} textAnchor="end" fontSize={11.5} fontWeight={600} fill={tone.ink}>
+                  <text x={fpad.l - 8} y={y + 4} textAnchor="end" fontSize={11.5} fontWeight={600} fill={tone}>
                     {familyLabel(st.family, lang)} ({st.count})
                   </text>
                   <line x1={fpad.l} y1={y} x2={fw - fpad.r} y2={y} stroke="var(--line)" strokeDasharray="2 3" opacity={0.55} />
-                  <line x1={x1} y1={y} x2={x2} y2={y} stroke={tone.mid} strokeWidth={3} strokeLinecap="round" />
-                  <circle cx={xMed} cy={y} r={4.2} fill="var(--surface)" stroke={tone.ink} strokeWidth={1.8} />
-                  <circle cx={xBest} cy={y} r={5.4} fill={tone.ink} stroke="var(--surface)" strokeWidth={1.2} />
+                  <line x1={x1} y1={y} x2={x2} y2={y} stroke={tone} strokeOpacity={0.55} strokeWidth={3} strokeLinecap="round" />
+                  <circle cx={xMed} cy={y} r={4.2} fill="var(--surface)" stroke={tone} strokeWidth={1.8} />
+                  <circle cx={xBest} cy={y} r={5.4} fill={tone} stroke="var(--surface)" strokeWidth={1.2} />
                   <text x={fw - 6} y={y + 4} textAnchor="end" fontSize={11} className="mono" fill="var(--ink-soft)">
                     {fmtFamVal(st.bestVal)}
                   </text>
@@ -221,24 +215,17 @@ export const FamilyTradeoffChart: React.FC<FamilyTradeoffChartProps> = ({
               {lang === 'zh' ? '同构 Dense GQA 下验证 BPB 与几何指标关系' : 'Val BPB vs update geometry under matched Dense GQA'}
             </div>
           </div>
-          <div className="seg-group" role="tablist" aria-label={lang === 'zh' ? '优化器散点 Y 轴' : 'Optimizer scatter Y axis'}>
-            {([
-              ['update_to_weight_rms', 'Upd/W RMS'],
-              ['effective_rank', 'Eff Rank'],
-              ['max_attn_logit', 'Max Logit'],
-            ] as Array<[OptYAxis, string]>).map(([id, label]) => (
-              <button
-                key={id}
-                type="button"
-                role="tab"
-                aria-selected={optY === id}
-                className={`seg-btn ${optY === id ? 'active' : ''}`}
-                onClick={() => setOptY(id)}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
+          <TabList
+            ariaLabel={lang === 'zh' ? '优化器散点 Y 轴' : 'Optimizer scatter Y axis'}
+            variant="segmented"
+            value={optY}
+            onChange={setOptY}
+            options={[
+              { id: 'update_to_weight_rms', label: 'Upd/W RMS' },
+              { id: 'effective_rank', label: 'Eff Rank' },
+              { id: 'max_attn_logit', label: 'Max Logit' },
+            ]}
+          />
         </div>
 
         <div className="plot-shell">
@@ -275,7 +262,7 @@ export const FamilyTradeoffChart: React.FC<FamilyTradeoffChartProps> = ({
 
             {validOpts.map((op) => {
               const cx = oMapX(op.val_bpb);
-              const cy = oMapY(op[optY]);
+              const cy = oMapY(Number(op[optY] ?? 0));
               const isMuon = op.optimizer.includes('muon') || op.optimizer.includes('anvil') || op.optimizer.includes('scion') || op.optimizer.includes('echelon') || op.optimizer.includes('psgd') || op.optimizer.includes('shampoo') || op.optimizer.includes('polar');
               const fill = isMuon ? 'var(--purple)' : 'var(--blue)';
               const isHov = hoverOpt === op.optimizer;
@@ -283,6 +270,8 @@ export const FamilyTradeoffChart: React.FC<FamilyTradeoffChartProps> = ({
               return (
                 <g
                   key={op.optimizer}
+                  role="button"
+                  aria-label={`${op.optimizer}: BPB ${fmtNum(op.val_bpb, 3)}`}
                   opacity={dim ? 0.28 : 1}
                   style={{ cursor: 'pointer' }}
                   tabIndex={0}

@@ -2,6 +2,8 @@ import { useMemo } from 'react';
 import type { Lang, MuPData, MuPWidthRow, ScalingModel } from '../lib/types';
 import { t } from '../lib/i18n';
 import { fmtCount, fmtNum } from '../lib/math';
+import { EpistemicBadge } from './EpistemicBadge';
+import { TermTooltip } from './TermTooltip';
 
 export function IsoWidthMupPanel({ scaling, scalingScope, mup, lang }: { scaling: ScalingModel[]; scalingScope?: string; mup: MuPData; lang: Lang }) {
   // Scaling SVG
@@ -90,9 +92,12 @@ return (
             </div>
 
             <div className="card">
-              <h2 style={{ margin: '0 0 8px', fontSize: 16, color: 'var(--ink-strong)' }}>
-                {t(lang, 'mupHeading')}
-              </h2>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 8 }}>
+                <h2 style={{ margin: 0, fontSize: 16, color: 'var(--ink-strong)' }}>
+                  <TermTooltip term="mup" lang={lang}>{t(lang, 'mupHeading')}</TermTooltip>
+                </h2>
+                <EpistemicBadge kind="measured" lang={lang} detail="d=32" />
+              </div>
               <p style={{ margin: '0 0 10px', fontSize: 13, color: 'var(--ink-soft)' }}>
                 {lang === 'zh'
                   ? '斜率越接近 0 表示跨宽度激活/更新尺度越稳定（对每行更平坦的一侧标绿）。'
@@ -123,7 +128,7 @@ return (
               </div>
               {spWidths.length > 0 && mupWidths.length > 0 && (
                 <div className="table-wrap">
-                  <table className="ed-table">
+                  <table className="ed-table compact-first">
                     <thead>
                       <tr>
                         <th className="num">{lang === 'zh' ? '宽度' : 'Width'}</th>

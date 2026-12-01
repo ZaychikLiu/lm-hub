@@ -6,6 +6,7 @@ import { familyLabel, t } from '../lib/i18n';
 import { toneForFamily } from '../lib/palette';
 import { fmtNum, fmtPct, fmtSigned, placeScatterLabels } from '../lib/math';
 import { inferRunFamily } from '../lib/tracks';
+import { TabList } from './TabList';
 
 interface ConstellationProps {
   runs: IsoFlopRow[];
@@ -13,6 +14,7 @@ interface ConstellationProps {
   lang: Lang;
   theme: Theme;
   activeFamily?: string;
+  onSelectFamily?: (family: string) => void;
   onPinPreset?: (name: string) => void;
   onSelectPreset: (presetName: string) => void;
 }
@@ -26,6 +28,7 @@ export const Constellation: React.FC<ConstellationProps> = ({
   theme,
   onSelectPreset,
   activeFamily = 'all',
+  onSelectFamily,
   onPinPreset,
 }) => {
   const [wrapRef, width] = useElementWidth<HTMLDivElement>(580);
@@ -71,43 +74,44 @@ export const Constellation: React.FC<ConstellationProps> = ({
     ? mapY(yMode === 'tokens_per_sec' ? baseline.tokens_per_sec : baseline.mqar_acc)
     : pad.t + (h - pad.t - pad.b) * 0.5;
 
-  const points = valid.map((r) => {
-    const family = inferRunFamily(r, presets);
-    const yVal = yMode === 'tokens_per_sec' ? r.tokens_per_sec : r.mqar_acc;
-    const px = mapX(r.val_bpb);
-    const py = mapY(yVal);
-    const isBase = r.preset === 'dense_gqa';
-    const rad = isBase ? 7.5 : 5.8;
-    const priority =
-      (isBase ? 1000 : 0) +
-      (r.preset === 'loop_prc' || r.preset === 'engram_gqa' || r.preset === 'mla' ? 500 : 0) +
-      (r.preset === 'kda' || r.preset === 'hybrid_kda_mla_3_1' || r.preset === 'dsa' ? 300 : 0) +
-      (yVal / Math.max(1e-4, rawMaxY)) * 100 -
-      r.val_bpb * 10;
-    return {
-      row: r,
-      family,
-      px,
-      py,
-      r: rad,
-      label: r.preset,
-      priority,
-    };
-  });
-
-  const placed = placeScatterLabels(
-    points.map((p) => ({
-      id: p.row.preset,
-      px: p.px,
-      py: p.py,
-      r: p.r,
-      label: p.label,
-      priority: p.priority,
-    })),
-    { minX: pad.l - 4, maxX: w - pad.r + 4, minY: pad.t - 4, maxY: h - pad.b + 4 },
-  );
-
-  const frontier = paretoFrontier(points, p => p.row.val_bpb, p => yMode === 'tokens_per_sec' ? p.row.tokens_per_sec : p.row.mqar_acc);
+  const { points, placed, frontier } = React.useMemo(() => {
+    const pts = valid.map((r) => {
+      const family = inferRunFamily(r, presets);
+      const yVal = yMode === 'tokens_per_sec' ? r.tokens_per_sec : r.mqar_acc;
+      const px = mapX(r.val_bpb);
+      const py = mapY(yVal);
+      const isBase = r.preset === 'dense_gqa';
+      const rad = isBase ? 7.5 : 5.8;
+      const priority =
+        (isBase ? 1000 : 0) +
+        (r.preset === 'loop_prc' || r.preset === 'engram_gqa' || r.preset === 'mla' ? 500 : 0) +
+        (r.preset === 'kda' || r.preset === 'hybrid_kda_mla_3_1' || r.preset === 'dsa' ? 300 : 0) +
+        (yVal / Math.max(1e-4, rawMaxY)) * 100 -
+        r.val_bpb * 10;
+      return {
+        row: r,
+        family,
+        px,
+        py,
+        r: rad,
+        label: r.preset,
+        priority,
+      };
+    });
+    const labels = placeScatterLabels(
+      pts.map((p) => ({
+        id: p.row.preset,
+        px: p.px,
+        py: p.py,
+        r: p.r,
+        label: p.label,
+        priority: p.priority,
+      })),
+      { minX: pad.l - 4, maxX: w - pad.r + 4, minY: pad.t - 4, maxY: h - pad.b + 4 },
+    );
+    const front = paretoFrontier(pts, (p) => p.row.val_bpb, (p) => (yMode === 'tokens_per_sec' ? p.row.tokens_per_sec : p.row.mqar_acc));
+    return { points: pts, placed: labels, frontier: front };
+  }, [valid, presets, yMode, w, h, pad.l, pad.r, pad.t, pad.b, minX, maxX, minY, maxY, rawMaxY]);
   const tooltipWidth = Math.min(228, w - pad.l - pad.r);
   const hoveredPoint = hovered ? points.find((p) => p.row.preset === hovered) : null;
   const seenFamilies = Array.from(new Set(points.map((p) => p.family)));
@@ -118,9 +122,9 @@ export const Constellation: React.FC<ConstellationProps> = ({
   const tooltipLine = (row: IsoFlopRow) => {
     const dBpb = baseline ? fmtSigned(row.val_bpb - baseline.val_bpb, 3) : '0.000';
     if (yMode === 'tokens_per_sec') {
-      return `BPB ${fmtNum(row.val_bpb, 3)} (${dBpb})`;
+      return `BPB ${fmtNum(row.val_bpb, 3)} (${dBpb}) · ${Math.round(row.tokens_per_sec / 1000)}k tok/s`;
     }
-    return `BPB ${fmtNum(row.val_bpb, 3)} (${dBpb})`;
+    return `BPB ${fmtNum(row.val_bpb, 3)} (${dBpb}) · MQAR ${fmtPct(row.mqar_acc, 1)}`;
   };
 
   return (
@@ -131,26 +135,16 @@ export const Constellation: React.FC<ConstellationProps> = ({
           <span>{t(lang, 'constellationSub')}</span>
         </div>
 
-        <div className="seg-group" role="tablist" aria-label={lang === 'zh' ? '星图 Y 轴' : 'Constellation Y axis'}>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={yMode === 'mqar_acc'}
-            className={`seg-btn ${yMode === 'mqar_acc' ? 'active' : ''}`}
-            onClick={() => setYMode('mqar_acc')}
-          >
-            {t(lang, 'mqarAcc')}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={yMode === 'tokens_per_sec'}
-            className={`seg-btn ${yMode === 'tokens_per_sec' ? 'active' : ''}`}
-            onClick={() => setYMode('tokens_per_sec')}
-          >
-            {t(lang, 'tokPerSec')}
-          </button>
-        </div>
+        <TabList
+          ariaLabel={lang === 'zh' ? '星图 Y 轴' : 'Constellation Y axis'}
+          variant="segmented"
+          value={yMode}
+          onChange={setYMode}
+          options={[
+            { id: 'mqar_acc', label: t(lang, 'mqarAcc') },
+            { id: 'tokens_per_sec', label: t(lang, 'tokPerSec') },
+          ]}
+        />
       </div>
 
       <svg
@@ -166,7 +160,7 @@ export const Constellation: React.FC<ConstellationProps> = ({
           width={Math.max(24, anchorX - pad.l)}
           height={Math.max(24, anchorY - pad.t)}
           rx={10}
-          fill="var(--sage-soft)"
+          fill="var(--ok-tint)"
           opacity={0.55}
         />
 
@@ -247,7 +241,7 @@ export const Constellation: React.FC<ConstellationProps> = ({
                   cy={pt.py}
                   r={pt.r + 4}
                   fill="none"
-                  stroke={tone.ink}
+                  stroke={tone}
                   strokeDasharray="3 2"
                   strokeWidth={1.4}
                 />
@@ -256,7 +250,7 @@ export const Constellation: React.FC<ConstellationProps> = ({
                 cx={pt.px}
                 cy={pt.py}
                 r={isHover ? pt.r + 2 : pt.r}
-                fill={tone.ink}
+                fill={tone}
                 fillOpacity={0.92}
                 stroke="var(--surface)"
                 strokeWidth={1.6}
@@ -278,7 +272,8 @@ export const Constellation: React.FC<ConstellationProps> = ({
                   y1={pos.leader.y1}
                   x2={pos.leader.x2}
                   y2={pos.leader.y2}
-                  stroke={tone.mid}
+                  stroke={tone}
+                  strokeOpacity={0.65}
                   strokeWidth={1}
                 />
               )}
@@ -288,7 +283,7 @@ export const Constellation: React.FC<ConstellationProps> = ({
                 textAnchor={pos.anchor}
                 fontSize={isHover || pt.row.preset === 'dense_gqa' ? 11.5 : 11}
                 fontWeight={isHover || pt.row.preset === 'dense_gqa' ? 650 : 500}
-                fill={isHover ? tone.ink : 'var(--ink-soft)'}
+                fill={isHover ? tone : 'var(--ink-soft)'}
               >
                 {pos.text}
               </text>
@@ -319,10 +314,23 @@ export const Constellation: React.FC<ConstellationProps> = ({
         <span>{lang === 'zh' ? '虚线：帕累托前沿' : 'Dashed: Pareto frontier'}</span>
         {onPinPreset && <label>{lang === 'zh' ? '加入对比（也可 Shift+点击）' : 'Pin to compare (or Shift+click)'} <select value="" onChange={e => { if (e.target.value) onPinPreset(e.target.value); }}><option value="">{lang === 'zh' ? '选择预设' : 'Choose preset'}</option>{valid.map(row => <option key={row.preset} value={row.preset}>{row.preset}</option>)}</select></label>}
         {seenFamilies.map((fam) => (
-          <span key={fam} className="legend-dot">
-            <i style={{ background: toneForFamily(fam, theme).ink }} />
-            <span>{familyLabel(fam, lang)}</span>
-          </span>
+          onSelectFamily ? (
+            <button
+              key={fam}
+              type="button"
+              className="legend-dot"
+              aria-pressed={activeFamily === fam}
+              onClick={() => onSelectFamily(activeFamily === fam ? 'all' : fam)}
+            >
+              <i style={{ background: toneForFamily(fam, theme) }} />
+              <span>{familyLabel(fam, lang)}</span>
+            </button>
+          ) : (
+            <span key={fam} className="legend-dot">
+              <i style={{ background: toneForFamily(fam, theme) }} />
+              <span>{familyLabel(fam, lang)}</span>
+            </span>
+          )
         ))}
       </div>
     </div>

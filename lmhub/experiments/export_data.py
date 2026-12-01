@@ -13,6 +13,7 @@ from typing import Any, get_args
 
 from lmhub.models.config import (
     FFNType,
+    LMConfig,
     LoopMode,
     MemoryAugType,
     MixerType,
@@ -220,7 +221,8 @@ _CONFIG_FIELDS = ("d_model", "n_layers", "n_heads", "n_kv_heads", "head_dim", "d
                   "qk_norm", "v_norm", "use_value_embed", "value_embed_pattern",
                   "use_smear", "use_backout", "lm_loss_mode", "lm_loss_alpha",
                   "kv_share_mode", "kv_share_tail_layers", "kv_equal_global_only",
-                  "talking_heads", "bitnet_ternary", "gka_ridge_ratio", "gka_cheb_iters",
+                  "talking_heads", "bitnet_ternary", "precision_sim", "kv_quant_mode",
+                  "stochastic_rounding", "gka_ridge_ratio", "gka_cheb_iters",
                   "twilight_top_p", "powlu_degree", "attn_temp_mode", "attn_temp_scale",
                   "attn_temp_floor", "hybrid_global_rope_base", "attn_logit_softcap",
                   "use_layer_scalar", "lm_z_loss_coef", "mtp_mode",
@@ -234,6 +236,115 @@ _CONFIG_FIELDS = ("d_model", "n_layers", "n_heads", "n_kv_heads", "head_dim", "d
                   "attnres_depth_heads", "attnres_granularity", "attnres_blocks",
                   "gated_norm_rank", "hydra_causal_capacity_moe", "canon_abcd")
 
+_CORE_SUMMARY_KEYS = (
+    "d_model", "n_layers", "n_heads", "n_kv_heads", "head_dim", "d_ff",
+    "mixer", "pe", "residual", "norm", "ffn", "loop_mode", "memory_aug",
+    "precision_sim", "kv_quant_mode", "stochastic_rounding",
+)
+
+_ABLATION_ARM_KEEP_KEYS = {
+    "arm", "preset", "factor_settings", "val_bpb", "delta_val_bpb", "val_loss",
+    "mqar_acc", "delta_mqar_acc", "induction_acc", "copy_induction",
+    "state_tracking", "state_track_acc", "extrap_val_bpb", "extrap_mqar_acc",
+    "flops_per_token", "algorithmic_flops_per_token", "executed_reference_flops_per_token",
+    "cost_basis", "comparison_basis", "params_dense_equiv", "effective_depth",
+    "params_total", "params_active", "params_effective", "fixed_state_bytes",
+    "kv_or_state_bytes_per_token", "rel_flops_err", "cumulative_flops_err",
+    "rel_params_err", "triple_alignment", "calibration", "admitted",
+    "comparison_status", "eval_mode", "crn_seeds", "seed_std", "ci_low", "ci_high",
+    "ci_95", "delta_ci_95", "paired_bootstrap", "above_noise_floor", "noise_floor",
+    "fairness", "tuned_lr", "tuned_wd", "horizon_rule", "lr_schedule_requested",
+    "optimizer_step_flops_overhead_pct", "tokens_per_sec", "throughput_tok_s",
+    "steps", "batch_size", "seed", "hpo_summary",
+}
+
+_OPTIMIZER_ROW_KEEP_KEYS = {
+    "optimizer", "val_bpb", "delta_val_bpb", "val_loss", "mqar_acc",
+    "induction_acc", "copy_induction", "state_tracking", "state_track_acc",
+    "max_attn_logit", "update_to_weight_rms", "effective_rank",
+    "flops_per_token", "executed_reference_flops_per_token", "params_active",
+    "params_total", "rel_flops_err", "admitted", "tuned_lr", "tuned_weight_decay",
+    "optimizer_step_flops_overhead_pct", "hpo_summary", "calibration",
+    "crn_seeds", "seed_std", "ci_low", "ci_high", "ci_95", "above_noise_floor",
+    "noise_floor", "fairness", "learning_curve", "tokens_per_sec",
+}
+
+
+_EXACT_FLOAT_KEYS = frozenset({
+    "flops_per_token",
+    "algorithmic_flops_per_token",
+    "executed_reference_flops_per_token",
+    "actual_flops_per_token",
+    "anchor_flops_per_token",
+    "calibration_flops_per_token",
+    "rel_flops_err",
+    "cumulative_flops_err",
+    "rel_tokens_err",
+    "config_summary",
+    "cost_audit",
+    "calibration",
+})
+
+
+def _round_floats(value: Any, sig: int = 6) -> Any:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, float):
+        if value == 0.0 or not math.isfinite(value):
+            return value
+        return float(round(value)) if abs(value) >= 1e6 and abs(value - round(value)) < 1e-6 else float(f"{value:.{sig}g}")
+    if isinstance(value, dict):
+        return {k: (v if k in _EXACT_FLOAT_KEYS else _round_floats(v, sig=sig)) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_round_floats(v, sig=sig) for v in value]
+    return value
+
+
+def _compact_mds6(mds6: dict[str, Any]) -> dict[str, Any]:
+    axes_raw = mds6.get("axes") or {}
+    compact_axes: dict[str, Any] = {}
+    for ax_name, ax_val in axes_raw.items():
+        if not isinstance(ax_val, dict):
+            continue
+        entry: dict[str, Any] = {
+            k: ax_val[k]
+            for k in ("score", "random_chance_floor", "above_noise_floor")
+            if k in ax_val
+        }
+        ps = ax_val.get("paired_stats")
+        if isinstance(ps, dict):
+            entry["paired_stats"] = {
+                k: ps[k] for k in ("ci_low", "ci_high", "mean_diff", "p_value", "significant") if k in ps
+            }
+        compact_axes[ax_name] = entry
+    return {
+        k: v
+        for k, v in {
+            "schema": mds6.get("schema"),
+            "composite_score": mds6.get("composite_score"),
+            "all_finite": mds6.get("all_finite"),
+            "axes_above_noise_floor": mds6.get("axes_above_noise_floor"),
+            "axis_scores": mds6.get("axis_scores"),
+            "axes": compact_axes,
+        }.items()
+        if v is not None
+    }
+
+
+def _compact_fairness(fairness: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in fairness.items() if k != "details"}
+
+
+def _compact_config_summary(config_dict: dict[str, Any], defaults: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for field in _CONFIG_FIELDS:
+        if field not in config_dict:
+            continue
+        val = config_dict[field]
+        if field in _CORE_SUMMARY_KEYS or val != defaults.get(field):
+            out[field] = val
+    return out
+
 
 def _thin_curve(points: list[Any], max_points: int = 12) -> list[Any]:
     if len(points) <= max_points:
@@ -242,30 +353,111 @@ def _thin_curve(points: list[Any], max_points: int = 12) -> list[Any]:
     return [points[idx] for idx in indices]
 
 
-def _compact_benchmark(value: Any, *, root: bool = True) -> Any:
-    """Preserve measured results while removing repeated diagnostics and configs."""
+def _compact_benchmark(value: Any, *, root: bool = True, config_defaults: dict[str, Any] | None = None, in_labs: bool = False) -> Any:
+    """Preserve measured results while aggressively removing duplicate and unused weight."""
+    if config_defaults is None:
+        base_cfg = LMConfig().to_dict()
+        config_defaults = {f: base_cfg[f] for f in _CONFIG_FIELDS if f in base_cfg}
+
     if isinstance(value, dict):
+        # Fast-path lean context compaction for ablation arms & optimizer shootout rows.
+        if root:
+            compact_root: dict[str, Any] = {}
+            for key, item in value.items():
+                if key == "ablations" and isinstance(item, dict) and isinstance(item.get("suites"), dict):
+                    suites_raw = item["suites"]
+                    compact_suites = {}
+                    for sname, suite in suites_raw.items():
+                        if not isinstance(suite, dict):
+                            compact_suites[sname] = suite
+                            continue
+                        if isinstance(suite.get("results"), list):
+                            s_copy = {k: v for k, v in suite.items() if k != "results"}
+                            s_copy["results"] = [
+                                _compact_benchmark(
+                                    {ak: av for ak, av in arm.items() if ak in _ABLATION_ARM_KEEP_KEYS},
+                                    root=False,
+                                    config_defaults=config_defaults,
+                                )
+                                for arm in suite["results"]
+                                if isinstance(arm, dict)
+                            ]
+                            compact_suites[sname] = s_copy
+                        else:
+                            compact_suites[sname] = _compact_benchmark(suite, root=False, config_defaults=config_defaults)
+                    compact_root[key] = {**item, "suites": compact_suites}
+                elif key == "optimizers" and isinstance(item, dict) and isinstance(item.get("results"), list):
+                    opt_copy = {k: v for k, v in item.items() if k != "results"}
+                    opt_copy["results"] = [
+                        _compact_benchmark(
+                            {ok: ov for ok, ov in row.items() if ok in _OPTIMIZER_ROW_KEEP_KEYS},
+                            root=False,
+                            config_defaults=config_defaults,
+                        )
+                        for row in item["results"]
+                        if isinstance(row, dict)
+                    ]
+                    compact_root[key] = opt_copy
+                elif key == "systems" and isinstance(item, dict):
+                    sys_copy = dict(item)
+                    roof = sys_copy.get("roofline")
+                    if isinstance(roof, list) and roof and isinstance(roof[0], dict) and "assumptions" in roof[0]:
+                        sys_copy["roofline_assumptions"] = roof[0]["assumptions"]
+                        sys_copy["roofline"] = [
+                            {rk: rv for rk, rv in r.items() if rk != "assumptions"} if isinstance(r, dict) else r
+                            for r in roof
+                        ]
+                    compact_root[key] = _compact_benchmark(sys_copy, root=False, config_defaults=config_defaults)
+                elif key == "conjectures":
+                    compact_root[key] = _compact_benchmark(item, root=False, config_defaults=config_defaults, in_labs=True)
+                else:
+                    compact_root[key] = _compact_benchmark(item, root=False, config_defaults=config_defaults)
+            return _round_floats(compact_root, sig=6)
+
         compact = {}
         for key, item in value.items():
-            if key in {"health_curve", "uncalibrated_config", "effective_rank_by_parameter"} or (
-                key == "protocol" and not root and isinstance(item, dict)
+            if key in {"health_curve", "uncalibrated_config", "effective_rank_by_parameter", "lr_schedule"} or (
+                key == "protocol" and isinstance(item, dict)
             ):
                 continue
-            if key in {"learning_curve", "history"} and isinstance(item, list):
+            if key == "mds6" and isinstance(item, dict):
+                item = _compact_mds6(item)
+            elif key == "fairness" and isinstance(item, dict):
+                item = _compact_fairness(item)
+            elif key == "health" and isinstance(item, dict):
+                item = {
+                    hk: hv for hk, hv in item.items()
+                    if hk not in {
+                        "weight_frobenius_total", "weight_frobenius_by_role",
+                        "weight_frobenius_init_by_role", "weight_frobenius_delta_by_role",
+                        "routing_entropy_by_step", "missing_metrics",
+                    }
+                }
+            elif key in {"learning_curve", "history"} and isinstance(item, list):
                 item = _thin_curve(item, max_points=12)
+            elif (
+                in_labs
+                and key not in {"labs", "results", "records", "rows"}
+                and isinstance(item, list)
+                and len(item) > 20
+                and all(isinstance(v, (int, float)) for v in item)
+            ):
+                item = _thin_curve(item, max_points=20)
             elif key == "config" and isinstance(item, dict):
                 key = "config_summary"
-                item = {field: item[field] for field in _CONFIG_FIELDS if field in item}
-            elif key == "cost_audit":
+                item = _compact_config_summary(item, config_defaults)
+            elif key == "config_summary" and isinstance(item, dict):
+                item = _compact_config_summary(item, config_defaults)
+            elif key == "cost_audit" and isinstance(item, dict):
                 item = {field: item[field] for field in _COST_FIELDS if field in item}
             elif key == "calibration" and isinstance(item, dict):
                 item = {field: item[field] for field in
                         ("matched", "rel_error", "adjusted_field", "calibrated_width", "evaluations")
                         if field in item}
-            compact[key] = _compact_benchmark(item, root=False)
+            compact[key] = _compact_benchmark(item, root=False, config_defaults=config_defaults, in_labs=in_labs)
         return compact
     if isinstance(value, (list, tuple)):
-        return [_compact_benchmark(item, root=False) for item in value]
+        return [_compact_benchmark(item, root=False, config_defaults=config_defaults, in_labs=in_labs) for item in value]
     return value
 
 
@@ -436,6 +628,7 @@ def _build_universal_scaling_reference() -> dict[str, Any]:
         true_terminal = float(losses[-1])
         pred_terminal = float(forecast["anchored_terminal_loss"])
         unanchored_terminal = float(forecast["predicted_terminal_loss"])
+        idx_21 = [round(i * (len(steps) - 1) / 20) for i in range(21)]
         schedule_summaries[sched] = {
             "synthetic_reference": True,
             "schedule": sched,
@@ -450,8 +643,25 @@ def _build_universal_scaling_reference() -> dict[str, Any]:
             "collapse_rmse": law["collapse_rmse"],
             "fit_r2": law["fit_r2"],
             "fit_rmse": law["fit_rmse"],
+            "grid_x": law.get("grid_x", []),
+            "mean_phi": law.get("mean_phi", []),
             "parametric_phi": law["parametric_phi"],
             "scale_regime_guard": law["scale_regime_guard"],
+            "scale_trajectories": [
+                {
+                    "params": r["params"],
+                    "compute": r["compute"],
+                    "steps": [r["steps"][i] for i in idx_21],
+                    "losses": [r["losses"][i] for i in idx_21],
+                }
+                for r in runs[:-1]
+            ],
+            "held_out_trajectory": {
+                "params": target["params"],
+                "compute": target["compute"],
+                "steps": [steps[i] for i in idx_21],
+                "losses": [losses[i] for i in idx_21],
+            },
             "early_stop_20pct": {
                 "prefix_fraction": forecast["prefix_fraction"],
                 "true_terminal_loss": true_terminal,
@@ -488,7 +698,7 @@ def _build_universal_scaling_reference() -> dict[str, Any]:
             base_steps=1000,
             target_steps=4000,
             horizon_rule=rule,
-            optimizer="pion",
+            optimizer="adamw",
         )
         for rule in ("wd_only", "sqrt_t", "completep")
     }
@@ -498,13 +708,23 @@ def _build_universal_scaling_reference() -> dict[str, Any]:
         "t0_micro_extrapolation_prohibited": True,
         "schedules": schedule_summaries,
         "horizon_scaling_rules": horizon_rules,
+        "pion_horizon_note": "Norm-preserving optimizers (Pion, MuonH) enforce weight_decay=0.0; horizon scaling adjusts LR cleanly without decoupled decay.",
         "note": "Deterministic synthetic Universal Scaling Law reference (arXiv:2611.35517); T0 micro-scale extrapolation is prohibited.",
     }
 
 
+def _dump_compact_json(payload: Any) -> str:
+    doc = json.dumps(_sanitize(_round_floats(payload, sig=6)), ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
+    if re.search(r"/(?:Users|home)/", doc):
+        raise ValueError("Local user path in observatory export")
+    return doc
+
+
 def export_observatory_data(output_dir: str | Path = "website/src/data", fast: bool = False,
                             workers: int = 1) -> tuple[Path, Path]:
-    """Export benchmark, ablations, conjectures, vertical tracks and the research atlas."""
+    """Export benchmark, ablations, conjectures, vertical tracks, split static payloads, and the research atlas."""
+    from lmhub import __version__
+    from lmhub.optim.optimizers import SUPPORTED_OPTIMIZERS
     from .runner import CRN_DEFAULT_SEEDS, run_full_benchmark
     from .ablations import run_all_ablation_suites
     from .conjectures import run_all_conjectures
@@ -534,20 +754,107 @@ def export_observatory_data(output_dir: str | Path = "website/src/data", fast: b
         benchmark["vertical_tracks"] = run_vertical_tracks(fast=fast)
         atlas = _build_research_atlas(workers=workers)
     repo_root = Path(__file__).resolve().parents[2]
-    ladder_path = repo_root / "configs/scaling/fixed_tpp_ladder.json"
-    if ladder_path.is_file():
-        benchmark["fixed_tpp_ladder"] = _sanitize(json.loads(ladder_path.read_text(encoding="utf-8")))
     benchmark["universal_scaling_reference"] = _build_universal_scaling_reference()
-    # Serialize everything before writing: malformed metadata must not truncate an export.
-    documents = [json.dumps(_sanitize(data), ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
-                 for data in (_compact_benchmark(benchmark), atlas)]
-    if any(re.search(r"/(?:Users|home)/", document) for document in documents):
-        raise ValueError("Local user path in observatory export")
+
+    base_cfg = LMConfig().to_dict()
+    config_defaults = {f: base_cfg[f] for f in _CONFIG_FIELDS if f in base_cfg}
+    compact_bench = _compact_benchmark(benchmark, config_defaults=config_defaults)
+    meta = {
+        "version": __version__,
+        "preset_count": len(PRESET_META),
+        "optimizer_count": len(SUPPORTED_OPTIMIZERS),
+        "ablation_suite_count": len((compact_bench.get("ablations") or {}).get("suites") or {}),
+        "conjecture_lab_count": len((compact_bench.get("conjectures") or {}).get("labs") or []),
+        "family_count": len({row.get("family", "others") for row in atlas.get("presets", [])}),
+        "rule_count": len(atlas.get("engineering_rules", [])),
+    }
+    compact_atlas = _round_floats(atlas, sig=6)
+
+    split_payloads = {
+        "core_results.json": {
+            "schema": "lmhub-core-results-v2",
+            "meta": meta,
+            "config_defaults": config_defaults,
+            "isoflop": compact_bench.get("isoflop"),
+            "optimizers": compact_bench.get("optimizers"),
+            "parity": compact_bench.get("parity"),
+        },
+        "ablations_data.json": {
+            "schema": "lmhub-ablations-v2",
+            "meta": meta,
+            "ablations": compact_bench.get("ablations"),
+        },
+        "labs_tracks_data.json": {
+            "schema": "lmhub-labs-tracks-v2",
+            "meta": meta,
+            "conjectures": compact_bench.get("conjectures"),
+            "vertical_tracks": compact_bench.get("vertical_tracks"),
+        },
+        "scaling_systems_data.json": {
+            "schema": "lmhub-scaling-systems-v2",
+            "meta": meta,
+            "scaling": compact_bench.get("scaling"),
+            "mup": compact_bench.get("mup"),
+            "systems": compact_bench.get("systems"),
+            "universal_scaling_reference": compact_bench.get("universal_scaling_reference"),
+        },
+        "search_index.json": {
+            "schema": "lmhub-search-index-v2",
+            "meta": meta,
+            "presets": [
+                {
+                    "name": p["name"],
+                    "title": p.get("title", p["name"]),
+                    "family": p.get("family", "others"),
+                    "track": p.get("track", "dense"),
+                }
+                for p in compact_atlas.get("presets", [])
+            ],
+            "suites": [
+                {
+                    "suite": sid,
+                    "title": s.get("title", sid),
+                    "axis": s.get("axis", ""),
+                    "anchor_arm": s.get("anchor_arm", ""),
+                }
+                for sid, s in ((compact_bench.get("ablations") or {}).get("suites") or {}).items()
+            ],
+            "labs": [
+                {
+                    "id": lab["id"],
+                    "title": lab.get("title", lab["id"]),
+                    "zh_title": lab.get("zh_title", lab.get("title", lab["id"])),
+                    "category": lab.get("category", "numerics"),
+                    "verdict": lab.get("verdict", "verified"),
+                }
+                for lab in ((compact_bench.get("conjectures") or {}).get("labs") or [])
+            ],
+            "rules": [
+                {
+                    "rank": r.get("rank"),
+                    "domain": r.get("domain", ""),
+                    "zh_domain": r.get("zh_domain", ""),
+                    "rule": r.get("rule", ""),
+                }
+                for r in compact_atlas.get("engineering_rules", [])
+            ],
+            "optimizers": list(SUPPORTED_OPTIMIZERS),
+        },
+    }
+
+    # Serialize ALL payloads strictly before writing any file so nonfinite values never truncate an export.
+    bench_doc = _dump_compact_json(compact_bench)
+    atlas_doc = _dump_compact_json(compact_atlas)
+    split_docs = {fname: _dump_compact_json(payload) for fname, payload in split_payloads.items()}
+
     directory = Path(output_dir)
     directory.mkdir(parents=True, exist_ok=True)
     paths = (directory / "benchmark_data.json", directory / "research_atlas.json")
-    for path, document in zip(paths, documents):
-        path.write_text(document, encoding="utf-8")
+    for path, doc in zip(paths, (bench_doc, atlas_doc)):
+        path.write_text(doc, encoding="utf-8")
+    for fname, doc in split_docs.items():
+        (directory / fname).write_text(doc, encoding="utf-8")
+
     for src_rel, dst_name in (
         ("configs/scaling/t3.json", "t3_scaling.json"),
         ("configs/scaling/t2_50b.json", "t2_50b.json"),
@@ -555,14 +862,8 @@ def export_observatory_data(output_dir: str | Path = "website/src/data", fast: b
     ):
         src_path = repo_root / src_rel
         if src_path.is_file():
-            doc = json.dumps(_sanitize(json.loads(src_path.read_text(encoding="utf-8"))), ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
-            if re.search(r"/(?:Users|home)/", doc):
-                raise ValueError(f"Local user path in {dst_name} export")
-            (directory / dst_name).write_text(doc, encoding="utf-8")
+            (directory / dst_name).write_text(_dump_compact_json(json.loads(src_path.read_text(encoding="utf-8"))), encoding="utf-8")
     arena_files = sorted((repo_root / "results/arena").glob("*.json")) if (repo_root / "results/arena").is_dir() else []
-    arena_cards = [_sanitize(json.loads(p.read_text(encoding="utf-8"))) for p in arena_files]
-    arena_doc = json.dumps(arena_cards, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
-    if re.search(r"/(?:Users|home)/", arena_doc):
-        raise ValueError("Local user path in arena export")
-    (directory / "arena_cards.json").write_text(arena_doc, encoding="utf-8")
+    arena_cards = [json.loads(p.read_text(encoding="utf-8")) for p in arena_files]
+    (directory / "arena_cards.json").write_text(_dump_compact_json(arena_cards), encoding="utf-8")
     return paths

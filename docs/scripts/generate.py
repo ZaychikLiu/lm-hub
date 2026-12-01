@@ -173,7 +173,7 @@ def leaderboard_page(bench: dict, atlas: dict, *, zh: bool) -> str:
             f"{int(r['params_active']):,} | {state_str} | {100 * r['rel_flops_err']:.2f}% |"
         )
         if has_fairness:
-            f_verdict = clean_cell((r.get("fairness") or {}).get("status", "—"))
+            f_verdict = clean_cell((r.get("fairness") or {}).get("badge", "—"))
             row += f" `{f_verdict}` |"
         rows.append(row)
 
@@ -547,7 +547,7 @@ def check_parity() -> list[str]:
         claimed, actual = int(number), counts[key]
         if (plus and claimed > actual) or (not plus and claimed != actual):
             errs.append(f"Website metadata count mismatch: {category} claims {number}{plus}, export has {actual}")
-    valid_tabs = {"results", "leaderboard", "ablations", "arena", "scaling", "atlas"}
+    valid_tabs = {"results", "leaderboard", "ablations", "arena", "scaling", "atlas", "benchmarks", "architectures"}
     link_paths = [*sorted(DOCS.rglob("*.md")), *sorted(DOCS.rglob("*.mdx"))]
     for readme_name in ("README.md", "README.zh-CN.md"):
         candidate = ROOT / readme_name

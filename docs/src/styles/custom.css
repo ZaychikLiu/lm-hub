@@ -1,71 +1,98 @@
 :root {
-  --sl-font: "Avenir Next", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-  --sl-font-mono: "SFMono-Regular", Menlo, Consolas, monospace;
-  --sl-content-width: 52rem;
-  --sl-text-h1: 2.3rem;
-  --sl-text-h2: 1.55rem;
-  --lmh-rose: #965C66;
-  --lmh-blue: #526B85;
-  --lmh-lavender: #74638C;
+  --sl-font: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Noto Sans SC', sans-serif;
+  --sl-font-mono: 'JetBrains Mono', 'SFMono-Regular', Menlo, Consolas, monospace;
+  --sl-content-width: 54rem;
+  --sl-text-h1: 2.2rem;
+  --sl-text-h2: 1.5rem;
+  --lmh-cta: #B43F5A;
+  --lmh-accent: #1C5B9E;
 }
 
-/* Dark theme */
+/* Observatory Slate Dark */
 :root {
-  --sl-color-accent-low: #272E3B;
-  --sl-color-accent: #8EA8C3;
-  --sl-color-accent-high: #DCE6F1;
-  --sl-color-white: #F0F4F8;
-  --sl-color-gray-1: #D8E0E8;
-  --sl-color-gray-2: #BAC4CF;
-  --sl-color-gray-3: #8E98A4;
-  --sl-color-gray-4: #616B78;
-  --sl-color-gray-5: #3E4752;
-  --sl-color-gray-6: #242C36;
-  --sl-color-black: #131920;
+  --sl-color-accent-low: #1A222D;
+  --sl-color-accent: #DF8E9D;
+  --sl-color-accent-high: #F5C2CC;
+  --sl-color-white: #F2F5F9;
+  --sl-color-gray-1: #D4DBE5;
+  --sl-color-gray-2: #B4C0CE;
+  --sl-color-gray-3: #93A0B2;
+  --sl-color-gray-4: #616D7D;
+  --sl-color-gray-5: #2A3442;
+  --sl-color-gray-6: #141A22;
+  --sl-color-black: #0D1117;
+  --sl-color-bg-nav: #141A22;
+  --sl-color-bg-sidebar: #141A22;
 }
 
-/* Light theme */
+/* Archival Instrument Light */
 :root[data-theme='light'] {
-  --sl-color-accent-low: #EEF3F8;
-  --sl-color-accent: #526B85;
-  --sl-color-accent-high: #334659;
-  --sl-color-white: #2D353C;
-  --sl-color-gray-1: #39424B;
-  --sl-color-gray-2: #4E5860;
-  --sl-color-gray-3: #616B78;
+  --sl-color-accent-low: #F3EFE7;
+  --sl-color-accent: #B43F5A;
+  --sl-color-accent-high: #7A2338;
+  --sl-color-white: #131820;
+  --sl-color-gray-1: #242B35;
+  --sl-color-gray-2: #3E4754;
+  --sl-color-gray-3: #525B68;
   --sl-color-gray-4: #8A939E;
-  --sl-color-gray-5: #C3CCD6;
-  --sl-color-gray-6: #EAECEF;
-  --sl-color-gray-7: #F7F7FA;
-  --sl-color-black: #FFFEFD;
-  --sl-color-bg-nav: rgba(255, 254, 253, 0.92);
-  --sl-color-bg-sidebar: #FFFEFD;
-  --sl-color-hairline-light: #ECE8E9;
-  --sl-color-hairline: #E6E2E3;
+  --sl-color-gray-5: #D3CEC3;
+  --sl-color-gray-6: #F3EFE7;
+  --sl-color-gray-7: #FAF8F4;
+  --sl-color-black: #FAF8F4;
+  --sl-color-bg-nav: #FFFFFF;
+  --sl-color-bg-sidebar: #FFFFFF;
+  --sl-color-hairline-light: rgba(19, 24, 32, 0.11);
+  --sl-color-hairline: rgba(19, 24, 32, 0.14);
 }
 
-.sl-markdown-content { line-height: 1.75; }
-.sl-markdown-content h2 { letter-spacing: -0.01em; margin-top: 2.2rem; }
-.sl-markdown-content table { font-size: 0.92rem; }
-:root[data-theme='light'] .sl-markdown-content th { background: #F4F5F8; }
-:root[data-theme='light'] .sl-markdown-content a { color: var(--lmh-blue); text-underline-offset: 3px; }
-:root[data-theme='light'] .sl-markdown-content a:hover { color: var(--lmh-lavender); }
+/* Fix ZH locale selector wrapping ("简体\n中文") and hero/heading CJK wrapping */
+starlight-lang-select label {
+  white-space: nowrap;
+}
+starlight-lang-select select {
+  white-space: nowrap;
+  min-width: 7.5rem;
+}
+
+.hero h1,
+h1#_top,
+.sl-markdown-content h1,
+.sl-markdown-content h2 {
+  word-break: keep-all;
+  text-wrap: balance;
+}
+
+.sl-markdown-content {
+  line-height: 1.72;
+}
+.sl-markdown-content h2 {
+  letter-spacing: -0.01em;
+  margin-top: 2.2rem;
+}
+.sl-markdown-content table {
+  font-size: 0.92rem;
+  font-variant-numeric: tabular-nums lining-nums;
+}
+:root[data-theme='light'] .sl-markdown-content th {
+  background: #F3EFE7;
+}
+:root[data-theme='light'] .sl-markdown-content a {
+  color: var(--lmh-accent);
+  text-underline-offset: 3px;
+}
 :root[data-theme='light'] .sl-markdown-content code:not(pre code) {
-  background: #F4F1F8;
-  color: #5D5170;
-  border-radius: 6px;
+  background: #F3EFE7;
+  color: #242B35;
+  border-radius: 4px;
   padding: 0.1em 0.35em;
 }
 :root[data-theme='light'] .sl-link-button.primary {
-  background: var(--lmh-rose);
-  border-color: var(--lmh-rose);
-  color: #FFFEFD;
+  background: var(--lmh-cta);
+  border-color: var(--lmh-cta);
+  color: #FFFFFF;
 }
 :root[data-theme='light'] .card {
-  border-color: #E6E2E3;
-  border-radius: 16px;
-  background: #FFFEFD;
+  border-color: rgba(19, 24, 32, 0.12);
+  border-radius: 10px;
+  background: #FFFFFF;
 }
-:root[data-theme='light'] .starlight-aside--note { background: #EEF3F8; border-color: #92A8BE; }
-:root[data-theme='light'] .starlight-aside--tip { background: #F4F1F8; border-color: #ADA1C2; }
-:root[data-theme='light'] .starlight-aside--caution { background: #FBF2F3; border-color: #C89CA3; }

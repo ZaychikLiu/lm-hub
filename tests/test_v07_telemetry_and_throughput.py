@@ -135,7 +135,9 @@ def test_normalized_trajectories_and_anomaly_detection():
     healthy = detect_role_norm_anomalies(uniform_history, threshold=0.25)
     assert healthy["deviations"]["matrix_muon"] == pytest.approx(0.0, abs=1e-12)
     assert healthy["deviations"]["lm_head"] == pytest.approx(0.0, abs=1e-12)
-    assert "norm_1d" in healthy["anomalous_roles"]  # 0.0 vs [0.25..1.0] has RMS > 0.25
+    assert "norm_1d" in healthy["invariant_roles"]
+    assert healthy["role_statuses"]["norm_1d"] == "invariant"
+    assert "norm_1d" not in healthy["anomalous_roles"]
 
     # Divergent lm_head trajectory (spikes early then drops back near 1)
     anomalous_history = [
@@ -161,13 +163,112 @@ def test_normalized_trajectories_and_anomaly_detection():
     assert "matrix_muon" not in flagged["anomalous_roles"]
     assert flagged["threshold"] == 0.25
 
+    # All 3 failure modes caught even when normalized shape (M(T)-M(0)) would hide them:
+    # 1. Mid-training reversion spike with M(T) == M(0)
+    reversion_history = [
+        {"weight_frobenius_init_by_role": {"total": 10.0, "router": 1.0}, "weight_frobenius_by_role": {"total": 11.0, "router": 3.0}},
+        {"weight_frobenius_init_by_role": {"total": 10.0, "router": 1.0}, "weight_frobenius_by_role": {"total": 12.0, "router": 2.8}},
+        {"weight_frobenius_init_by_role": {"total": 10.0, "router": 1.0}, "weight_frobenius_by_role": {"total": 13.0, "router": 1.0}},
+    ]
+    rev_res = detect_role_norm_anomalies(reversion_history, threshold=0.25)
+    assert "router" in rev_res["anomalous_roles"]
+    assert "mid_training_reversion_spike" in rev_res["failure_modes"]["router"]
+
+    # 2. Relative magnitude explosion even if proportional to total
+    explosion_history = [
+        {"weight_frobenius_init_by_role": {"total": 10.0, "matrix_muon": 8.0}, "weight_frobenius_by_role": {"total": 40.0, "matrix_muon": 32.0}},
+        {"weight_frobenius_init_by_role": {"total": 10.0, "matrix_muon": 8.0}, "weight_frobenius_by_role": {"total": 120.0, "matrix_muon": 96.0}},
+    ]
+    exp_res = detect_role_norm_anomalies(explosion_history, threshold=0.25)
+    assert "matrix_muon" in exp_res["anomalous_roles"]
+    assert "relative_magnitude_explosion" in exp_res["failure_modes"]["matrix_muon"]
+
+    # 3. Monotone norm collapse
+    collapse_history = [
+        {"weight_frobenius_init_by_role": {"total": 10.0, "matrix_muon": 8.0}, "weight_frobenius_by_role": {"total": 5.0, "matrix_muon": 4.0}},
+        {"weight_frobenius_init_by_role": {"total": 10.0, "matrix_muon": 8.0}, "weight_frobenius_by_role": {"total": 1.0, "matrix_muon": 0.8}},
+    ]
+    col_res = detect_role_norm_anomalies(collapse_history, threshold=0.25)
+    assert "matrix_muon" in col_res["anomalous_roles"]
+    assert "monotone_norm_collapse" in col_res["failure_modes"]["matrix_muon"]
+
     with pytest.raises(ValueError):
         detect_role_norm_anomalies(anomalous_history, threshold=-0.1)
+
+
+def test_telemetry_tied_embeddings_frozen_params_state_dict_and_non_moe_gate(monkeypatch):
+    # 1. Tied embeddings expose lm_head without double counting total
+    cfg_tied = _tiny_cfg(tie_embeddings=True)
+    m_tied = build_model(cfg_tied)
+    mon = InternalHealthMonitor()
+    roles_tied = mon._role_param_map(m_tied)
+    assert "lm_head" in roles_tied
+    assert mon._tied_lm_head is True
+    expected_total = math.sqrt(sum(float(p.detach().float().square().sum()) for p in m_tied.parameters()))
+    anchors = mon.record_initial_anchors(m_tied)
+    assert anchors["total"] == pytest.approx(expected_total, rel=1e-6)
+    assert anchors["lm_head"] > 0
+
+    # state_dict / load_state_dict roundtrip + pre_clip_grad_norm & loss kwargs
+    mon2 = InternalHealthMonitor()
+    mon2.load_state_dict(mon.state_dict())
+    assert mon2._init_role_norms == pytest.approx(anchors)
+    rep = mon2.collect_step(m_tied, {}, step=3, pre_clip_grad_norm=1.25, loss=2.5)
+    assert rep["pre_clip_grad_norm"] == pytest.approx(1.25)
+    assert rep["loss"] == pytest.approx(2.5)
+    assert rep["tied_lm_head"] is True
+
+    # 2. Non-MoE .gate. is not misclassified as moe_router; frozen params skipped
+    class NonMoeGateBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.norm_gate = nn.Linear(8, 8)
+            self.norm_gate.gate = nn.Linear(8, 8)
+            self.frozen = nn.Parameter(torch.ones(8, 8), requires_grad=False)
+            self.moe = nn.Module()
+            self.moe.gate = nn.Linear(8, 4, bias=False)
+
+    gate_mod = NonMoeGateBlock()
+    gate_roles = InternalHealthMonitor()._role_param_map(gate_mod)
+    moe_router_names = {n for n, _ in gate_roles.get("moe_router", [])}
+    assert any("moe.gate" in n for n in moe_router_names)
+    assert not any("norm_gate.gate" in n for n in moe_router_names)
+    total_ids = {id(p) for _, p in gate_roles["total"]}
+    assert id(gate_mod.frozen) not in total_ids
+
+    # 3. Distributed DTensor all_reduce(SUM) in _frobenius_norm
+    import lmhub.optim.telemetry as tel_mod
+
+    class MockShardTensor:
+        def __init__(self, t: torch.Tensor):
+            self._t = t
+
+        def detach(self):
+            return self
+
+        def to_local(self):
+            return self._t
+
+    reduced = []
+    monkeypatch.setattr(tel_mod.torch.distributed, "is_available", lambda: True)
+    monkeypatch.setattr(tel_mod.torch.distributed, "is_initialized", lambda: True)
+
+    def fake_all_reduce(tensor, op=None):
+        reduced.append(float(tensor.item()))
+        tensor.mul_(2.0)  # simulate 2 ranks with equal shards
+
+    monkeypatch.setattr(tel_mod.torch.distributed, "all_reduce", fake_all_reduce)
+    shard = MockShardTensor(torch.full((4,), 3.0))  # local sq = 36 -> global sq = 72
+    norm_val = tel_mod._frobenius_norm([("w", shard)])
+    assert reduced == [pytest.approx(36.0)]
+    assert norm_val == pytest.approx(math.sqrt(72.0))
 
 
 def test_benchmark_model_throughput_cpu_and_decode_handling():
     threads_before = torch.get_num_threads()
     was_tracing = tracemalloc.is_tracing()
+    torch.manual_seed(12345)
+    rng_before = torch.get_rng_state()
     cfg = _tiny_cfg()
     report = benchmark_model_throughput(
         cfg,
@@ -181,9 +282,13 @@ def test_benchmark_model_throughput_cpu_and_decode_handling():
     )
     assert torch.get_num_threads() == threads_before
     assert tracemalloc.is_tracing() == was_tracing
+    assert torch.equal(torch.get_rng_state(), rng_before)
 
     assert report["schema"] == "lmhub-throughput-v1"
     assert "Local host micro-measurement" in report["scope_note"]
+    assert report["memory_scope"] == "python_heap_only"
+    assert report["python_heap_peak_mb"] == pytest.approx(report["peak_memory_mb"])
+    assert report["audit_basis"] == "matched"
     assert report["seq_len"] == 6
     assert report["prefill_tok_s"] > 0
     assert report["forward_backward_tok_s"] > 0
@@ -209,6 +314,19 @@ def test_benchmark_model_throughput_cpu_and_decode_handling():
     )
     assert fwd_only["forward_backward_tok_s"] is None
     assert fwd_only["prefill_tok_s"] > 0
+
+    # MTP heads excluded from prefill eval forward basis
+    mtp_report = benchmark_model_throughput(
+        _tiny_cfg(use_mtp_heads=1),
+        batch_size=1,
+        seq_len=6,
+        warmup_steps=0,
+        measure_steps=1,
+        include_backward=True,
+        include_kv_decode=False,
+    )
+    assert mtp_report["audit_basis"] == "eval_no_mtp_heads"
+    assert mtp_report["forward_flops_per_token"] < mtp_report["train_forward_flops_per_token"]
 
 
 def test_benchmark_model_throughput_with_mock_forward_step(monkeypatch):

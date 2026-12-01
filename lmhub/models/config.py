@@ -297,6 +297,7 @@ class LMConfig:
 
     # Axis 3–5: Numerical Precision, Initialization & Backend Dispatch
     precision_sim: str = "fp32"
+    kv_quant_mode: str = "none"
     stochastic_rounding: bool = False
     mup_enabled: bool = False
     mup_base_width: int = 128
@@ -628,6 +629,9 @@ class LMConfig:
         valid_precisions = {"fp32", "bf16", "fp16", "fp8_tensor", "fp8_block", "mxfp8", "mxfp4_rht", "nvfp4", "four_over_six"}
         if self.precision_sim not in valid_precisions:
             raise ValueError(f"Unknown precision_sim: {self.precision_sim}")
+        valid_kv_quants = {"none", "fp8_e4m3", "k_smooth_fp8", "kivi_int4", "kivi_int2", "qjl_1bit", "turboquant_3bit"}
+        if self.kv_quant_mode not in valid_kv_quants:
+            raise ValueError(f"Unknown kv_quant_mode: {self.kv_quant_mode}")
         if self.stochastic_rounding and self.precision_sim == "fp32":
             raise ValueError("stochastic_rounding requires precision_sim != 'fp32'")
         if self.replay_ssm:

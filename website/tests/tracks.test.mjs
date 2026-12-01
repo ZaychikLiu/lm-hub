@@ -6,6 +6,7 @@ import {
   extractNoiseFloor,
   extractProbeScore,
   extractSeedStd,
+  hydrateConfigSummary,
   inferRunFamily,
   isMoeRun,
   matchesTrack,
@@ -130,4 +131,46 @@ test('T0-v2 FairnessLedger, MDS-6, CI95, noise_floor, seed_std, and probe extrac
   });
   assert.equal(mds?.composite, 0.72);
   assert.equal(mds?.aboveCount, 2);
+
+  // V0.8 separated protocol_valid vs vs_anchor, delta_noise_band, and sparse config hydration
+  const anchorDisp = resolveFairnessDisplay(
+    {
+      admitted: true,
+      fairness: {
+        admitted: true,
+        protocol_valid: true,
+        vs_anchor: 'anchor',
+        is_anchor: true,
+        badge: 'ANCHOR',
+        disqualification_reasons: [],
+      },
+    },
+    'en',
+  );
+  assert.equal(anchorDisp.isAnchor, true);
+  assert.equal(anchorDisp.vsAnchor, 'anchor');
+  assert.equal(anchorDisp.vsAnchorLabel, 'ANCHOR');
+
+  const inferiorDisp = resolveFairnessDisplay(
+    {
+      admitted: false,
+      fairness: {
+        admitted: false,
+        protocol_valid: true,
+        vs_anchor: 'inferior',
+        is_anchor: false,
+        badge: 'INFERIOR',
+        disqualification_reasons: ['statistically_inferior_to_anchor'],
+      },
+    },
+    'zh',
+  );
+  assert.equal(inferiorDisp.protocolValid, true);
+  assert.equal(inferiorDisp.vsAnchor, 'inferior');
+  assert.equal(inferiorDisp.vsAnchorLabel, '弱于锚点');
+
+  assert.equal(extractNoiseFloor({ noise_floor: { delta_noise_band: 0.012 } }).deltaBand, 0.012);
+  const hydrated = hydrateConfigSummary({ mixer: 'kda' }, { mixer: 'gqa', pe: 'rope', d_model: 32 });
+  assert.equal(hydrated.mixer, 'kda');
+  assert.equal(hydrated.pe, 'rope');
 });

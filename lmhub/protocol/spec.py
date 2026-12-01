@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 from numbers import Real
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -69,6 +70,37 @@ PROTOCOLS: dict[str, Protocol] = {
     "nextt-reference-50b-v1": Protocol("nextt-reference-50b-v1", "1", 2048, 32768, 1_048_576, 49_152_000_000, precision="bf16"),
     "nextt-scale-2k-v1": Protocol("nextt-scale-2k-v1", "1", 2048, 32768, 524_288, 10_000_000_000, precision="bf16"),
     "t3-isoflop-v1": Protocol("t3-isoflop-v1", "1", 2048, 32768, 524_288, 10_000_000_000, precision="bf16", lr_schedule="cosine"),
+    # Fixed-TPP protocols: total_tokens encodes the 125M reference rung budget;
+    # larger ladder rungs scale per-rung tokens as target_tpp_active * active_params_target.
     "fixed-tpp-20-v1": Protocol("fixed-tpp-20-v1", "1", 2048, 32768, 524_288, 2_500_000_000, precision="bf16", lr_schedule="cosine"),
     "fixed-tpp-100-v1": Protocol("fixed-tpp-100-v1", "1", 2048, 32768, 524_288, 12_500_000_000, precision="bf16", lr_schedule="wsd_linear"),
+}
+
+PROTOCOL_METADATA: dict[str, dict[str, Any]] = {
+    "fixed-tpp-20-v1": {
+        "token_budget_scope": "per_rung",
+        "target_tpp_active": 20,
+        "reference_rung": "125M",
+        "reference_rung_total_tokens": 2_500_000_000,
+        "per_rung_tokens": {
+            "125M": 2_500_000_000,
+            "350M": 7_000_000_000,
+            "1B": 20_000_000_000,
+            "2.5B": 50_000_000_000,
+        },
+        "description": "Fixed 20x active-parameter tokens-per-parameter per rung with cosine LR schedule.",
+    },
+    "fixed-tpp-100-v1": {
+        "token_budget_scope": "per_rung",
+        "target_tpp_active": 100,
+        "reference_rung": "125M",
+        "reference_rung_total_tokens": 12_500_000_000,
+        "per_rung_tokens": {
+            "125M": 12_500_000_000,
+            "350M": 35_000_000_000,
+            "1B": 100_000_000_000,
+            "2.5B": 250_000_000_000,
+        },
+        "description": "Fixed 100x active-parameter tokens-per-parameter per rung with WSD-linear LR schedule.",
+    },
 }

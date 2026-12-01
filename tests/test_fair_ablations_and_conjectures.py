@@ -350,9 +350,8 @@ def test_observatory_export_wiring_atlas_counts_and_strict_json(monkeypatch, tmp
     assert [path.name for path in paths] == ['benchmark_data.json', 'research_atlas.json']
     exported, atlas = [json.loads(path.read_text()) for path in paths]
     expected_keys = {*sections, 'ablations', 'conjectures', 'vertical_tracks', 'universal_scaling_reference'}
-    if (Path(__file__).resolve().parents[1] / 'configs' / 'scaling' / 'fixed_tpp_ladder.json').is_file():
-        expected_keys.add('fixed_tpp_ladder')
     assert set(exported) == expected_keys
+    assert (tmp_path / 'fixed_tpp_ladder.json').is_file()
     for name in sections:
         expected_sec = ({**benchmark[name], "tier": "T0", "tier_label": "T0 Micro-CPU Reference"}
                         if name in ("isoflop", "scaling", "mup") else benchmark[name])
@@ -488,3 +487,65 @@ def test_public_mechanism_labs_repeatable_metrics_and_contracts(lab_id):
         assert metrics['int64_accumulation'] == sum(metrics['pair_counts']) > metrics['int32_max']
         assert metrics['int32_accumulation'] == metrics['int64_accumulation'] - 2**32 < 0
         assert metrics['overflow_verified'] is True
+
+
+def test_isoflop_optional_param_parity_gate_preserves_protocol_valid_and_strict_triple_flag():
+    from lmhub.protocol.fairness import evaluate_fairness_ledger
+
+    iso_ledger = evaluate_fairness_ledger(
+        rel_flops_err=0.002,
+        cumulative_flops_err=0.004,
+        rel_tokens_err=0.0,
+        rel_params_err=0.25,
+        max_rel_flops_err=0.015,
+        max_rel_params_err=None,
+        losses=[3.5, 3.2],
+        final_loss=3.2,
+        max_grad_norm=1.2,
+        candidate_scores=[2.8, 2.81, 2.79],
+        baseline_scores=[3.0, 3.01, 2.99],
+        random_chance_floor=5.0,
+        cluster_ids=[0, 1, 2],
+        hpo_budget_matched=True,
+        eval_mode="unweighted_bpb_probe",
+    )
+    assert iso_ledger.protocol_valid is True
+    assert iso_ledger.triple_aligned is False
+    assert iso_ledger.rel_params_err == pytest.approx(0.25)
+    assert "rel_params_err_exceeded" not in iso_ledger.disqualification_reasons
+
+    strict_ledger = evaluate_fairness_ledger(
+        rel_flops_err=0.002,
+        cumulative_flops_err=0.004,
+        rel_tokens_err=0.0,
+        rel_params_err=0.25,
+        max_rel_flops_err=0.015,
+        max_rel_params_err=0.15,
+        losses=[3.5, 3.2],
+        final_loss=3.2,
+        max_grad_norm=1.2,
+        candidate_scores=[2.8, 2.81, 2.79],
+        baseline_scores=[3.0, 3.01, 2.99],
+        random_chance_floor=5.0,
+        cluster_ids=[0, 1, 2],
+        hpo_budget_matched=True,
+        eval_mode="unweighted_bpb_probe",
+    )
+    assert strict_ledger.protocol_valid is False
+    assert strict_ledger.triple_aligned is False
+    assert "rel_params_err_exceeded" in strict_ledger.disqualification_reasons
+
+
+def test_is_run_healthy_checks_real_telemetry_alerts_grad_spike_and_val_loss():
+    from lmhub.experiments.fair_sweep import _is_run_healthy
+
+    assert _is_run_healthy({"val_loss": 3.2, "val_bpb": 3.1, "health": {"alerts": []}, "health_curve": [{"grad_norm": 4.2}]}) is True
+    assert _is_run_healthy({"val_loss": 3.2, "health": {"alerts": ["gradient_explosion"]}}) is False
+    assert _is_run_healthy({"val_loss": 3.2, "health": {"alerts": ["loss_tail_spike"]}}) is False
+    assert _is_run_healthy({"val_loss": float("nan"), "health": {"alerts": []}}) is False
+    assert _is_run_healthy({"val_loss": 3.2, "health": {"alerts": []}, "health_curve": [{"pre_clip_grad_norm": 182.0}]}) is False
+    assert _is_run_healthy({
+        "val_loss": 3.2,
+        "health": {"alerts": []},
+        "learning_curve": [{"train_loss": 3.1}, {"train_loss": 3.0}, {"train_loss": 3.0}, {"train_loss": 25.0}],
+    }) is False

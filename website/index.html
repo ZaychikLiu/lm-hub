@@ -3,24 +3,22 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>LM Hub Observatory V0.7 · 258 Architectures, 30 Optimizers, 45 Labs</title>
+    <title>LM Hub Observatory V0.8 · 258 Architectures, 30 Optimizers, 45 Labs</title>
     <meta
       name="description"
-      content="Open framework and fair compute-matched zero-committee observatory comparing 258 LLM architectures (110 T0-v2 IsoFLOP runs), 30 optimizers, 45 verification labs, 20 ablation suites, T2-50B / T3 / Fixed-TPP scaling ladders, and 16 hardware rooflines."
+      content="LM Hub V0.8 Observatory: protocol-fair evaluation across 258 LLM architectures, 30 optimizers, 20 ablation suites, and 45 diagnostic labs."
     />
-    <meta property="og:type" content="website" />
-    <meta property="og:title" content="LM Hub · The Zero-Committee Architecture Observatory" />
-    <meta
-      property="og:description"
-      content="1 Human, 0 Committees: compute-matched benchmark, 45 verification labs, 20 ablation suites, Arena &amp; Signed Gym, T2-50B / T3 / Fixed-TPP open ladders, and 258 architecture presets."
-    />
-    <meta property="og:image" content="https://zaychikliu.github.io/lm-hub/brand/observatory-hero.svg" />
-    <meta name="twitter:card" content="summary_large_image" />
-    <link
-      rel="icon"
-      type="image/svg+xml"
-      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect x='2' y='2' width='32' height='32' rx='10' fill='%23526B85'/%3E%3Cpath d='M9 24V11h3v10h5.5v3H9zm10.5 0V11h2.9l3.1 6.7L28.6 11h2.9v13h-2.9v-8l-2.6 5.5h-1.8L21.6 16v8h-2.1z' fill='%23FFFEFD'/%3E%3C/svg%3E"
-    />
+    <script>
+      (function () {
+        try {
+          var saved = window.localStorage.getItem('lmhub_theme');
+          var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          var theme = saved === 'dark' || saved === 'light' ? saved : prefersDark ? 'dark' : 'light';
+          document.documentElement.dataset.theme = theme;
+          document.documentElement.style.colorScheme = theme;
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>

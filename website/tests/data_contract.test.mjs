@@ -5,10 +5,15 @@ import test from 'node:test';
 import { spawnSync } from 'node:child_process';
 import {
   ConfigSummarySchema,
+  parseAblationsPayload,
   parseArenaCards,
   parseBenchmarkData,
+  parseCoreResults,
   parseFixedTppLadder,
+  parseLabsTracksPayload,
   parseResearchAtlas,
+  parseScalingSystemsPayload,
+  parseSearchIndex,
   parseT2Scaling,
   parseT3Scaling,
   parseUniversalScalingReference,
@@ -307,4 +312,27 @@ print(json.dumps({'optimizers': optimizers, 'default_presets': presets, 'labs': 
   if (atlasJson.preset_count === backend.presets.length) {
     assert.deepEqual(atlasJson.presets.map((p) => p.name).sort(), backend.presets.sort());
   }
+});
+
+test('v0.8 split static JSON payloads satisfy strict Zod contracts when exported', () => {
+  const files = [
+    ['core_results.json', parseCoreResults],
+    ['ablations_data.json', parseAblationsPayload],
+    ['labs_tracks_data.json', parseLabsTracksPayload],
+    ['scaling_systems_data.json', parseScalingSystemsPayload],
+    ['search_index.json', parseSearchIndex],
+  ];
+  for (const [fname] of files) {
+    assert.ok(fs.existsSync(path.join(ROOT, 'src/data', fname)), `missing split payload ${fname}`);
+  }
+  const core = parseCoreResults(readJson('core_results.json'));
+  const abl = parseAblationsPayload(readJson('ablations_data.json'));
+  const labs = parseLabsTracksPayload(readJson('labs_tracks_data.json'));
+  const scalingSys = parseScalingSystemsPayload(readJson('scaling_systems_data.json'));
+  const idx = parseSearchIndex(readJson('search_index.json'));
+  assert.ok(core.isoflop.results.length > 0);
+  assert.ok(Object.keys(abl.ablations.suites).length >= 20);
+  assert.equal(labs.conjectures.lab_count, 45);
+  assert.ok(scalingSys.scaling.results.length > 0);
+  assert.ok(idx.presets.length >= 258);
 });

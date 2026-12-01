@@ -4,7 +4,7 @@
 
 <h1>LM Hub — 零委员会架构观测台</h1>
 
-<h3>等算力对齐的开源大模型架构框架、42 项数值验证实验室、<br>开放 T2-50B 与 T3 扩展计划、HMAC 签名研究 Gym 与交互式观测台</h3>
+<h3>等算力对齐的开源大模型架构框架、45 项数值验证实验室、<br>开放 T2-50B / T3 / Fixed-TPP 扩展计划、HMAC 签名研究 Gym 与交互式观测台</h3>
 
 <p>
 <a href="https://zaychikliu.github.io/lm-hub/"><img alt="观测台" src="https://img.shields.io/badge/%E4%BA%A4%E4%BA%92%E5%BC%8F%E8%A7%82%E6%B5%8B%E5%8F%B0-live-526B85?style=for-the-badge&amp;labelColor=EEF4F9" height="32"></a>&nbsp;
@@ -16,7 +16,7 @@
 <a href="https://github.com/ZaychikLiu/lm-hub/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/badge/CI-verified-3F6F65?style=flat" height="20"></a>&thinsp;
 <a href="https://zaychikliu.github.io/lm-hub/#leaderboard"><img alt="排行榜" src="https://img.shields.io/badge/T0%20%E6%8E%92%E8%A1%8C%E6%A6%9C-110%20runs-526B85?style=flat" height="20"></a>&thinsp;
 <img alt="架构预设" src="https://img.shields.io/badge/%E6%9E%B6%E6%9E%84%E9%A2%84%E8%AE%BE-258-74638C?style=flat" height="20">&thinsp;
-<img alt="验证实验" src="https://img.shields.io/badge/%E9%AA%8C%E8%AF%81%E5%AE%9E%E9%AA%8C%E5%AE%A4-42-965C66?style=flat" height="20">&thinsp;
+<img alt="验证实验" src="https://img.shields.io/badge/%E9%AA%8C%E8%AF%81%E5%AE%9E%E9%AA%8C%E5%AE%A4-45-965C66?style=flat" height="20">&thinsp;
 <img alt="Python 3.10–3.13" src="https://img.shields.io/badge/Python-3.10--3.13-A4CBEB?style=flat&amp;logo=python&amp;logoColor=345B86" height="20">&thinsp;
 <img alt="PyTorch" src="https://img.shields.io/badge/PyTorch-%E2%89%A52.2-F4AF98?style=flat&amp;logo=pytorch&amp;logoColor=9D4436" height="20">&thinsp;
 <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/License-MIT-E3D7F4?style=flat" height="20"></a>&thinsp;
@@ -27,19 +27,20 @@
 
 > **没有评测委员会，也不容许隐含捷径。** 本仓库的每个数字都绑定单一不可变 SHA-256 `LMConfig`、闭环 `FakeTensorMode` 算力审计、FP32 分块与递归一致性门禁、`MDS-6` 诊断、`FairnessLedger` 公平准入以及完整参数/缓存字节披露。
 >
-> **拒绝跨尺度粉饰。** 当前实测榜单仅反映确定性 **T0 / T0-v2 Micro-CPU Reference**（`110` 个 IsoFLOP 候选、`16` 组消融实验、`42` 项验证实验）；生产规模 `T2-50B`（`configs/scaling/t2_50b.json`）与 `T3`（`10²⁰` FLOPs，`configs/scaling/t3.json`）在真实集群数据落盘前均严格标注为 `open`。
+> **拒绝跨尺度粉饰。** 当前实测榜单仅反映确定性 **T0 / T0-v2 Micro-CPU Reference**（`110` 个 IsoFLOP 候选、`20` 组消融实验、`45` 项验证实验室）；生产规模 `T2-50B`（`configs/scaling/t2_50b.json`）、`T3`（`10²⁰` FLOPs，`configs/scaling/t3.json`）与 `Fixed-TPP`（`80` 格，`configs/scaling/fixed_tpp_ladder.json`）在真实集群数据落盘前均严格标注为 `open`，且严禁由 T0 微尺度外推 Universal Scaling Law 结论。
 >
 > **先验机制，后投算力。** 在相同算力预算下正面比较稠密、线性/SSM、稀疏、低 KV、残差、MoE、循环与后训练设计，让结论可证伪。
 
 ## 核心亮点
 
-v0.6 已注册 **258 个预设、29 种优化器、16 个插件、16 组消融实验、16 套硬件配置、42 项验证实验与 110 个 T0-v2 IsoFLOP 候选模型**。注册代表完成规范化架构与算力核验，不代表已跑完集群训练。
+v0.8 已注册 **258 个预设、30 种优化器、16 个插件、20 组消融实验、16 套硬件配置、45 项验证实验室与 110 个 T0-v2 IsoFLOP 候选模型**。注册代表完成规范化架构与算力核验，不代表已跑完集群训练。
 
-- **前沿序列、位置编码与深度机制（`258` 预设 + `16` 个 `method.json` 插件）**——v0.6 新增 `hydra`、`canon_depth_lab`、`ngram_canon_attnres`、`sconv_out`、`sconv_dynamic_out`、`mla_qknorm`、`mla_nope_qknorm`、`ihc`（内层超连接）、`gdn_hybrid_swa512`、`gdn_hybrid_1_1`、`pko_gqa` 及 `grug_moe` 残差族（`hc`、`mhc`、`simplehc`、`ihc`），同时覆盖 `chunk_attn`、`irope`/`ssmax`/`yarn_mscale`、`SequentialMTPModule`、`PoPE` + CLA/CED 与 `PatchEmbedProjector`。
-- **29 种优化器、`T0-v2` 与闭环等算力协议（预检 `±1%`、累计 `±2%`）**——新增保持 Frobenius 范数的 `MuonH`（`muonh`）以及 `psgd_kron`、`shampoo_hybrid`、`polar_express_hybrid`、`newton_muon`，强化 `FairnessLedger` 反循环论证准入、`MDS-6`（`lmhub-diag-v1`）、`paired_clustered_bootstrap`、`compare_against_noise_floor`、`lmhub-run-audit-v1`、14 项健康信号与 `SpikeForensicsTracker` 及 KV/PTQ 量化仿真。
-- **RLVR、后训练、Eagle-3 解码与系统边界（`16` 套硬件档案）**——覆盖 `DPO`/`SimPO`/`ORPO`/`Implicit PRM`/`Decoupled GAE`/`OPO`、`Sampled OPD`/`Generalized JSD`/`Tail SFT`、`rsLoRA`/`DoRA`/`LoRA+`、`Eagle3DraftHead` + 树状投机验证、`BoundedPrefixCacheSimulator`、新增 `vera_rubin_nvl72` 与 `tpu_v7_ironwood`、CP 策略对比、EP All-to-All Roofline 与 Sarathi 分块好吞吐。
+- **前沿序列、位置编码与深度机制（`258` 预设 + `16` 个 `method.json` 插件）**——涵盖 `hydra`、`canon_depth_lab`、`ngram_canon_attnres`、`sconv_out`、`sconv_dynamic_out`、`mla_qknorm`、`mla_nope_qknorm`、`ihc`（恒等超连接 / Identity Hyper-Connections）、`gdn_hybrid_swa512`、`gdn_hybrid_1_1`、`pko_gqa` 及 `grug_moe` 残差族（`hc`、`mhc`、`simplehc`、`ihc`），同时支持 `chunk_attn`、`irope`/`ssmax`/`yarn_mscale`、`SequentialMTPModule`、`PoPE` + CLA/CED 与 `PatchEmbedProjector`。
+- **30 种优化器（含 `Pion` 与 `MuonH`）、`T0-v2` 与闭环等算力协议（预检 `±1%`、累计 `±2%`）**——集成保持奇异谱的李代数旋转优化器 `Pion`（`pion`）与超球面优化器 `MuonH`（`muonh`）及 `psgd_kron`、`shampoo_hybrid`、`polar_express_hybrid`、`newton_muon`；将 `FairnessLedger` 协议合规性与效应方向明确解耦（`ANCHOR` / `ADMITTED` / `WITHIN_NOISE` / `INFERIOR` / `DISQUALIFIED`），配对种子级 CRN 自举、预裁剪梯度监控、`MDS-6`（`lmhub-diag-v1`）、分层 Frobenius 范数轨迹与因果 KV 缓存/PTQ 量化仿真。
+- **Universal Scaling Law、Fixed-TPP 开放梯队与微基准吞吐测量**——内置闭式 $\Phi(x)$ 全轨迹塌缩与 10%→80% 交互式早停外推（`lmhub/scaling/universal.py`、`lmhub universal-fit`）、Theorem-1 $\sqrt{T}$ / `completep` 步数扩展规律（`lmhub/scaling/batch_lr.py`）、`80` 格开放 `Fixed-TPP` 梯队及合成吞吐测量（`lmhub throughput`）。
+- **RLVR、后训练、Eagle-3 解码与系统边界（`16` 套硬件档案）**——覆盖 `DPO`/`SimPO`/`ORPO`/`Implicit PRM`/`Decoupled GAE`/`OPO`、`Sampled OPD`/`Generalized JSD`/`Tail SFT`、`rsLoRA`/`DoRA`/`LoRA+`、`Eagle3DraftHead` + 树状投机验证、`BoundedPrefixCacheSimulator`、`vera_rubin_nvl72` 与 `tpu_v7_ironwood`、CP 策略对比、EP All-to-All Roofline 与 Sarathi 分块有效吞吐。
 - **可分发算子 / TPU 后端与 CLI 工程体验**——支持矩形因果一致性检查的 `dispatch_attention` 与 `tpu_splash_attention`、XLA 分桶、可选 `--speedups exact`（`check-speedups`）、`lmhub megatron-export`、`launch/scaling/` 多机脚本、`lmhub doctor`、`lmhub diff`、`lmhub new-method`、`lmhub merge-checkpoints`、`prepare.py` 与 `Makefile`。
-- **42 项确定性验证实验室、竞技场档案与签名 Gym（`lmhub/gym/`）**——配备 `BudgetLedger` 预算锁、AST 静态安检、多层隔离（`subprocess_rlimit` / Linux `bwrap` / Landlock 探测 / 非 root 加固 `Dockerfile`）与 HMAC-SHA256 防篡改凭据，并在观测台内置 `CORE-22` 任务拆解面板与步进名次跃迁图。
+- **45 项确定性验证实验室、竞技场档案与签名 Gym（`lmhub/gym/`）**——配备 `BudgetLedger` 预算锁、AST 静态安检、多层隔离（`subprocess_rlimit` / Linux `bwrap` / Landlock 探测 / 非 root 加固 `Dockerfile`）与 HMAC-SHA256 防篡改凭据。
 
 ## 交互式观测台
 
@@ -59,75 +60,75 @@ v0.6 已注册 **258 个预设、29 种优化器、16 个插件、16 组消融�
 | 1 | [`canon_depth_lab`](https://zaychikliu.github.io/lm-hub/#results?run=canon_depth_lab) | `residual` | 2.041 | -0.242 | 15.1% | 14.6% | 44,528 |
 | 2 | [`attnres_full_canon_abcd`](https://zaychikliu.github.io/lm-hub/#results?run=attnres_full_canon_abcd) | `residual` | 2.042 | -0.241 | 13.5% | 16.7% | 44,536 |
 | 3 | [`attnres_canon_abcd`](https://zaychikliu.github.io/lm-hub/#results?run=attnres_canon_abcd) | `residual` | 2.053 | -0.230 | 15.1% | 14.6% | 45,896 |
-| 4 | [`hydra`](https://zaychikliu.github.io/lm-hub/#results?run=hydra) | `residual` | 2.110 | -0.174 | 12.5% | 15.1% | 59,400 |
-| 5 | [`stickbreaking_attn`](https://zaychikliu.github.io/lm-hub/#results?run=stickbreaking_attn) | `others` | 2.117 | -0.166 | 13.5% | 11.5% | 42,848 |
-| 6 | [`ngram_canon_attnres`](https://zaychikliu.github.io/lm-hub/#results?run=ngram_canon_attnres) | `residual` | 2.130 | -0.154 | 16.1% | 14.6% | 52,376 |
-| 7 | [`hnet_chunk_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=hnet_chunk_gqa) | `memory` | 2.192 | -0.091 | 16.1% | 11.5% | 72,065 |
-| 8 | [`sconv_dynamic_out`](https://zaychikliu.github.io/lm-hub/#results?run=sconv_dynamic_out) | `others` | 2.197 | -0.086 | 15.1% | 14.1% | 47,200 |
-| 9 | [`gated_attention_headwise`](https://zaychikliu.github.io/lm-hub/#results?run=gated_attention_headwise) | `others` | 2.222 | -0.061 | 16.7% | 14.6% | 47,968 |
-| 10 | [`attnres`](https://zaychikliu.github.io/lm-hub/#results?run=attnres) | `residual` | 2.236 | -0.047 | 15.6% | 14.1% | 43,880 |
-| 11 | [`sconv_out`](https://zaychikliu.github.io/lm-hub/#results?run=sconv_out) | `others` | 2.242 | -0.041 | 15.1% | 13.5% | 47,456 |
-| 12 | [`block_attnres`](https://zaychikliu.github.io/lm-hub/#results?run=block_attnres) | `residual` | 2.258 | -0.025 | 15.1% | 13.0% | 45,032 |
-| 13 | [`yoco`](https://zaychikliu.github.io/lm-hub/#results?run=yoco) | `kv_friendly` | 2.262 | -0.022 | 10.4% | 12.5% | 49,376 |
-| 14 | [`mamba2`](https://zaychikliu.github.io/lm-hub/#results?run=mamba2) | `linear` | 2.263 | -0.020 | 14.6% | 17.2% | 59,760 |
-| 15 | [`denseformer_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=denseformer_gqa) | `residual` | 2.266 | -0.017 | 18.2% | 16.7% | 46,376 |
-| 16 | [`laurel_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=laurel_gqa) | `residual` | 2.267 | -0.017 | 14.1% | 14.1% | 45,792 |
-| 17 | [`gemma4_hybrid`](https://zaychikliu.github.io/lm-hub/#results?run=gemma4_hybrid) | `hybrid` | 2.267 | -0.016 | 12.5% | 15.6% | 44,644 |
-| 18 | [`yoco_pp`](https://zaychikliu.github.io/lm-hub/#results?run=yoco_pp) | `kv_friendly` | 2.272 | -0.011 | 12.5% | 13.5% | 47,464 |
-| 19 | [`gated_attention`](https://zaychikliu.github.io/lm-hub/#results?run=gated_attention) | `others` | 2.274 | -0.009 | 12.5% | 13.0% | 47,712 |
-| 20 | [`situ_glu_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=situ_glu_gqa) | `others` | 2.278 | -0.006 | 14.1% | 14.1% | 46,304 |
-| 21 | [`ihc`](https://zaychikliu.github.io/lm-hub/#results?run=ihc) | `residual` | 2.283 | -0.000 | 14.1% | 15.1% | 44,341 |
-| 22 | [`dense_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=dense_gqa) | `baseline` | 2.283 | +0.000 | 17.7% | 12.5% | 47,456 |
-| 23 | [`residual_standard`](https://zaychikliu.github.io/lm-hub/#results?run=residual_standard) | `residual` | 2.283 | +0.000 | 17.7% | 12.5% | 47,456 |
-| 24 | [`powlu_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=powlu_gqa) | `others` | 2.284 | +0.001 | 12.5% | 15.1% | 47,084 |
-| 25 | [`qsa`](https://zaychikliu.github.io/lm-hub/#results?run=qsa) | `sparse` | 2.285 | +0.002 | 10.4% | 15.1% | 44,384 |
-| 26 | [`dense_mha`](https://zaychikliu.github.io/lm-hub/#results?run=dense_mha) | `baseline` | 2.285 | +0.002 | 15.1% | 14.1% | 46,560 |
-| 27 | [`gated_mla`](https://zaychikliu.github.io/lm-hub/#results?run=gated_mla) | `kv_friendly` | 2.292 | +0.009 | 10.4% | 10.9% | 39,168 |
-| 28 | [`cla_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=cla_gqa) | `kv_friendly` | 2.294 | +0.010 | 14.6% | 14.1% | 47,312 |
-| 29 | [`llama4_irope`](https://zaychikliu.github.io/lm-hub/#results?run=llama4_irope) | `hybrid` | 2.299 | +0.016 | 18.8% | 14.1% | 47,456 |
-| 30 | [`pko_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=pko_gqa) | `others` | 2.311 | +0.028 | 12.5% | 13.0% | 47,392 |
-| 31 | [`mla_nope_qknorm`](https://zaychikliu.github.io/lm-hub/#results?run=mla_nope_qknorm) | `kv_friendly` | 2.319 | +0.035 | 15.6% | 14.6% | 48,832 |
-| 32 | [`moba_hybrid`](https://zaychikliu.github.io/lm-hub/#results?run=moba_hybrid) | `hybrid` | 2.320 | +0.037 | 13.5% | 12.5% | 45,392 |
-| 33 | [`tpa`](https://zaychikliu.github.io/lm-hub/#results?run=tpa) | `kv_friendly` | 2.321 | +0.038 | 12.0% | 13.5% | 46,880 |
-| 34 | [`dense_mqa`](https://zaychikliu.github.io/lm-hub/#results?run=dense_mqa) | `kv_friendly` | 2.326 | +0.043 | 14.1% | 14.6% | 47,712 |
-| 35 | [`mhc`](https://zaychikliu.github.io/lm-hub/#results?run=mhc) | `residual` | 2.326 | +0.043 | 14.6% | 12.0% | 38,048 |
-| 36 | [`moe_attnres`](https://zaychikliu.github.io/lm-hub/#results?run=moe_attnres) | `moe` | 2.332 | +0.049 | 13.0% | 10.4% | 39,144 |
-| 37 | [`moba`](https://zaychikliu.github.io/lm-hub/#results?run=moba) | `sparse` | 2.335 | +0.051 | 12.0% | 14.1% | 44,704 |
-| 38 | [`gsa_qknorm`](https://zaychikliu.github.io/lm-hub/#results?run=gsa_qknorm) | `linear` | 2.338 | +0.055 | 12.5% | 15.1% | 43,120 |
-| 39 | [`mudd_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=mudd_gqa) | `residual` | 2.339 | +0.055 | 15.1% | 14.1% | 47,144 |
-| 40 | [`hymba`](https://zaychikliu.github.io/lm-hub/#results?run=hymba) | `hybrid` | 2.350 | +0.067 | 10.4% | 13.0% | 44,128 |
-| 41 | [`xsa`](https://zaychikliu.github.io/lm-hub/#results?run=xsa) | `others` | 2.351 | +0.067 | 10.9% | 17.2% | 47,456 |
-| 42 | [`simplehc`](https://zaychikliu.github.io/lm-hub/#results?run=simplehc) | `residual` | 2.351 | +0.068 | 16.7% | 13.5% | 43,112 |
-| 43 | [`gdn_hybrid_swa512`](https://zaychikliu.github.io/lm-hub/#results?run=gdn_hybrid_swa512) | `hybrid` | 2.354 | +0.070 | 15.1% | 9.4% | 52,584 |
-| 44 | [`hc`](https://zaychikliu.github.io/lm-hub/#results?run=hc) | `residual` | 2.359 | +0.076 | 13.0% | 10.9% | 41,504 |
-| 45 | [`mla`](https://zaychikliu.github.io/lm-hub/#results?run=mla) | `kv_friendly` | 2.369 | +0.086 | 8.9% | 10.4% | 38,400 |
-| 46 | [`seer`](https://zaychikliu.github.io/lm-hub/#results?run=seer) | `sparse` | 2.369 | +0.086 | 15.6% | 10.9% | 42,208 |
-| 47 | [`mhc_lite`](https://zaychikliu.github.io/lm-hub/#results?run=mhc_lite) | `residual` | 2.374 | +0.090 | 10.9% | 13.5% | 41,504 |
-| 48 | [`engram_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=engram_gqa) | `memory` | 2.374 | +0.091 | 0.5% | 9.4% | 55,808 |
-| 49 | [`dense_sssl`](https://zaychikliu.github.io/lm-hub/#results?run=dense_sssl) | `others` | 2.375 | +0.092 | 12.5% | 12.0% | 49,504 |
-| 50 | [`moe_aux_free`](https://zaychikliu.github.io/lm-hub/#results?run=moe_aux_free) | `moe` | 2.386 | +0.103 | 9.4% | 13.5% | 40,032 |
-| 51 | [`nsa`](https://zaychikliu.github.io/lm-hub/#results?run=nsa) | `sparse` | 2.393 | +0.110 | 10.4% | 14.1% | 26,384 |
-| 52 | [`parallax`](https://zaychikliu.github.io/lm-hub/#results?run=parallax) | `others` | 2.397 | +0.114 | 13.5% | 15.6% | 25,440 |
-| 53 | [`grug_moe_hc`](https://zaychikliu.github.io/lm-hub/#results?run=grug_moe_hc) | `moe` | 2.401 | +0.118 | 12.5% | 14.1% | 39,632 |
-| 54 | [`deepseek_v3_group_moe`](https://zaychikliu.github.io/lm-hub/#results?run=deepseek_v3_group_moe) | `moe` | 2.402 | +0.119 | 17.7% | 11.5% | 40,032 |
-| 55 | [`deltanet_hybrid`](https://zaychikliu.github.io/lm-hub/#results?run=deltanet_hybrid) | `hybrid` | 2.405 | +0.122 | 15.1% | 15.1% | 56,852 |
-| 56 | [`remoe`](https://zaychikliu.github.io/lm-hub/#results?run=remoe) | `moe` | 2.407 | +0.123 | 14.1% | 14.1% | 49,248 |
-| 57 | [`gdn_hybrid_swa`](https://zaychikliu.github.io/lm-hub/#results?run=gdn_hybrid_swa) | `hybrid` | 2.411 | +0.127 | 12.5% | 12.5% | 52,584 |
-| 58 | [`mla_qknorm`](https://zaychikliu.github.io/lm-hub/#results?run=mla_qknorm) | `kv_friendly` | 2.414 | +0.130 | 6.2% | 14.1% | 28,096 |
-| 59 | [`loop_prc`](https://zaychikliu.github.io/lm-hub/#results?run=loop_prc) | `looped` | 2.414 | +0.130 | 14.1% | 13.0% | 24,096 |
-| 60 | [`gdn_hybrid_1_1`](https://zaychikliu.github.io/lm-hub/#results?run=gdn_hybrid_1_1) | `hybrid` | 2.414 | +0.131 | 11.5% | 8.3% | 52,712 |
-| 61 | [`nanogpt_speedrun`](https://zaychikliu.github.io/lm-hub/#results?run=nanogpt_speedrun) | `residual` | 2.415 | +0.132 | 9.4% | 10.4% | 44,552 |
-| 62 | [`loop_fixed_recursive`](https://zaychikliu.github.io/lm-hub/#results?run=loop_fixed_recursive) | `looped` | 2.420 | +0.137 | 14.6% | 14.6% | 24,032 |
-| 63 | [`dense_full`](https://zaychikliu.github.io/lm-hub/#results?run=dense_full) | `baseline` | 2.452 | +0.169 | 8.9% | 13.5% | 50,656 |
+| 4 | [`ngram_canon_attnres`](https://zaychikliu.github.io/lm-hub/#results?run=ngram_canon_attnres) | `residual` | 2.078 | -0.206 | 16.7% | 14.6% | 52,376 |
+| 5 | [`hydra`](https://zaychikliu.github.io/lm-hub/#results?run=hydra) | `residual` | 2.110 | -0.174 | 12.5% | 15.1% | 59,400 |
+| 6 | [`stickbreaking_attn`](https://zaychikliu.github.io/lm-hub/#results?run=stickbreaking_attn) | `others` | 2.117 | -0.166 | 13.5% | 11.5% | 42,848 |
+| 7 | [`engram_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=engram_gqa) | `memory` | 2.172 | -0.111 | 15.1% | 12.0% | 55,808 |
+| 8 | [`hnet_chunk_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=hnet_chunk_gqa) | `memory` | 2.192 | -0.091 | 16.1% | 11.5% | 72,065 |
+| 9 | [`sconv_dynamic_out`](https://zaychikliu.github.io/lm-hub/#results?run=sconv_dynamic_out) | `others` | 2.197 | -0.086 | 15.1% | 14.1% | 47,200 |
+| 10 | [`gated_attention_headwise`](https://zaychikliu.github.io/lm-hub/#results?run=gated_attention_headwise) | `others` | 2.222 | -0.061 | 16.7% | 14.6% | 47,968 |
+| 11 | [`attnres`](https://zaychikliu.github.io/lm-hub/#results?run=attnres) | `residual` | 2.236 | -0.047 | 15.6% | 14.1% | 43,880 |
+| 12 | [`sconv_out`](https://zaychikliu.github.io/lm-hub/#results?run=sconv_out) | `others` | 2.242 | -0.041 | 15.1% | 13.5% | 47,456 |
+| 13 | [`block_attnres`](https://zaychikliu.github.io/lm-hub/#results?run=block_attnres) | `residual` | 2.258 | -0.025 | 15.1% | 13.0% | 45,032 |
+| 14 | [`yoco`](https://zaychikliu.github.io/lm-hub/#results?run=yoco) | `kv_friendly` | 2.262 | -0.022 | 10.4% | 12.5% | 49,376 |
+| 15 | [`mamba2`](https://zaychikliu.github.io/lm-hub/#results?run=mamba2) | `linear` | 2.263 | -0.020 | 14.6% | 17.2% | 59,760 |
+| 16 | [`denseformer_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=denseformer_gqa) | `residual` | 2.266 | -0.017 | 18.2% | 16.7% | 46,376 |
+| 17 | [`laurel_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=laurel_gqa) | `residual` | 2.267 | -0.017 | 14.1% | 14.1% | 45,792 |
+| 18 | [`gemma4_hybrid`](https://zaychikliu.github.io/lm-hub/#results?run=gemma4_hybrid) | `hybrid` | 2.267 | -0.016 | 12.5% | 15.6% | 44,644 |
+| 19 | [`yoco_pp`](https://zaychikliu.github.io/lm-hub/#results?run=yoco_pp) | `kv_friendly` | 2.272 | -0.011 | 12.5% | 13.5% | 47,464 |
+| 20 | [`nanogpt_speedrun`](https://zaychikliu.github.io/lm-hub/#results?run=nanogpt_speedrun) | `residual` | 2.272 | -0.011 | 9.9% | 9.9% | 44,552 |
+| 21 | [`gated_attention`](https://zaychikliu.github.io/lm-hub/#results?run=gated_attention) | `others` | 2.274 | -0.009 | 12.5% | 13.0% | 47,712 |
+| 22 | [`situ_glu_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=situ_glu_gqa) | `others` | 2.278 | -0.006 | 14.1% | 14.1% | 46,304 |
+| 23 | [`ihc`](https://zaychikliu.github.io/lm-hub/#results?run=ihc) | `residual` | 2.283 | -0.000 | 14.1% | 15.1% | 44,341 |
+| 24 | [`dense_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=dense_gqa) | `baseline` | 2.283 | +0.000 | 17.7% | 12.5% | 47,456 |
+| 25 | [`residual_standard`](https://zaychikliu.github.io/lm-hub/#results?run=residual_standard) | `residual` | 2.283 | +0.000 | 17.7% | 12.5% | 47,456 |
+| 26 | [`powlu_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=powlu_gqa) | `others` | 2.284 | +0.001 | 12.5% | 15.1% | 47,084 |
+| 27 | [`qsa`](https://zaychikliu.github.io/lm-hub/#results?run=qsa) | `sparse` | 2.285 | +0.002 | 10.4% | 15.1% | 44,384 |
+| 28 | [`dense_mha`](https://zaychikliu.github.io/lm-hub/#results?run=dense_mha) | `baseline` | 2.285 | +0.002 | 15.1% | 14.1% | 46,560 |
+| 29 | [`gated_mla`](https://zaychikliu.github.io/lm-hub/#results?run=gated_mla) | `kv_friendly` | 2.292 | +0.009 | 10.4% | 10.9% | 39,168 |
+| 30 | [`cla_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=cla_gqa) | `kv_friendly` | 2.294 | +0.010 | 14.6% | 14.1% | 47,312 |
+| 31 | [`llama4_irope`](https://zaychikliu.github.io/lm-hub/#results?run=llama4_irope) | `hybrid` | 2.299 | +0.016 | 18.8% | 14.1% | 47,456 |
+| 32 | [`pko_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=pko_gqa) | `others` | 2.311 | +0.028 | 12.5% | 13.0% | 47,392 |
+| 33 | [`mla_nope_qknorm`](https://zaychikliu.github.io/lm-hub/#results?run=mla_nope_qknorm) | `kv_friendly` | 2.319 | +0.035 | 15.6% | 14.6% | 48,832 |
+| 34 | [`moba_hybrid`](https://zaychikliu.github.io/lm-hub/#results?run=moba_hybrid) | `hybrid` | 2.320 | +0.037 | 13.5% | 12.5% | 45,392 |
+| 35 | [`tpa`](https://zaychikliu.github.io/lm-hub/#results?run=tpa) | `kv_friendly` | 2.321 | +0.038 | 12.0% | 13.5% | 46,880 |
+| 36 | [`dense_mqa`](https://zaychikliu.github.io/lm-hub/#results?run=dense_mqa) | `kv_friendly` | 2.326 | +0.043 | 14.1% | 14.6% | 47,712 |
+| 37 | [`mhc`](https://zaychikliu.github.io/lm-hub/#results?run=mhc) | `residual` | 2.326 | +0.043 | 14.6% | 12.0% | 38,048 |
+| 38 | [`dense_full`](https://zaychikliu.github.io/lm-hub/#results?run=dense_full) | `baseline` | 2.327 | +0.044 | 14.1% | 14.1% | 50,656 |
+| 39 | [`moe_attnres`](https://zaychikliu.github.io/lm-hub/#results?run=moe_attnres) | `moe` | 2.332 | +0.049 | 13.0% | 10.4% | 39,144 |
+| 40 | [`moba`](https://zaychikliu.github.io/lm-hub/#results?run=moba) | `sparse` | 2.335 | +0.051 | 12.0% | 14.1% | 44,704 |
+| 41 | [`gsa_qknorm`](https://zaychikliu.github.io/lm-hub/#results?run=gsa_qknorm) | `linear` | 2.338 | +0.055 | 12.5% | 15.1% | 43,120 |
+| 42 | [`mudd_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=mudd_gqa) | `residual` | 2.339 | +0.055 | 15.1% | 14.1% | 47,144 |
+| 43 | [`dense_sssl`](https://zaychikliu.github.io/lm-hub/#results?run=dense_sssl) | `others` | 2.340 | +0.057 | 13.5% | 13.0% | 49,504 |
+| 44 | [`hymba`](https://zaychikliu.github.io/lm-hub/#results?run=hymba) | `hybrid` | 2.350 | +0.067 | 10.4% | 13.0% | 44,128 |
+| 45 | [`xsa`](https://zaychikliu.github.io/lm-hub/#results?run=xsa) | `others` | 2.351 | +0.067 | 10.9% | 17.2% | 47,456 |
+| 46 | [`simplehc`](https://zaychikliu.github.io/lm-hub/#results?run=simplehc) | `residual` | 2.351 | +0.068 | 16.7% | 13.5% | 43,112 |
+| 47 | [`gdn_hybrid_swa512`](https://zaychikliu.github.io/lm-hub/#results?run=gdn_hybrid_swa512) | `hybrid` | 2.354 | +0.070 | 15.1% | 9.4% | 52,584 |
+| 48 | [`hc`](https://zaychikliu.github.io/lm-hub/#results?run=hc) | `residual` | 2.359 | +0.076 | 13.0% | 10.9% | 41,504 |
+| 49 | [`mla`](https://zaychikliu.github.io/lm-hub/#results?run=mla) | `kv_friendly` | 2.369 | +0.086 | 8.9% | 10.4% | 38,400 |
+| 50 | [`seer`](https://zaychikliu.github.io/lm-hub/#results?run=seer) | `sparse` | 2.369 | +0.086 | 15.6% | 10.9% | 42,208 |
+| 51 | [`mhc_lite`](https://zaychikliu.github.io/lm-hub/#results?run=mhc_lite) | `residual` | 2.374 | +0.090 | 10.9% | 13.5% | 41,504 |
+| 52 | [`moe_aux_free`](https://zaychikliu.github.io/lm-hub/#results?run=moe_aux_free) | `moe` | 2.386 | +0.103 | 9.4% | 13.5% | 40,032 |
+| 53 | [`nsa`](https://zaychikliu.github.io/lm-hub/#results?run=nsa) | `sparse` | 2.393 | +0.110 | 10.4% | 14.1% | 26,384 |
+| 54 | [`parallax`](https://zaychikliu.github.io/lm-hub/#results?run=parallax) | `others` | 2.397 | +0.114 | 13.5% | 15.6% | 25,440 |
+| 55 | [`grug_moe_hc`](https://zaychikliu.github.io/lm-hub/#results?run=grug_moe_hc) | `moe` | 2.401 | +0.118 | 12.5% | 14.1% | 39,632 |
+| 56 | [`deepseek_v3_group_moe`](https://zaychikliu.github.io/lm-hub/#results?run=deepseek_v3_group_moe) | `moe` | 2.402 | +0.119 | 17.7% | 11.5% | 40,032 |
+| 57 | [`deltanet_hybrid`](https://zaychikliu.github.io/lm-hub/#results?run=deltanet_hybrid) | `hybrid` | 2.405 | +0.122 | 15.1% | 15.1% | 56,852 |
+| 58 | [`remoe`](https://zaychikliu.github.io/lm-hub/#results?run=remoe) | `moe` | 2.407 | +0.123 | 14.1% | 14.1% | 49,248 |
+| 59 | [`gdn_hybrid_swa`](https://zaychikliu.github.io/lm-hub/#results?run=gdn_hybrid_swa) | `hybrid` | 2.411 | +0.127 | 12.5% | 12.5% | 52,584 |
+| 60 | [`mla_qknorm`](https://zaychikliu.github.io/lm-hub/#results?run=mla_qknorm) | `kv_friendly` | 2.414 | +0.130 | 6.2% | 14.1% | 28,096 |
+| 61 | [`loop_prc`](https://zaychikliu.github.io/lm-hub/#results?run=loop_prc) | `looped` | 2.414 | +0.130 | 14.1% | 13.0% | 24,096 |
+| 62 | [`gdn_hybrid_1_1`](https://zaychikliu.github.io/lm-hub/#results?run=gdn_hybrid_1_1) | `hybrid` | 2.414 | +0.131 | 11.5% | 8.3% | 52,712 |
+| 63 | [`loop_fixed_recursive`](https://zaychikliu.github.io/lm-hub/#results?run=loop_fixed_recursive) | `looped` | 2.420 | +0.137 | 14.6% | 14.6% | 24,032 |
 | 64 | [`retnet`](https://zaychikliu.github.io/lm-hub/#results?run=retnet) | `linear` | 2.461 | +0.178 | 11.5% | 10.9% | 65,232 |
-| 65 | [`paired_head_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=paired_head_gqa) | `others` | 2.477 | +0.193 | 13.0% | 14.1% | 24,032 |
-| 66 | [`loop_attnres_moe`](https://zaychikliu.github.io/lm-hub/#results?run=loop_attnres_moe) | `looped` | 2.512 | +0.229 | 13.5% | 14.1% | 24,612 |
-| 67 | [`deltanet`](https://zaychikliu.github.io/lm-hub/#results?run=deltanet) | `linear` | 2.515 | +0.231 | 11.5% | 14.1% | 59,856 |
-| 68 | [`latent_moe`](https://zaychikliu.github.io/lm-hub/#results?run=latent_moe) | `moe` | 2.516 | +0.233 | 7.3% | 15.1% | 42,976 |
-| 69 | [`hybrid_kda_mla_3_1`](https://zaychikliu.github.io/lm-hub/#results?run=hybrid_kda_mla_3_1) | `hybrid` | 2.520 | +0.236 | 9.4% | 13.0% | 54,876 |
-| 70 | [`kda_hybrid`](https://zaychikliu.github.io/lm-hub/#results?run=kda_hybrid) | `hybrid` | 2.520 | +0.236 | 9.4% | 13.0% | 54,876 |
-| 71 | [`inkling_rel`](https://zaychikliu.github.io/lm-hub/#results?run=inkling_rel) | `others` | 2.522 | +0.239 | 13.5% | 12.5% | 164,168 |
-| 72 | [`loop_engram_moe`](https://zaychikliu.github.io/lm-hub/#results?run=loop_engram_moe) | `looped` | 2.528 | +0.245 | 1.6% | 5.2% | 33,168 |
+| 65 | [`inkling_rel`](https://zaychikliu.github.io/lm-hub/#results?run=inkling_rel) | `others` | 2.462 | +0.178 | 16.1% | 12.5% | 164,168 |
+| 66 | [`paired_head_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=paired_head_gqa) | `others` | 2.477 | +0.193 | 13.0% | 14.1% | 24,032 |
+| 67 | [`loop_attnres_moe`](https://zaychikliu.github.io/lm-hub/#results?run=loop_attnres_moe) | `looped` | 2.512 | +0.229 | 13.5% | 14.1% | 24,612 |
+| 68 | [`deltanet`](https://zaychikliu.github.io/lm-hub/#results?run=deltanet) | `linear` | 2.515 | +0.231 | 11.5% | 14.1% | 59,856 |
+| 69 | [`latent_moe`](https://zaychikliu.github.io/lm-hub/#results?run=latent_moe) | `moe` | 2.516 | +0.233 | 7.3% | 15.1% | 42,976 |
+| 70 | [`hybrid_kda_mla_3_1`](https://zaychikliu.github.io/lm-hub/#results?run=hybrid_kda_mla_3_1) | `hybrid` | 2.520 | +0.236 | 9.4% | 13.0% | 54,876 |
+| 71 | [`kda_hybrid`](https://zaychikliu.github.io/lm-hub/#results?run=kda_hybrid) | `hybrid` | 2.520 | +0.236 | 9.4% | 13.0% | 54,876 |
+| 72 | [`loop_engram_moe`](https://zaychikliu.github.io/lm-hub/#results?run=loop_engram_moe) | `looped` | 2.521 | +0.237 | 12.5% | 15.1% | 33,168 |
 | 73 | [`t3_hybrid_kda_dsa_moe`](https://zaychikliu.github.io/lm-hub/#results?run=t3_hybrid_kda_dsa_moe) | `hybrid` | 2.528 | +0.245 | 12.0% | 7.3% | 46,360 |
 | 74 | [`qwen3_next_hybrid`](https://zaychikliu.github.io/lm-hub/#results?run=qwen3_next_hybrid) | `hybrid` | 2.538 | +0.255 | 7.8% | 5.7% | 49,196 |
 | 75 | [`loop_deeploop`](https://zaychikliu.github.io/lm-hub/#results?run=loop_deeploop) | `looped` | 2.592 | +0.308 | 13.5% | 10.4% | 18,072 |
@@ -149,7 +150,7 @@ v0.6 已注册 **258 个预设、29 种优化器、16 个插件、16 组消融�
 | 91 | [`loop_circle`](https://zaychikliu.github.io/lm-hub/#results?run=loop_circle) | `looped` | 2.819 | +0.536 | 5.7% | 14.1% | 17,809 |
 | 92 | [`rwkv7`](https://zaychikliu.github.io/lm-hub/#results?run=rwkv7) | `linear` | 2.833 | +0.549 | 4.7% | 0.0% | 47,568 |
 | 93 | [`loop_ouro`](https://zaychikliu.github.io/lm-hub/#results?run=loop_ouro) | `looped` | 2.835 | +0.552 | 2.6% | 10.4% | 17,521 |
-| 94 | [`loop_foil`](https://zaychikliu.github.io/lm-hub/#results?run=loop_foil) | `looped` | 2.846 | +0.563 | 7.8% | 7.3% | 10,128 |
+| 94 | [`loop_foil`](https://zaychikliu.github.io/lm-hub/#results?run=loop_foil) | `looped` | 2.846 | +0.562 | 7.8% | 7.3% | 10,128 |
 | 95 | [`loop_mor`](https://zaychikliu.github.io/lm-hub/#results?run=loop_mor) | `looped` | 2.886 | +0.603 | 4.7% | 13.0% | 17,521 |
 | 96 | [`mamba3`](https://zaychikliu.github.io/lm-hub/#results?run=mamba3) | `linear` | 2.898 | +0.614 | 5.7% | 0.0% | 31,792 |
 | 97 | [`stable_gdn2`](https://zaychikliu.github.io/lm-hub/#results?run=stable_gdn2) | `linear` | 2.901 | +0.618 | 5.7% | 0.0% | 46,064 |
@@ -162,7 +163,7 @@ v0.6 已注册 **258 个预设、29 种优化器、16 个插件、16 组消融�
 | 104 | [`dsa_moe`](https://zaychikliu.github.io/lm-hub/#results?run=dsa_moe) | `sparse` | 3.153 | +0.870 | 3.1% | 8.3% | 30,704 |
 | 105 | [`dsa`](https://zaychikliu.github.io/lm-hub/#results?run=dsa) | `sparse` | 3.337 | +1.054 | 0.0% | 6.2% | 31,600 |
 | 106 | [`grug_moe_ihc`](https://zaychikliu.github.io/lm-hub/#results?run=grug_moe_ihc) | `moe` | 3.458 | +1.174 | 15.6% | 3.1% | 42,085 |
-| 107 | [`derf_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=derf_gqa) | `others` | 3.795 | +1.512 | 0.0% | 0.0% | 48,041 |
+| 107 | [`derf_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=derf_gqa) | `others` | 3.821 | +1.537 | 0.0% | 0.0% | 48,177 |
 | 108 | [`grug_moe_simplehc`](https://zaychikliu.github.io/lm-hub/#results?run=grug_moe_simplehc) | `moe` | 3.970 | +1.687 | 3.6% | 12.5% | 39,320 |
 | 109 | [`grug_moe`](https://zaychikliu.github.io/lm-hub/#results?run=grug_moe) | `moe` | 4.116 | +1.833 | 5.7% | 9.4% | 42,512 |
 | 110 | [`grug_moe_mhc`](https://zaychikliu.github.io/lm-hub/#results?run=grug_moe_mhc) | `moe` | 4.208 | +1.925 | 5.7% | 13.5% | 36,112 |
@@ -262,17 +263,17 @@ sbatch launch/slurm.sbatch
 | **理论成本** | 零权重分配 `FakeTensorMode` 全算子计数，包含已支持优化器的更新代理开销 |
 | **三维度披露** | 同步报告 `params_total`、`params_active`、`params_effective`、每 Token KV 与固定状态字节 |
 | **一致与稳定** | 线性算子 FP32 分块 vs 递归误差 `< 1e-4` + 批不变性 + 训练遥测 |
-| **层级诚实披露** | 当前已运行实验属于 **T0 Micro-CPU Reference（60 步）**；`T2-50B`（`configs/scaling/t2_50b.json`）与 `T3`（`10²⁰` FLOPs，`configs/scaling/t3.json`）均为开放认领计划 |
+| **层级诚实披露** | 当前已运行实验属于 **T0 Micro-CPU Reference（60 步）**；`T2-50B`（`configs/scaling/t2_50b.json`）、`T3`（`10²⁰` FLOPs，`configs/scaling/t3.json`）与 `Fixed-TPP`（`configs/scaling/fixed_tpp_ladder.json`）均为开放认领计划 |
 
 ## 竞技场、签名 Gym 与贡献方式
 
-1. **提出新方法或认领 T3 格子**，通过 [GitHub Issue 表单](https://github.com/ZaychikLiu/lm-hub/issues/new/choose) 预登记插件或认领 `configs/scaling/t3.json` 中的扩展单元。
+1. **提出新方法或认领扩展格子**，通过 [GitHub Issue 表单](https://github.com/ZaychikLiu/lm-hub/issues/new/choose) 预登记插件或认领 `configs/scaling/t3.json` / `configs/scaling/fixed_tpp_ladder.json` 中的扩展单元。
 2. **使用签名 Gym 沙箱测试**，调用 `python3 -m lmhub gym-demo` 或 8 个标准 MCP 工具（`list_methods`、`audit_candidate`、`calibrate_candidate`、`submit_candidate_run`、`get_budget`、`list_runs`、`compare_against_noise_floor`、`verify_evidence`）完成算力预算锁、多步 dev 验证与 HMAC 凭据签发。
 3. **核验并提交 Pull Request**，运行 `audit-run`、`export-run --check` 与 `check-public` 通过后向主仓库发起 PR，详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ## 路线图与社区
 
-- **开放 `T2-50B` 与 `T3`（`10²⁰` FLOPs）扩展矩阵**：在 Dense、MoE、KDA–DSA 与 Looped 家族上认领实验单元（`configs/scaling/t2_50b.json`、`configs/scaling/t3.json`），结合 completeP 深度/宽度超参迁移与数据受限幂律拟合后推进至 `T4` / `T5` 与留出测试 `C200`。
+- **开放 `T2-50B`、`T3`（`10²⁰` FLOPs）与 `Fixed-TPP` 扩展矩阵**：在 Dense、MoE、Linear/SSM、Hybrid、Residual 与 Looped 家族上认领实验单元（`configs/scaling/t2_50b.json`、`configs/scaling/t3.json`、`configs/scaling/fixed_tpp_ladder.json`），结合 Universal Scaling 轨迹坍缩（`lmhub/scaling/universal.py`）、定理 1 时程缩放（`lmhub/scaling/batch_lr.py`）与 completeP/μP 深度/宽度超参迁移后推进至 `T4` / `T5` 与留出测试 `C200`。
 - **算子与 TPU 后端**：`lmhub/backends/kernels.py` 与 `tpu_kernels.py` 提供矩形因果注意力核验、稀疏 `FlexAttention` 钩子、XLA 分桶与 `FakeTensorMode` 安全回退。
 - **参与交流**：[GitHub Issues](https://github.com/ZaychikLiu/lm-hub/issues) · [Pull Requests](https://github.com/ZaychikLiu/lm-hub/pulls) · [行为准则](CODE_OF_CONDUCT.md) · [安全规范](SECURITY.md)。
 
@@ -283,7 +284,7 @@ sbatch launch/slurm.sbatch
   title   = {LM Hub: The Zero-Committee Architecture Observatory},
   author  = {{LM Hub contributors}},
   year    = {2026},
-  version = {0.6.0},
+  version = {0.8.0},
   url     = {https://github.com/ZaychikLiu/lm-hub}
 }
 ```

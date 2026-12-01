@@ -24,10 +24,10 @@
   "internetUsed": false,
   "llms": [],
   "methodId": "hydra",
-  "modelHash": "71f6243d999b61eb",
+  "modelHash": "d6c145c342555727",
   "noveltySummary": "Combines Full AttnRes, Canon A-D taps, [2,3]-gram depth-source memory, and dense Canon-D or causal-capacity MoE FFN.",
   "protocolHash": "8e4acb482a21d802e7d91d26902e4c33c244bab789de921f919750e2c29d264b",
-  "record_fingerprint": "ab56659f4a5af9f91d4018ad8630b3ac11b7157904d369afa78a834b4adf31b6",
+  "record_fingerprint": "78367d0e58105820ea0db7e4fa8e9bd7a6e568353d38b2038adedec5168caa12",
   "researchers": [],
   "runIds": [
     "t0_v2_hydra"
@@ -40,11 +40,11 @@
   "track": "dense",
   "verification": "t0-measured",
   "verificationMetrics": {
-    "dev_bpb": 2.1096595833388148,
-    "fairness_badge": "DISQUALIFIED",
+    "dev_bpb": 2.10966,
+    "fairness_badge": "ADMITTED",
     "flops_per_token": 526021.375,
-    "induction_acc": 0.15104166666666666,
-    "mds6_composite": 0.23567908482951672,
+    "induction_acc": 0.151042,
+    "mds6_composite": 0.243924,
     "mqar_acc": 0.125,
     "params_total": 59400
   }

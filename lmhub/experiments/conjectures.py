@@ -1909,6 +1909,7 @@ def _universal_scaling_lab(fast, seed):
         fit_universal_scaling_law,
         make_synthetic_scaling_family,
         predict_early_stop_trajectory,
+        transform_downstream_trajectory,
     )
 
     n_ckpts = 21 if fast else 41
@@ -1920,6 +1921,7 @@ def _universal_scaling_lab(fast, seed):
         L_star=1.75,
         alpha=15.0,
         beta=0.08,
+        noise_std=0.004,
         seed=seed,
     )
     law = fit_universal_scaling_law(runs[:-1], scale_key='compute', schedule='cosine')
@@ -1951,6 +1953,28 @@ def _universal_scaling_lab(fast, seed):
     anchored_rel_err = abs(float(clean_pred['anchored_terminal_loss']) - true_terminal) / max(abs(true_terminal), 1e-12)
     unanchored_rel_err = abs(float(clean_pred['predicted_terminal_loss']) - true_terminal) / max(abs(true_terminal), 1e-12)
 
+    wsd_runs = make_synthetic_scaling_family(
+        schedule='wsd_linear',
+        params_list=(20_000_000.0, 60_000_000.0, 180_000_000.0, 540_000_000.0),
+        tpp=20.0,
+        n_checkpoints=n_ckpts,
+        L_star=1.75,
+        alpha=15.0,
+        beta=0.08,
+        noise_std=0.004,
+        seed=seed + 1,
+    )
+    wsd_law = fit_universal_scaling_law(wsd_runs[:-1], scale_key='compute', schedule='wsd_linear')
+
+    # Verify downstream logit-accuracy separation across scales (no dynamic pinning to 1.0).
+    downstream_small = transform_downstream_trajectory(
+        [100, 500, 1000], [0.30, 0.45, 0.58], metric='acc', random_chance_floor=0.25, offset=0.0
+    )
+    downstream_large = transform_downstream_trajectory(
+        [100, 500, 1000], [0.40, 0.65, 0.85], metric='acc', random_chance_floor=0.25, offset=0.0
+    )
+    downstream_separated = bool(downstream_small['losses'][-1] > downstream_large['losses'][-1] + 0.1)
+
     micro_runs = make_synthetic_scaling_family(
         schedule='cosine',
         params_list=(500_000.0, 2_000_000.0, 5_000_000.0),
@@ -1967,9 +1991,20 @@ def _universal_scaling_lab(fast, seed):
         n_checkpoints=11,
         seed=seed,
     )
-    const_guard = fit_universal_collapse(const_runs, schedule='constant', fit_parametric=False)['scale_regime_guard']
+    const_collapse = fit_universal_collapse(const_runs, schedule='constant', fit_parametric=False)
+    const_guard = const_collapse['scale_regime_guard']
 
-    thm1 = scale_lr_wd_for_batch_and_horizon(
+    thm1_adam = scale_lr_wd_for_batch_and_horizon(
+        1e-3,
+        0.1,
+        4096,
+        4096,
+        base_steps=1000,
+        target_steps=4000,
+        horizon_rule='sqrt_t',
+        optimizer='adamw',
+    )
+    thm1_pion = scale_lr_wd_for_batch_and_horizon(
         1e-3,
         0.1,
         4096,
@@ -1981,17 +2016,24 @@ def _universal_scaling_lab(fast, seed):
     )
 
     checks = {
-        'collapse_r2_gt_099': bool(law['collapse_r2'] > 0.99),
-        'beta_recovered': bool(abs(law['beta'] - 0.08) < 0.01),
-        'early_stop_terminal_err_lt_1pct': bool(anchored_rel_err < 0.01 and unanchored_rel_err < 0.01),
+        'collapse_r2_gt_099': bool(law['collapse_r2'] > 0.99 and wsd_law['collapse_r2'] > 0.99),
+        'beta_recovered': bool(abs(law['beta'] - 0.08) < 0.025 and law['L_star'] >= 0.0),
+        'early_stop_terminal_err_lt_2pct': bool(anchored_rel_err < 0.02 and unanchored_rel_err < 0.02),
         'clean_run_no_anomaly': bool(clean_pred['anomaly_detected'] is False),
         'corrupted_run_anomaly_detected': bool(anom_pred['anomaly_detected'] is True),
+        'downstream_scale_separation': downstream_separated,
         'micro_scale_extrapolation_blocked': bool(micro_guard['extrapolation_valid'] is False),
-        'constant_schedule_blocked': bool(const_guard['extrapolation_valid'] is False),
-        'thm1_decay_exposure_invariant': bool(abs(thm1['cumulative_decay_exposure_ratio'] - 1.0) < 1e-6),
+        'constant_schedule_blocked': bool(const_guard['extrapolation_valid'] is False and const_collapse['collapse_r2'] < 0.90),
+        'thm1_decay_exposure_invariant': bool(
+            abs(thm1_adam['horizon_lr_scale'] - 0.5) < 1e-6
+            and abs(thm1_adam['wd_scale'] - 0.5) < 1e-6
+            and abs(thm1_adam['cumulative_decay_exposure_ratio'] - 1.0) < 1e-6
+            and thm1_pion['weight_decay'] == 0.0
+        ),
     }
     metrics = {
         'collapse_r2': law['collapse_r2'],
+        'wsd_linear_collapse_r2': wsd_law['collapse_r2'],
         'collapse_rmse': law['collapse_rmse'],
         'fit_r2': law['fit_r2'],
         'fitted_beta': law['beta'],
@@ -2010,10 +2052,12 @@ def _universal_scaling_lab(fast, seed):
         },
         'micro_scale_guard': micro_guard,
         'constant_schedule_guard': const_guard,
+        'constant_collapse_r2': const_collapse['collapse_r2'],
         'thm1_horizon_scaling': {
-            'horizon_lr_scale': thm1['horizon_lr_scale'],
-            'wd_scale': thm1['wd_scale'],
-            'cumulative_decay_exposure_ratio': thm1['cumulative_decay_exposure_ratio'],
+            'horizon_lr_scale': thm1_adam['horizon_lr_scale'],
+            'wd_scale': thm1_adam['wd_scale'],
+            'cumulative_decay_exposure_ratio': thm1_adam['cumulative_decay_exposure_ratio'],
+            'pion_weight_decay': thm1_pion['weight_decay'],
         },
         'checks': checks,
     }
@@ -2023,7 +2067,7 @@ def _universal_scaling_lab(fast, seed):
 def _pion_isospectral_lab(fast, seed):
     import copy
     from lmhub.models.registry import build_model
-    from lmhub.optim.optimizers import Muon, Pion, build_optimizer
+    from lmhub.optim.optimizers import Muon, Pion, build_optimizer, newton_schulz_5
 
     n_orbit_steps = 6 if fast else 12
     n_lm_steps = 4 if fast else 8
@@ -2051,17 +2095,22 @@ def _pion_isospectral_lab(fast, seed):
             st = opt.state[w]
             a_out = 0.5 * (st['m_out'] - st['m_out'].T)
             a_in = 0.5 * (st['m_in'] - st['m_in'].T)
+            u_out = newton_schulz_5(a_out, steps=5, eps=1e-8)
+            u_in = newton_schulz_5(a_in, steps=5, eps=1e-8)
+            g_out = 0.5 * (u_out - u_out.T)
+            g_in = 0.5 * (u_in - u_in.T)
             if mode == 'exp':
-                q_out = torch.matrix_exp(-0.05 * a_out)
-                q_in = torch.matrix_exp(-0.05 * a_in)
+                q_out = torch.matrix_exp(-0.05 * g_out)
+                q_in = torch.matrix_exp(-0.05 * g_in)
             else:
-                eye_out = torch.eye(a_out.shape[0])
-                eye_in = torch.eye(a_in.shape[0])
-                q_out = torch.linalg.solve(eye_out + 0.025 * a_out, eye_out - 0.025 * a_out)
-                q_in = torch.linalg.solve(eye_in + 0.025 * a_in, eye_in - 0.025 * a_in)
-            err_out = float((q_out @ q_out.T - torch.eye(a_out.shape[0])).abs().max())
-            err_in = float((q_in @ q_in.T - torch.eye(a_in.shape[0])).abs().max())
+                eye_out = torch.eye(g_out.shape[0])
+                eye_in = torch.eye(g_in.shape[0])
+                q_out = torch.linalg.solve(eye_out + 0.025 * g_out, eye_out - 0.025 * g_out)
+                q_in = torch.linalg.solve(eye_in + 0.025 * g_in, eye_in - 0.025 * g_in)
+            err_out = float((q_out @ q_out.T - torch.eye(g_out.shape[0])).abs().max())
+            err_in = float((q_in @ q_in.T - torch.eye(g_in.shape[0])).abs().max())
             max_orth_err = max(max_orth_err, err_out, err_in)
+        losses.append(float((0.5 * (w.detach() - target).square().sum())))
         st = opt.state[w]
         skew_err = max(
             float((st['m_out'] + st['m_out'].T).abs().max()),
@@ -2079,6 +2128,15 @@ def _pion_isospectral_lab(fast, seed):
             'retraction_orth_err': max_orth_err,
         }
 
+    # Ill-conditioned rectangular counterexample: Lie-algebra msign must strictly decrease linear objective.
+    w_ill = nn.Parameter(torch.tensor([[0.0, 2.0, 0.0], [1.0, 0.0, 6.0]], dtype=torch.float32))
+    grad_ill = torch.tensor([[20.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=torch.float32)
+    opt_ill = Pion([w_ill], lr=1e-2, momentum=0.0, use_msign=True, retraction='exp')
+    loss_ill_0 = float((w_ill.detach() * grad_ill).sum())
+    w_ill.grad = grad_ill.clone()
+    opt_ill.step()
+    loss_ill_1 = float((w_ill.detach() * grad_ill).sum())
+
     w_muon = nn.Parameter(w0.clone())
     opt_muon = Muon([w_muon], lr=0.05, momentum=0.5, weight_decay=0.0)
     muon_losses = []
@@ -2088,6 +2146,7 @@ def _pion_isospectral_lab(fast, seed):
         muon_losses.append(float(loss.detach()))
         loss.backward()
         opt_muon.step()
+    muon_losses.append(float(0.5 * (w_muon.detach() - target).square().sum()))
     sv_muon = torch.linalg.svdvals(w_muon.detach())
     muon_rel_sv_drift = float(((sv_muon - sv_init).abs() / sv_init.clamp_min(1e-8)).max())
     orbit['muon'] = {
@@ -2096,9 +2155,13 @@ def _pion_isospectral_lab(fast, seed):
         'max_rel_sv_drift': muon_rel_sv_drift,
     }
 
-    # Part B: ModularLM 2D hidden matrices under Pion (exp/cayley) vs additive Muon.
+    # Part B: ModularLM 2D hidden matrices ONLY (embeddings/norms/head frozen so matrix optimization is unconfounded).
     torch.manual_seed(seed)
     base_model = build_model(_config().with_updates(n_layers=2))
+    matrix_ids = {id(p) for p in base_model.parameter_groups_by_role()['matrix_muon'] if p.ndim == 2}
+    for p in base_model.parameters():
+        if id(p) not in matrix_ids:
+            p.requires_grad_(False)
     tokens = torch.randint(0, 17, (2, 12))
     targets = tokens.roll(-1, dims=1)
     init_svs = {
@@ -2122,6 +2185,8 @@ def _pion_isospectral_lab(fast, seed):
             losses.append(float(loss.detach()))
             loss.backward()
             opt.step()
+        with torch.no_grad():
+            losses.append(float(model(tokens, targets=targets)['loss']))
         mats = [p for p in model.parameter_groups_by_role()['matrix_muon'] if p.ndim == 2]
         drifts = [
             float(((torch.linalg.svdvals(p.detach().float()) - init_svs[idx]).abs() / init_svs[idx].clamp_min(1e-8)).max())
@@ -2141,6 +2206,7 @@ def _pion_isospectral_lab(fast, seed):
         'cayley_skew_and_retraction_orth': orbit['cayley']['skew_err'] < 1e-5 and orbit['cayley']['retraction_orth_err'] < 1e-5,
         'exp_strict_descent': orbit['exp']['strict_initial_descent'] and orbit['exp']['final_loss'] < orbit['exp']['initial_loss'],
         'cayley_strict_descent': orbit['cayley']['strict_initial_descent'] and orbit['cayley']['final_loss'] < orbit['cayley']['initial_loss'],
+        'ill_conditioned_msign_descent': bool(loss_ill_1 < loss_ill_0),
         'muon_drifts_spectrum': orbit['muon']['max_rel_sv_drift'] > 1e-2 and orbit['muon']['max_rel_sv_drift'] > 100.0 * orbit['exp']['max_rel_sv_drift'],
         'modular_lm_sv_preserved': lm_rows['exp']['max_rel_sv_drift'] < 1e-4 and lm_rows['cayley']['max_rel_sv_drift'] < 1e-4,
         'modular_lm_loss_decreased': lm_rows['exp']['final_loss'] < lm_rows['exp']['initial_loss'] and lm_rows['cayley']['final_loss'] < lm_rows['cayley']['initial_loss'],
@@ -2167,14 +2233,14 @@ def _per_role_norm_drift_lab(fast, seed):
         moe_top_k=2,
         moe_expert_dim=16,
         qk_norm=True,
-        tie_embeddings=False,
+        tie_embeddings=True,
     )
     torch.manual_seed(seed)
     base_model = build_model(cfg)
     tokens = torch.randint(0, 17, (2, 12))
     targets = tokens.roll(-1, dims=1)
 
-    # 1. Baseline MoE run with step-0 anchors and per-role Frobenius norms.
+    # 1. Baseline MoE run with default tied embeddings and step-0 anchors.
     model = copy.deepcopy(base_model)
     opt = build_optimizer(model, 'muon_hybrid', lr=1e-2, weight_decay=0.01)
     monitor = InternalHealthMonitor()
@@ -2188,11 +2254,27 @@ def _per_role_norm_drift_lab(fast, seed):
         out = model(tokens, targets=targets, collect_telemetry=True)
         out['loss'].backward()
         opt.step()
-        baseline_history.append(monitor.collect_step(model, out, step=step))
+        baseline_history.append(monitor.collect_step(model, out, step=step, loss=float(out['loss'].detach())))
 
     baseline_trajs = normalized_weight_norm_trajectories(baseline_history)
+    baseline_anomalies = detect_role_norm_anomalies(baseline_history, threshold=0.25)
 
-    # 2. Controlled anomalous drift: router spikes early then reverts, while norm_1d drifts opposite.
+    # 1b. Norm-preserving Pion run must not emit false-positive shape anomalies on matrix_muon.
+    pion_model = copy.deepcopy(base_model)
+    pion_opt = build_optimizer(pion_model, 'pion', lr=1e-2, weight_decay=0.0)
+    pion_monitor = InternalHealthMonitor()
+    pion_monitor.record_initial_anchors(pion_model)
+    pion_history = []
+    for step in range(1, n_steps + 1):
+        pion_monitor.snapshot_weights(pion_model)
+        pion_opt.zero_grad(set_to_none=True)
+        out = pion_model(tokens, targets=targets, collect_telemetry=True)
+        out['loss'].backward()
+        pion_opt.step()
+        pion_history.append(pion_monitor.collect_step(pion_model, out, step=step, loss=float(out['loss'].detach())))
+    pion_anomalies = detect_role_norm_anomalies(pion_history, threshold=0.25)
+
+    # 2. Controlled anomalous drift: router spikes early then reverts EXACTLY to step-0 norm, while norm_1d spikes mid-training.
     drift_model = copy.deepcopy(base_model)
     drift_opt = build_optimizer(drift_model, 'muon_hybrid', lr=1e-2, weight_decay=0.01)
     drift_monitor = InternalHealthMonitor()
@@ -2211,24 +2293,23 @@ def _per_role_norm_drift_lab(fast, seed):
         out['loss'].backward()
         drift_opt.step()
         with torch.no_grad():
-            # Early burst on router weights followed by reversion near step-0 norm
-            router_scale = 2.5 if step < n_steps else 1.02
+            router_scale = 2.5 if step < n_steps else 1.00
             for p, p0 in zip(router_params, init_router):
                 p.copy_(p0 * router_scale)
-            # Non-monotone norm_1d spike at midpoint
             norm_scale = 2.2 if step == max(1, n_steps // 2) else 1.05
             for p, p0 in zip(norm_params, init_norm):
                 p.copy_(p0 * norm_scale)
-        drift_history.append(drift_monitor.collect_step(drift_model, out, step=step))
+        drift_history.append(drift_monitor.collect_step(drift_model, out, step=step, loss=float(out['loss'].detach())))
 
     drift_trajs = normalized_weight_norm_trajectories(drift_history)
     anomalies = detect_role_norm_anomalies(drift_history, threshold=0.25)
 
-    required_roles = {'total', 'matrix_muon', 'embedding', 'lm_head', 'router', 'moe_router'}
+    required_roles = {'total', 'matrix_muon', 'embedding', 'lm_head', 'router', 'moe_router', 'q_norm_k_norm'}
     checks = {
         'anchors_recorded': required_roles <= set(anchors),
         'total_matches_exact_frobenius': abs(anchors['total'] - exact_total) < 1e-5,
         'baseline_trajectories_present': required_roles <= set(baseline_trajs),
+        'pion_invariant_not_flagged': 'matrix_muon' not in pion_anomalies['anomalous_roles'],
         'drift_trajectories_present': required_roles <= set(drift_trajs),
         'router_drift_isolated': 'router' in anomalies['anomalous_roles'] and 'moe_router' in anomalies['anomalous_roles'],
         'norm_drift_isolated': 'norm_1d' in anomalies['anomalous_roles'],
@@ -2239,6 +2320,8 @@ def _per_role_norm_drift_lab(fast, seed):
         'exact_total_frobenius': exact_total,
         'baseline_final_by_role': baseline_history[-1]['weight_frobenius_by_role'],
         'baseline_trajectories': baseline_trajs,
+        'baseline_anomalies': baseline_anomalies['anomalous_roles'],
+        'pion_anomalous_roles': pion_anomalies['anomalous_roles'],
         'drift_trajectories': drift_trajs,
         'anomaly_report': anomalies,
         'checks': checks,

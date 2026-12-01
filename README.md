@@ -33,10 +33,10 @@
 
 ## Highlights
 
-Version 0.7 registers **258 presets, 30 optimizers, 16 plugins, 20 ablation suites, 16 hardware profiles, 45 verification labs, and 110 T0-v2 IsoFLOP candidates**. Preset registration establishes audited mechanism specifications, not completed cluster benchmarks.
+Version 0.8 registers **258 presets, 30 optimizers, 16 plugins, 20 ablation suites, 16 hardware profiles, 45 verification labs, and 110 T0-v2 IsoFLOP candidates**. Preset registration establishes audited mechanism specifications, not completed cluster benchmarks.
 
-- **Frontier sequence, positional &amp; depth mechanisms (`258` presets + `16` `method.json` plugins)** — includes `hydra`, `canon_depth_lab`, `ngram_canon_attnres`, `sconv_out`, `sconv_dynamic_out`, `mla_qknorm`, `mla_nope_qknorm`, `ihc` (Inner Hyper-Connections), `gdn_hybrid_swa512`, `gdn_hybrid_1_1`, `pko_gqa`, and the `grug_moe` residual family (`hc`, `mhc`, `simplehc`, `ihc`), alongside `chunk_attn`, `irope`/`ssmax`/`yarn_mscale`, `SequentialMTPModule`, `PoPE` + CLA/CED, and `PatchEmbedProjector`.
-- **30 optimizers (`Pion` &amp; `MuonH`), `T0-v2` &amp; fail-closed compute protocol (`±1%` preflight, `±2%` cumulative)** — adds spectrum-preserving `Pion` (`pion`, orthogonal-equivalence updates via skew-symmetric momentum + `exp`/`cayley` retraction) alongside `muonh`, `psgd_kron`, `shampoo_hybrid`, `polar_express_hybrid`, and `newton_muon`; enforces `FairnessLedger` anti-circularity admission, `MDS-6` (`lmhub-diag-v1`), `paired_clustered_bootstrap`, `compare_against_noise_floor`, `lmhub-run-audit-v1`, per-role Frobenius norm telemetry (`weight_frobenius_by_role`, `detect_role_norm_anomalies`), `SpikeForensicsTracker`, KV-cache quantization, and PTQ simulation.
+- **Frontier sequence, positional &amp; depth mechanisms (`258` presets + `16` `method.json` plugins)** — includes `hydra`, `canon_depth_lab`, `ngram_canon_attnres`, `sconv_out`, `sconv_dynamic_out`, `mla_qknorm`, `mla_nope_qknorm`, `ihc` (Identity Hyper-Connections), `gdn_hybrid_swa512`, `gdn_hybrid_1_1`, `pko_gqa`, and the `grug_moe` residual family (`hc`, `mhc`, `simplehc`, `ihc`), alongside `chunk_attn`, `irope`/`ssmax`/`yarn_mscale`, `SequentialMTPModule`, `PoPE` + CLA/CED, and `PatchEmbedProjector`.
+- **30 optimizers (`Pion` &amp; `MuonH`), `T0-v2` &amp; fail-closed compute protocol (`±1%` preflight, `±2%` cumulative)** — fixes Lie-algebra `msign` descent in `Pion` (`pion`, orthogonal-equivalence updates via skew-symmetric momentum + `exp`/`cayley` retraction), alongside `muonh`, `psgd_kron`, `shampoo_hybrid`, `polar_express_hybrid`, and `newton_muon`; enforces `FairnessLedger` protocol validity decoupled from effect direction (`ANCHOR` / `ADMITTED` / `WITHIN_NOISE` / `INFERIOR` / `DISQUALIFIED`), seed-clustered CRN pairing, pre-clip gradient norm gates, `MDS-6` (`lmhub-diag-v1`), per-role Frobenius norm telemetry, `SpikeForensicsTracker`, causal KV-cache quantization, and PTQ simulation.
 - **Universal Scaling Law, Fixed-TPP open ladder &amp; micro-throughput harness** — adds closed-form $\Phi(x)$ trajectory collapse &amp; 20% early-stop forecasting (`lmhub/scaling/universal.py`, `lmhub universal-fit`), Theorem-1 $\sqrt{T}$ / `completep` horizon LR/WD scaling (`lmhub/scaling/batch_lr.py`), the `80`-cell open `Fixed-TPP` ladder (`configs/scaling/fixed_tpp_ladder.json`), and local synthetic micro-throughput benchmarking (`lmhub throughput`).
 - **RLVR, post-training, Eagle-3 decoding &amp; systems ceilings (`16` hardware profiles)** — `DPO`, `SimPO`, `ORPO`, `Implicit PRM`, `Decoupled GAE`, `OPO`, `Sampled OPD`, `Generalized JSD`, `Tail SFT`, `rsLoRA`/`DoRA`/`LoRA+`, `Eagle3DraftHead` TTT unroll + tree speculative verification, `BoundedPrefixCacheSimulator`, `vera_rubin_nvl72` &amp; `tpu_v7_ironwood`, CP strategy comparison, EP all-to-all roofline, and Sarathi chunked goodput.
 - **Dispatchable kernel &amp; TPU stack + developer CLI UX** — `dispatch_attention` (rectangular causal parity + `FakeTensorMode` reference safety), `tpu_splash_attention` + XLA bucket padding, opt-in `--speedups exact` (`check-speedups`), `lmhub megatron-export`, `launch/scaling/`, `lmhub doctor`, `lmhub diff`, `lmhub new-method`, `lmhub merge-checkpoints`, `prepare.py`, and `Makefile` workflows.
@@ -60,75 +60,75 @@ Explore IsoFLOP learning curves, synchronized step replay with FLIP rank animati
 | 1 | [`canon_depth_lab`](https://zaychikliu.github.io/lm-hub/#results?run=canon_depth_lab) | `residual` | 2.041 | -0.242 | 15.1% | 14.6% | 44,528 |
 | 2 | [`attnres_full_canon_abcd`](https://zaychikliu.github.io/lm-hub/#results?run=attnres_full_canon_abcd) | `residual` | 2.042 | -0.241 | 13.5% | 16.7% | 44,536 |
 | 3 | [`attnres_canon_abcd`](https://zaychikliu.github.io/lm-hub/#results?run=attnres_canon_abcd) | `residual` | 2.053 | -0.230 | 15.1% | 14.6% | 45,896 |
-| 4 | [`hydra`](https://zaychikliu.github.io/lm-hub/#results?run=hydra) | `residual` | 2.110 | -0.174 | 12.5% | 15.1% | 59,400 |
-| 5 | [`stickbreaking_attn`](https://zaychikliu.github.io/lm-hub/#results?run=stickbreaking_attn) | `others` | 2.117 | -0.166 | 13.5% | 11.5% | 42,848 |
-| 6 | [`ngram_canon_attnres`](https://zaychikliu.github.io/lm-hub/#results?run=ngram_canon_attnres) | `residual` | 2.130 | -0.154 | 16.1% | 14.6% | 52,376 |
-| 7 | [`hnet_chunk_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=hnet_chunk_gqa) | `memory` | 2.192 | -0.091 | 16.1% | 11.5% | 72,065 |
-| 8 | [`sconv_dynamic_out`](https://zaychikliu.github.io/lm-hub/#results?run=sconv_dynamic_out) | `others` | 2.197 | -0.086 | 15.1% | 14.1% | 47,200 |
-| 9 | [`gated_attention_headwise`](https://zaychikliu.github.io/lm-hub/#results?run=gated_attention_headwise) | `others` | 2.222 | -0.061 | 16.7% | 14.6% | 47,968 |
-| 10 | [`attnres`](https://zaychikliu.github.io/lm-hub/#results?run=attnres) | `residual` | 2.236 | -0.047 | 15.6% | 14.1% | 43,880 |
-| 11 | [`sconv_out`](https://zaychikliu.github.io/lm-hub/#results?run=sconv_out) | `others` | 2.242 | -0.041 | 15.1% | 13.5% | 47,456 |
-| 12 | [`block_attnres`](https://zaychikliu.github.io/lm-hub/#results?run=block_attnres) | `residual` | 2.258 | -0.025 | 15.1% | 13.0% | 45,032 |
-| 13 | [`yoco`](https://zaychikliu.github.io/lm-hub/#results?run=yoco) | `kv_friendly` | 2.262 | -0.022 | 10.4% | 12.5% | 49,376 |
-| 14 | [`mamba2`](https://zaychikliu.github.io/lm-hub/#results?run=mamba2) | `linear` | 2.263 | -0.020 | 14.6% | 17.2% | 59,760 |
-| 15 | [`denseformer_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=denseformer_gqa) | `residual` | 2.266 | -0.017 | 18.2% | 16.7% | 46,376 |
-| 16 | [`laurel_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=laurel_gqa) | `residual` | 2.267 | -0.017 | 14.1% | 14.1% | 45,792 |
-| 17 | [`gemma4_hybrid`](https://zaychikliu.github.io/lm-hub/#results?run=gemma4_hybrid) | `hybrid` | 2.267 | -0.016 | 12.5% | 15.6% | 44,644 |
-| 18 | [`yoco_pp`](https://zaychikliu.github.io/lm-hub/#results?run=yoco_pp) | `kv_friendly` | 2.272 | -0.011 | 12.5% | 13.5% | 47,464 |
-| 19 | [`gated_attention`](https://zaychikliu.github.io/lm-hub/#results?run=gated_attention) | `others` | 2.274 | -0.009 | 12.5% | 13.0% | 47,712 |
-| 20 | [`situ_glu_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=situ_glu_gqa) | `others` | 2.278 | -0.006 | 14.1% | 14.1% | 46,304 |
-| 21 | [`ihc`](https://zaychikliu.github.io/lm-hub/#results?run=ihc) | `residual` | 2.283 | -0.000 | 14.1% | 15.1% | 44,341 |
-| 22 | [`dense_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=dense_gqa) | `baseline` | 2.283 | +0.000 | 17.7% | 12.5% | 47,456 |
-| 23 | [`residual_standard`](https://zaychikliu.github.io/lm-hub/#results?run=residual_standard) | `residual` | 2.283 | +0.000 | 17.7% | 12.5% | 47,456 |
-| 24 | [`powlu_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=powlu_gqa) | `others` | 2.284 | +0.001 | 12.5% | 15.1% | 47,084 |
-| 25 | [`qsa`](https://zaychikliu.github.io/lm-hub/#results?run=qsa) | `sparse` | 2.285 | +0.002 | 10.4% | 15.1% | 44,384 |
-| 26 | [`dense_mha`](https://zaychikliu.github.io/lm-hub/#results?run=dense_mha) | `baseline` | 2.285 | +0.002 | 15.1% | 14.1% | 46,560 |
-| 27 | [`gated_mla`](https://zaychikliu.github.io/lm-hub/#results?run=gated_mla) | `kv_friendly` | 2.292 | +0.009 | 10.4% | 10.9% | 39,168 |
-| 28 | [`cla_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=cla_gqa) | `kv_friendly` | 2.294 | +0.010 | 14.6% | 14.1% | 47,312 |
-| 29 | [`llama4_irope`](https://zaychikliu.github.io/lm-hub/#results?run=llama4_irope) | `hybrid` | 2.299 | +0.016 | 18.8% | 14.1% | 47,456 |
-| 30 | [`pko_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=pko_gqa) | `others` | 2.311 | +0.028 | 12.5% | 13.0% | 47,392 |
-| 31 | [`mla_nope_qknorm`](https://zaychikliu.github.io/lm-hub/#results?run=mla_nope_qknorm) | `kv_friendly` | 2.319 | +0.035 | 15.6% | 14.6% | 48,832 |
-| 32 | [`moba_hybrid`](https://zaychikliu.github.io/lm-hub/#results?run=moba_hybrid) | `hybrid` | 2.320 | +0.037 | 13.5% | 12.5% | 45,392 |
-| 33 | [`tpa`](https://zaychikliu.github.io/lm-hub/#results?run=tpa) | `kv_friendly` | 2.321 | +0.038 | 12.0% | 13.5% | 46,880 |
-| 34 | [`dense_mqa`](https://zaychikliu.github.io/lm-hub/#results?run=dense_mqa) | `kv_friendly` | 2.326 | +0.043 | 14.1% | 14.6% | 47,712 |
-| 35 | [`mhc`](https://zaychikliu.github.io/lm-hub/#results?run=mhc) | `residual` | 2.326 | +0.043 | 14.6% | 12.0% | 38,048 |
-| 36 | [`moe_attnres`](https://zaychikliu.github.io/lm-hub/#results?run=moe_attnres) | `moe` | 2.332 | +0.049 | 13.0% | 10.4% | 39,144 |
-| 37 | [`moba`](https://zaychikliu.github.io/lm-hub/#results?run=moba) | `sparse` | 2.335 | +0.051 | 12.0% | 14.1% | 44,704 |
-| 38 | [`gsa_qknorm`](https://zaychikliu.github.io/lm-hub/#results?run=gsa_qknorm) | `linear` | 2.338 | +0.055 | 12.5% | 15.1% | 43,120 |
-| 39 | [`mudd_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=mudd_gqa) | `residual` | 2.339 | +0.055 | 15.1% | 14.1% | 47,144 |
-| 40 | [`hymba`](https://zaychikliu.github.io/lm-hub/#results?run=hymba) | `hybrid` | 2.350 | +0.067 | 10.4% | 13.0% | 44,128 |
-| 41 | [`xsa`](https://zaychikliu.github.io/lm-hub/#results?run=xsa) | `others` | 2.351 | +0.067 | 10.9% | 17.2% | 47,456 |
-| 42 | [`simplehc`](https://zaychikliu.github.io/lm-hub/#results?run=simplehc) | `residual` | 2.351 | +0.068 | 16.7% | 13.5% | 43,112 |
-| 43 | [`gdn_hybrid_swa512`](https://zaychikliu.github.io/lm-hub/#results?run=gdn_hybrid_swa512) | `hybrid` | 2.354 | +0.070 | 15.1% | 9.4% | 52,584 |
-| 44 | [`hc`](https://zaychikliu.github.io/lm-hub/#results?run=hc) | `residual` | 2.359 | +0.076 | 13.0% | 10.9% | 41,504 |
-| 45 | [`mla`](https://zaychikliu.github.io/lm-hub/#results?run=mla) | `kv_friendly` | 2.369 | +0.086 | 8.9% | 10.4% | 38,400 |
-| 46 | [`seer`](https://zaychikliu.github.io/lm-hub/#results?run=seer) | `sparse` | 2.369 | +0.086 | 15.6% | 10.9% | 42,208 |
-| 47 | [`mhc_lite`](https://zaychikliu.github.io/lm-hub/#results?run=mhc_lite) | `residual` | 2.374 | +0.090 | 10.9% | 13.5% | 41,504 |
-| 48 | [`engram_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=engram_gqa) | `memory` | 2.374 | +0.091 | 0.5% | 9.4% | 55,808 |
-| 49 | [`dense_sssl`](https://zaychikliu.github.io/lm-hub/#results?run=dense_sssl) | `others` | 2.375 | +0.092 | 12.5% | 12.0% | 49,504 |
-| 50 | [`moe_aux_free`](https://zaychikliu.github.io/lm-hub/#results?run=moe_aux_free) | `moe` | 2.386 | +0.103 | 9.4% | 13.5% | 40,032 |
-| 51 | [`nsa`](https://zaychikliu.github.io/lm-hub/#results?run=nsa) | `sparse` | 2.393 | +0.110 | 10.4% | 14.1% | 26,384 |
-| 52 | [`parallax`](https://zaychikliu.github.io/lm-hub/#results?run=parallax) | `others` | 2.397 | +0.114 | 13.5% | 15.6% | 25,440 |
-| 53 | [`grug_moe_hc`](https://zaychikliu.github.io/lm-hub/#results?run=grug_moe_hc) | `moe` | 2.401 | +0.118 | 12.5% | 14.1% | 39,632 |
-| 54 | [`deepseek_v3_group_moe`](https://zaychikliu.github.io/lm-hub/#results?run=deepseek_v3_group_moe) | `moe` | 2.402 | +0.119 | 17.7% | 11.5% | 40,032 |
-| 55 | [`deltanet_hybrid`](https://zaychikliu.github.io/lm-hub/#results?run=deltanet_hybrid) | `hybrid` | 2.405 | +0.122 | 15.1% | 15.1% | 56,852 |
-| 56 | [`remoe`](https://zaychikliu.github.io/lm-hub/#results?run=remoe) | `moe` | 2.407 | +0.123 | 14.1% | 14.1% | 49,248 |
-| 57 | [`gdn_hybrid_swa`](https://zaychikliu.github.io/lm-hub/#results?run=gdn_hybrid_swa) | `hybrid` | 2.411 | +0.127 | 12.5% | 12.5% | 52,584 |
-| 58 | [`mla_qknorm`](https://zaychikliu.github.io/lm-hub/#results?run=mla_qknorm) | `kv_friendly` | 2.414 | +0.130 | 6.2% | 14.1% | 28,096 |
-| 59 | [`loop_prc`](https://zaychikliu.github.io/lm-hub/#results?run=loop_prc) | `looped` | 2.414 | +0.130 | 14.1% | 13.0% | 24,096 |
-| 60 | [`gdn_hybrid_1_1`](https://zaychikliu.github.io/lm-hub/#results?run=gdn_hybrid_1_1) | `hybrid` | 2.414 | +0.131 | 11.5% | 8.3% | 52,712 |
-| 61 | [`nanogpt_speedrun`](https://zaychikliu.github.io/lm-hub/#results?run=nanogpt_speedrun) | `residual` | 2.415 | +0.132 | 9.4% | 10.4% | 44,552 |
-| 62 | [`loop_fixed_recursive`](https://zaychikliu.github.io/lm-hub/#results?run=loop_fixed_recursive) | `looped` | 2.420 | +0.137 | 14.6% | 14.6% | 24,032 |
-| 63 | [`dense_full`](https://zaychikliu.github.io/lm-hub/#results?run=dense_full) | `baseline` | 2.452 | +0.169 | 8.9% | 13.5% | 50,656 |
+| 4 | [`ngram_canon_attnres`](https://zaychikliu.github.io/lm-hub/#results?run=ngram_canon_attnres) | `residual` | 2.078 | -0.206 | 16.7% | 14.6% | 52,376 |
+| 5 | [`hydra`](https://zaychikliu.github.io/lm-hub/#results?run=hydra) | `residual` | 2.110 | -0.174 | 12.5% | 15.1% | 59,400 |
+| 6 | [`stickbreaking_attn`](https://zaychikliu.github.io/lm-hub/#results?run=stickbreaking_attn) | `others` | 2.117 | -0.166 | 13.5% | 11.5% | 42,848 |
+| 7 | [`engram_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=engram_gqa) | `memory` | 2.172 | -0.111 | 15.1% | 12.0% | 55,808 |
+| 8 | [`hnet_chunk_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=hnet_chunk_gqa) | `memory` | 2.192 | -0.091 | 16.1% | 11.5% | 72,065 |
+| 9 | [`sconv_dynamic_out`](https://zaychikliu.github.io/lm-hub/#results?run=sconv_dynamic_out) | `others` | 2.197 | -0.086 | 15.1% | 14.1% | 47,200 |
+| 10 | [`gated_attention_headwise`](https://zaychikliu.github.io/lm-hub/#results?run=gated_attention_headwise) | `others` | 2.222 | -0.061 | 16.7% | 14.6% | 47,968 |
+| 11 | [`attnres`](https://zaychikliu.github.io/lm-hub/#results?run=attnres) | `residual` | 2.236 | -0.047 | 15.6% | 14.1% | 43,880 |
+| 12 | [`sconv_out`](https://zaychikliu.github.io/lm-hub/#results?run=sconv_out) | `others` | 2.242 | -0.041 | 15.1% | 13.5% | 47,456 |
+| 13 | [`block_attnres`](https://zaychikliu.github.io/lm-hub/#results?run=block_attnres) | `residual` | 2.258 | -0.025 | 15.1% | 13.0% | 45,032 |
+| 14 | [`yoco`](https://zaychikliu.github.io/lm-hub/#results?run=yoco) | `kv_friendly` | 2.262 | -0.022 | 10.4% | 12.5% | 49,376 |
+| 15 | [`mamba2`](https://zaychikliu.github.io/lm-hub/#results?run=mamba2) | `linear` | 2.263 | -0.020 | 14.6% | 17.2% | 59,760 |
+| 16 | [`denseformer_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=denseformer_gqa) | `residual` | 2.266 | -0.017 | 18.2% | 16.7% | 46,376 |
+| 17 | [`laurel_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=laurel_gqa) | `residual` | 2.267 | -0.017 | 14.1% | 14.1% | 45,792 |
+| 18 | [`gemma4_hybrid`](https://zaychikliu.github.io/lm-hub/#results?run=gemma4_hybrid) | `hybrid` | 2.267 | -0.016 | 12.5% | 15.6% | 44,644 |
+| 19 | [`yoco_pp`](https://zaychikliu.github.io/lm-hub/#results?run=yoco_pp) | `kv_friendly` | 2.272 | -0.011 | 12.5% | 13.5% | 47,464 |
+| 20 | [`nanogpt_speedrun`](https://zaychikliu.github.io/lm-hub/#results?run=nanogpt_speedrun) | `residual` | 2.272 | -0.011 | 9.9% | 9.9% | 44,552 |
+| 21 | [`gated_attention`](https://zaychikliu.github.io/lm-hub/#results?run=gated_attention) | `others` | 2.274 | -0.009 | 12.5% | 13.0% | 47,712 |
+| 22 | [`situ_glu_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=situ_glu_gqa) | `others` | 2.278 | -0.006 | 14.1% | 14.1% | 46,304 |
+| 23 | [`ihc`](https://zaychikliu.github.io/lm-hub/#results?run=ihc) | `residual` | 2.283 | -0.000 | 14.1% | 15.1% | 44,341 |
+| 24 | [`dense_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=dense_gqa) | `baseline` | 2.283 | +0.000 | 17.7% | 12.5% | 47,456 |
+| 25 | [`residual_standard`](https://zaychikliu.github.io/lm-hub/#results?run=residual_standard) | `residual` | 2.283 | +0.000 | 17.7% | 12.5% | 47,456 |
+| 26 | [`powlu_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=powlu_gqa) | `others` | 2.284 | +0.001 | 12.5% | 15.1% | 47,084 |
+| 27 | [`qsa`](https://zaychikliu.github.io/lm-hub/#results?run=qsa) | `sparse` | 2.285 | +0.002 | 10.4% | 15.1% | 44,384 |
+| 28 | [`dense_mha`](https://zaychikliu.github.io/lm-hub/#results?run=dense_mha) | `baseline` | 2.285 | +0.002 | 15.1% | 14.1% | 46,560 |
+| 29 | [`gated_mla`](https://zaychikliu.github.io/lm-hub/#results?run=gated_mla) | `kv_friendly` | 2.292 | +0.009 | 10.4% | 10.9% | 39,168 |
+| 30 | [`cla_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=cla_gqa) | `kv_friendly` | 2.294 | +0.010 | 14.6% | 14.1% | 47,312 |
+| 31 | [`llama4_irope`](https://zaychikliu.github.io/lm-hub/#results?run=llama4_irope) | `hybrid` | 2.299 | +0.016 | 18.8% | 14.1% | 47,456 |
+| 32 | [`pko_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=pko_gqa) | `others` | 2.311 | +0.028 | 12.5% | 13.0% | 47,392 |
+| 33 | [`mla_nope_qknorm`](https://zaychikliu.github.io/lm-hub/#results?run=mla_nope_qknorm) | `kv_friendly` | 2.319 | +0.035 | 15.6% | 14.6% | 48,832 |
+| 34 | [`moba_hybrid`](https://zaychikliu.github.io/lm-hub/#results?run=moba_hybrid) | `hybrid` | 2.320 | +0.037 | 13.5% | 12.5% | 45,392 |
+| 35 | [`tpa`](https://zaychikliu.github.io/lm-hub/#results?run=tpa) | `kv_friendly` | 2.321 | +0.038 | 12.0% | 13.5% | 46,880 |
+| 36 | [`dense_mqa`](https://zaychikliu.github.io/lm-hub/#results?run=dense_mqa) | `kv_friendly` | 2.326 | +0.043 | 14.1% | 14.6% | 47,712 |
+| 37 | [`mhc`](https://zaychikliu.github.io/lm-hub/#results?run=mhc) | `residual` | 2.326 | +0.043 | 14.6% | 12.0% | 38,048 |
+| 38 | [`dense_full`](https://zaychikliu.github.io/lm-hub/#results?run=dense_full) | `baseline` | 2.327 | +0.044 | 14.1% | 14.1% | 50,656 |
+| 39 | [`moe_attnres`](https://zaychikliu.github.io/lm-hub/#results?run=moe_attnres) | `moe` | 2.332 | +0.049 | 13.0% | 10.4% | 39,144 |
+| 40 | [`moba`](https://zaychikliu.github.io/lm-hub/#results?run=moba) | `sparse` | 2.335 | +0.051 | 12.0% | 14.1% | 44,704 |
+| 41 | [`gsa_qknorm`](https://zaychikliu.github.io/lm-hub/#results?run=gsa_qknorm) | `linear` | 2.338 | +0.055 | 12.5% | 15.1% | 43,120 |
+| 42 | [`mudd_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=mudd_gqa) | `residual` | 2.339 | +0.055 | 15.1% | 14.1% | 47,144 |
+| 43 | [`dense_sssl`](https://zaychikliu.github.io/lm-hub/#results?run=dense_sssl) | `others` | 2.340 | +0.057 | 13.5% | 13.0% | 49,504 |
+| 44 | [`hymba`](https://zaychikliu.github.io/lm-hub/#results?run=hymba) | `hybrid` | 2.350 | +0.067 | 10.4% | 13.0% | 44,128 |
+| 45 | [`xsa`](https://zaychikliu.github.io/lm-hub/#results?run=xsa) | `others` | 2.351 | +0.067 | 10.9% | 17.2% | 47,456 |
+| 46 | [`simplehc`](https://zaychikliu.github.io/lm-hub/#results?run=simplehc) | `residual` | 2.351 | +0.068 | 16.7% | 13.5% | 43,112 |
+| 47 | [`gdn_hybrid_swa512`](https://zaychikliu.github.io/lm-hub/#results?run=gdn_hybrid_swa512) | `hybrid` | 2.354 | +0.070 | 15.1% | 9.4% | 52,584 |
+| 48 | [`hc`](https://zaychikliu.github.io/lm-hub/#results?run=hc) | `residual` | 2.359 | +0.076 | 13.0% | 10.9% | 41,504 |
+| 49 | [`mla`](https://zaychikliu.github.io/lm-hub/#results?run=mla) | `kv_friendly` | 2.369 | +0.086 | 8.9% | 10.4% | 38,400 |
+| 50 | [`seer`](https://zaychikliu.github.io/lm-hub/#results?run=seer) | `sparse` | 2.369 | +0.086 | 15.6% | 10.9% | 42,208 |
+| 51 | [`mhc_lite`](https://zaychikliu.github.io/lm-hub/#results?run=mhc_lite) | `residual` | 2.374 | +0.090 | 10.9% | 13.5% | 41,504 |
+| 52 | [`moe_aux_free`](https://zaychikliu.github.io/lm-hub/#results?run=moe_aux_free) | `moe` | 2.386 | +0.103 | 9.4% | 13.5% | 40,032 |
+| 53 | [`nsa`](https://zaychikliu.github.io/lm-hub/#results?run=nsa) | `sparse` | 2.393 | +0.110 | 10.4% | 14.1% | 26,384 |
+| 54 | [`parallax`](https://zaychikliu.github.io/lm-hub/#results?run=parallax) | `others` | 2.397 | +0.114 | 13.5% | 15.6% | 25,440 |
+| 55 | [`grug_moe_hc`](https://zaychikliu.github.io/lm-hub/#results?run=grug_moe_hc) | `moe` | 2.401 | +0.118 | 12.5% | 14.1% | 39,632 |
+| 56 | [`deepseek_v3_group_moe`](https://zaychikliu.github.io/lm-hub/#results?run=deepseek_v3_group_moe) | `moe` | 2.402 | +0.119 | 17.7% | 11.5% | 40,032 |
+| 57 | [`deltanet_hybrid`](https://zaychikliu.github.io/lm-hub/#results?run=deltanet_hybrid) | `hybrid` | 2.405 | +0.122 | 15.1% | 15.1% | 56,852 |
+| 58 | [`remoe`](https://zaychikliu.github.io/lm-hub/#results?run=remoe) | `moe` | 2.407 | +0.123 | 14.1% | 14.1% | 49,248 |
+| 59 | [`gdn_hybrid_swa`](https://zaychikliu.github.io/lm-hub/#results?run=gdn_hybrid_swa) | `hybrid` | 2.411 | +0.127 | 12.5% | 12.5% | 52,584 |
+| 60 | [`mla_qknorm`](https://zaychikliu.github.io/lm-hub/#results?run=mla_qknorm) | `kv_friendly` | 2.414 | +0.130 | 6.2% | 14.1% | 28,096 |
+| 61 | [`loop_prc`](https://zaychikliu.github.io/lm-hub/#results?run=loop_prc) | `looped` | 2.414 | +0.130 | 14.1% | 13.0% | 24,096 |
+| 62 | [`gdn_hybrid_1_1`](https://zaychikliu.github.io/lm-hub/#results?run=gdn_hybrid_1_1) | `hybrid` | 2.414 | +0.131 | 11.5% | 8.3% | 52,712 |
+| 63 | [`loop_fixed_recursive`](https://zaychikliu.github.io/lm-hub/#results?run=loop_fixed_recursive) | `looped` | 2.420 | +0.137 | 14.6% | 14.6% | 24,032 |
 | 64 | [`retnet`](https://zaychikliu.github.io/lm-hub/#results?run=retnet) | `linear` | 2.461 | +0.178 | 11.5% | 10.9% | 65,232 |
-| 65 | [`paired_head_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=paired_head_gqa) | `others` | 2.477 | +0.193 | 13.0% | 14.1% | 24,032 |
-| 66 | [`loop_attnres_moe`](https://zaychikliu.github.io/lm-hub/#results?run=loop_attnres_moe) | `looped` | 2.512 | +0.229 | 13.5% | 14.1% | 24,612 |
-| 67 | [`deltanet`](https://zaychikliu.github.io/lm-hub/#results?run=deltanet) | `linear` | 2.515 | +0.231 | 11.5% | 14.1% | 59,856 |
-| 68 | [`latent_moe`](https://zaychikliu.github.io/lm-hub/#results?run=latent_moe) | `moe` | 2.516 | +0.233 | 7.3% | 15.1% | 42,976 |
-| 69 | [`hybrid_kda_mla_3_1`](https://zaychikliu.github.io/lm-hub/#results?run=hybrid_kda_mla_3_1) | `hybrid` | 2.520 | +0.236 | 9.4% | 13.0% | 54,876 |
-| 70 | [`kda_hybrid`](https://zaychikliu.github.io/lm-hub/#results?run=kda_hybrid) | `hybrid` | 2.520 | +0.236 | 9.4% | 13.0% | 54,876 |
-| 71 | [`inkling_rel`](https://zaychikliu.github.io/lm-hub/#results?run=inkling_rel) | `others` | 2.522 | +0.239 | 13.5% | 12.5% | 164,168 |
-| 72 | [`loop_engram_moe`](https://zaychikliu.github.io/lm-hub/#results?run=loop_engram_moe) | `looped` | 2.528 | +0.245 | 1.6% | 5.2% | 33,168 |
+| 65 | [`inkling_rel`](https://zaychikliu.github.io/lm-hub/#results?run=inkling_rel) | `others` | 2.462 | +0.178 | 16.1% | 12.5% | 164,168 |
+| 66 | [`paired_head_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=paired_head_gqa) | `others` | 2.477 | +0.193 | 13.0% | 14.1% | 24,032 |
+| 67 | [`loop_attnres_moe`](https://zaychikliu.github.io/lm-hub/#results?run=loop_attnres_moe) | `looped` | 2.512 | +0.229 | 13.5% | 14.1% | 24,612 |
+| 68 | [`deltanet`](https://zaychikliu.github.io/lm-hub/#results?run=deltanet) | `linear` | 2.515 | +0.231 | 11.5% | 14.1% | 59,856 |
+| 69 | [`latent_moe`](https://zaychikliu.github.io/lm-hub/#results?run=latent_moe) | `moe` | 2.516 | +0.233 | 7.3% | 15.1% | 42,976 |
+| 70 | [`hybrid_kda_mla_3_1`](https://zaychikliu.github.io/lm-hub/#results?run=hybrid_kda_mla_3_1) | `hybrid` | 2.520 | +0.236 | 9.4% | 13.0% | 54,876 |
+| 71 | [`kda_hybrid`](https://zaychikliu.github.io/lm-hub/#results?run=kda_hybrid) | `hybrid` | 2.520 | +0.236 | 9.4% | 13.0% | 54,876 |
+| 72 | [`loop_engram_moe`](https://zaychikliu.github.io/lm-hub/#results?run=loop_engram_moe) | `looped` | 2.521 | +0.237 | 12.5% | 15.1% | 33,168 |
 | 73 | [`t3_hybrid_kda_dsa_moe`](https://zaychikliu.github.io/lm-hub/#results?run=t3_hybrid_kda_dsa_moe) | `hybrid` | 2.528 | +0.245 | 12.0% | 7.3% | 46,360 |
 | 74 | [`qwen3_next_hybrid`](https://zaychikliu.github.io/lm-hub/#results?run=qwen3_next_hybrid) | `hybrid` | 2.538 | +0.255 | 7.8% | 5.7% | 49,196 |
 | 75 | [`loop_deeploop`](https://zaychikliu.github.io/lm-hub/#results?run=loop_deeploop) | `looped` | 2.592 | +0.308 | 13.5% | 10.4% | 18,072 |
@@ -150,7 +150,7 @@ Explore IsoFLOP learning curves, synchronized step replay with FLIP rank animati
 | 91 | [`loop_circle`](https://zaychikliu.github.io/lm-hub/#results?run=loop_circle) | `looped` | 2.819 | +0.536 | 5.7% | 14.1% | 17,809 |
 | 92 | [`rwkv7`](https://zaychikliu.github.io/lm-hub/#results?run=rwkv7) | `linear` | 2.833 | +0.549 | 4.7% | 0.0% | 47,568 |
 | 93 | [`loop_ouro`](https://zaychikliu.github.io/lm-hub/#results?run=loop_ouro) | `looped` | 2.835 | +0.552 | 2.6% | 10.4% | 17,521 |
-| 94 | [`loop_foil`](https://zaychikliu.github.io/lm-hub/#results?run=loop_foil) | `looped` | 2.846 | +0.563 | 7.8% | 7.3% | 10,128 |
+| 94 | [`loop_foil`](https://zaychikliu.github.io/lm-hub/#results?run=loop_foil) | `looped` | 2.846 | +0.562 | 7.8% | 7.3% | 10,128 |
 | 95 | [`loop_mor`](https://zaychikliu.github.io/lm-hub/#results?run=loop_mor) | `looped` | 2.886 | +0.603 | 4.7% | 13.0% | 17,521 |
 | 96 | [`mamba3`](https://zaychikliu.github.io/lm-hub/#results?run=mamba3) | `linear` | 2.898 | +0.614 | 5.7% | 0.0% | 31,792 |
 | 97 | [`stable_gdn2`](https://zaychikliu.github.io/lm-hub/#results?run=stable_gdn2) | `linear` | 2.901 | +0.618 | 5.7% | 0.0% | 46,064 |
@@ -163,7 +163,7 @@ Explore IsoFLOP learning curves, synchronized step replay with FLIP rank animati
 | 104 | [`dsa_moe`](https://zaychikliu.github.io/lm-hub/#results?run=dsa_moe) | `sparse` | 3.153 | +0.870 | 3.1% | 8.3% | 30,704 |
 | 105 | [`dsa`](https://zaychikliu.github.io/lm-hub/#results?run=dsa) | `sparse` | 3.337 | +1.054 | 0.0% | 6.2% | 31,600 |
 | 106 | [`grug_moe_ihc`](https://zaychikliu.github.io/lm-hub/#results?run=grug_moe_ihc) | `moe` | 3.458 | +1.174 | 15.6% | 3.1% | 42,085 |
-| 107 | [`derf_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=derf_gqa) | `others` | 3.795 | +1.512 | 0.0% | 0.0% | 48,041 |
+| 107 | [`derf_gqa`](https://zaychikliu.github.io/lm-hub/#results?run=derf_gqa) | `others` | 3.821 | +1.537 | 0.0% | 0.0% | 48,177 |
 | 108 | [`grug_moe_simplehc`](https://zaychikliu.github.io/lm-hub/#results?run=grug_moe_simplehc) | `moe` | 3.970 | +1.687 | 3.6% | 12.5% | 39,320 |
 | 109 | [`grug_moe`](https://zaychikliu.github.io/lm-hub/#results?run=grug_moe) | `moe` | 4.116 | +1.833 | 5.7% | 9.4% | 42,512 |
 | 110 | [`grug_moe_mhc`](https://zaychikliu.github.io/lm-hub/#results?run=grug_moe_mhc) | `moe` | 4.208 | +1.925 | 5.7% | 13.5% | 36,112 |
@@ -286,7 +286,7 @@ See [Arena Overview](https://zaychikliu.github.io/lm-hub/docs/arena/overview/) a
   title   = {LM Hub: The Zero-Committee Architecture Observatory},
   author  = {{LM Hub contributors}},
   year    = {2026},
-  version = {0.7.0},
+  version = {0.8.0},
   url     = {https://github.com/ZaychikLiu/lm-hub}
 }
 ```

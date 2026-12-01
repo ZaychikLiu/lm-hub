@@ -345,10 +345,12 @@ def _optimizer_flops(model, name='adamw', *, roles=None):
                 # transport; use the same degree-18 proxy as the trace ledger.
                 total += 6*m*n*(m+n) + 12*(m**3+n**3) + 18*(m*m+n*n) + 10*m*n
             elif name == 'pion':
-                # 5-step NS msign, two skew generators, Lie-algebra EMA/norm,
-                # two matrix exponentials, and two-sided orthogonal transport.
-                total += (5 * (4*m*m*n + 2*m*m*m + 3*m*m + 3*m*n)
-                          + 6*m*n*(m+n) + 12*(m**3+n**3) + 28*(m*m+n*n) + 4*m*n)
+                # 2-matmul skew projection + two-sided orthogonal transport (4mn(m+n)),
+                # 5-step Lie-algebra NS msign on (m, m) and (n, n) skew generators,
+                # Lie-algebra EMA/re-skew/norm, and two matrix exponentials.
+                total += (4*m*n*(m+n)
+                          + 5*(6*(m**3+n**3) + 6*(m*m+n*n))
+                          + 12*(m**3+n**3) + 28*(m*m+n*n))
             elif name == 'sso_hybrid':
                 total += 8 * (4*m*m*n + 2*m*m*m + 3*m*m + 3*m*n) + 8*m*m*n + 20*p.numel()
             else:
@@ -601,6 +603,17 @@ def _trace_model_cost(
                 not isinstance(getattr(mixer, 'v_conv', torch.nn.Identity()), torch.nn.Identity))
             if conv_cnt:
                 state_bytes += 4 * kv_heads * dim * max(0, config.conv_kernel_size - 1) * conv_cnt * replay_mult
+    kv_quant_mode = getattr(config, 'kv_quant_mode', 'none')
+    if kv_quant_mode != 'none' and kv_bytes > 0:
+        kv_scale_map = {
+            'fp8_e4m3': 0.25,
+            'k_smooth_fp8': 0.25,
+            'kivi_int4': 0.125,
+            'turboquant_3bit': 0.09375,
+            'kivi_int2': 0.0625,
+            'qjl_1bit': 0.03125,
+        }
+        kv_bytes = kv_bytes * kv_scale_map.get(kv_quant_mode, 1.0)
     sparse_discount = sum(discounts)
     algorithmic = max(0, f + b - sparse_discount)
     def parameter_count(*keys, default):

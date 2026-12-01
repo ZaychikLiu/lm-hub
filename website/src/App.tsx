@@ -1,45 +1,51 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, lazy, Suspense } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import type {
+  AblationsPayload,
   ArenaCard,
-  BenchmarkData,
+  CoreResults,
+  FixedTppLadderManifest,
   IsoFlopRow,
+  LabsTracksPayload,
   Lang,
   PresetRecord,
   ResearchAtlas,
+  ScalingSystemsPayload,
+  SearchIndex,
   T2WeightsManifest,
   T3ScalingManifest,
-  TabId,
   Theme,
+  WorkspaceId,
 } from './lib/types';
 import {
+  parseAblationsPayload,
   parseArenaCards,
-  parseBenchmarkData,
+  parseCoreResults,
+  parseFixedTppLadder,
+  parseLabsTracksPayload,
   parseResearchAtlas,
+  parseScalingSystemsPayload,
+  parseSearchIndex,
   parseT2Scaling,
   parseT3Scaling,
 } from './lib/schemas';
-import { familyLabel, TAB_META, t } from './lib/i18n';
-import { FAMILY_ORDER, toneForFamily } from './lib/palette';
-import { HARDWARE } from './lib/roofline';
-import { COMPOSER_OPTIMIZERS } from './lib/composerConfig';
-import { inferRunFamily } from './lib/tracks';
-import { Constellation } from './components/Constellation';
-import { ResultsWorkbench } from './components/ResultsWorkbench';
-import { LeaderboardView } from './components/LeaderboardView';
-import { parseHash, docsUrl, compareNames } from './lib/routes';
+import { fetchDataJson, prefetchDataJson } from './lib/dataLoader';
+import { compareNames, docsUrl, parseHash, routeHash } from './lib/routes';
+import { WORKSPACE_TABS, familyLabel, t } from './lib/i18n';
+import { addComparePreset } from './lib/compare';
+import { hydrateConfigSummary } from './lib/tracks';
+import { TabList } from './components/TabList';
+import { BenchmarksWorkspace } from './components/BenchmarksWorkspace';
+import { CommandPalette, type PaletteHit } from './components/CommandPalette';
 import { CompareTray } from './components/CompareTray';
-import { CommandPalette } from './components/CommandPalette';
+import { ArchitectureDossier } from './components/ArchitectureDossier';
+import { ProtocolModal, DisclosureModal } from './components/Modals';
 
-const AblationsView = lazy(() => import('./components/AblationsView').then(m => ({ default: m.AblationsView })));
-const ArenaGymView = lazy(() => import('./components/ArenaGymView').then(m => ({ default: m.ArenaGymView })));
-const ScalingSystemsView = lazy(() => import('./components/ScalingSystemsView').then(m => ({ default: m.ScalingSystemsView })));
-const ModelAtlasView = lazy(() => import('./components/ModelAtlasView').then(m => ({ default: m.ModelAtlasView })));
-const ModelDrawer = lazy(() => import('./components/Modals').then(m => ({ default: m.ModelDrawer })));
-const ExperimentModal = lazy(() => import('./components/Modals').then(m => ({ default: m.ExperimentModal })));
-const ProtocolModal = lazy(() => import('./components/Modals').then(m => ({ default: m.ProtocolModal })));
-const DisclosureModal = lazy(() => import('./components/Modals').then(m => ({ default: m.DisclosureModal })));
-const AutopilotReceiptModal = lazy(() => import('./components/Modals').then(m => ({ default: m.AutopilotReceiptModal })));
-const CompareModal = lazy(() => import('./components/CompareModal').then(m => ({ default: m.CompareModal })));
+const AblationsView = lazy(() => import('./components/AblationsView').then((m) => ({ default: m.AblationsView })));
+const ScalingSystemsView = lazy(() => import('./components/ScalingSystemsView').then((m) => ({ default: m.ScalingSystemsView })));
+const ArchitecturesWorkspace = lazy(() => import('./components/ArchitecturesWorkspace').then((m) => ({ default: m.ArchitecturesWorkspace })));
+const CompareModal = lazy(() => import('./components/CompareModal').then((m) => ({ default: m.CompareModal })));
+
+const REPO_URL = 'https://github.com/ZaychikLiu/lm-hub';
 
 function subscribeHash(cb: () => void) {
   window.addEventListener('hashchange', cb);
@@ -50,803 +56,585 @@ function subscribeHash(cb: () => void) {
   };
 }
 
-function clearHashParam(key: string) {
-  const parsed = parseHash(window.location.hash);
-  if (!parsed.params.has(key)) return;
-  parsed.params.delete(key);
-  const query = parsed.params.toString();
-  const nextHash = `#${parsed.tab}${query ? `?${query}` : ''}`;
-  if (window.location.hash !== nextHash) {
-    window.location.hash = nextHash;
-  }
-}
-
 export const App: React.FC = () => {
   const hashStr = useSyncExternalStore(
     subscribeHash,
     () => window.location.hash,
-    () => '#results',
+    () => '#benchmarks',
   );
-  const { tab, params: hashParams } = useMemo(() => parseHash(hashStr), [hashStr]);
+  const { workspace, subView, params } = useMemo(() => parseHash(hashStr), [hashStr]);
 
-  const [lang, setLang] = useState<Lang>(() => {
-    const saved = window.localStorage.getItem('lmhub_lang');
-    return saved === 'zh' ? 'zh' : 'en';
-  });
+  const [lang, setLang] = useState<Lang>(() =>
+    window.localStorage.getItem('lmhub_lang') === 'zh' ? 'zh' : 'en',
+  );
   const [theme, setTheme] = useState<Theme>(() => {
     const saved = window.localStorage.getItem('lmhub_theme');
-    return saved === 'dark' || (!saved && window.matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light';
+    if (saved === 'dark' || saved === 'light') return saved;
+    return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
   });
-  const [family, setFamily] = useState<string>('all');
 
-  const [benchmark, setBenchmark] = useState<BenchmarkData | null>(null);
-  const [atlas, setAtlas] = useState<ResearchAtlas | null>(null);
-  const [t2File, setT2File] = useState<T2WeightsManifest | null>(null);
-  const [t3, setT3] = useState<T3ScalingManifest | null>(null);
+  const [activeFamily, setActiveFamily] = useState<string>('all');
+  const [coreData, setCoreData] = useState<CoreResults | null>(null);
+  const [searchIndex, setSearchIndex] = useState<SearchIndex | null>(null);
+  const [ablationsData, setAblationsData] = useState<AblationsPayload | null>(null);
+  const [labsData, setLabsData] = useState<LabsTracksPayload | null>(null);
+  const [scalingData, setScalingData] = useState<ScalingSystemsPayload | null>(null);
+  const [atlasData, setAtlasData] = useState<ResearchAtlas | null>(null);
+  const [t2Data, setT2Data] = useState<T2WeightsManifest | null>(null);
+  const [t3Data, setT3Data] = useState<T3ScalingManifest | null>(null);
+  const [fixedTppData, setFixedTppData] = useState<FixedTppLadderManifest | null>(null);
   const [arenaCards, setArenaCards] = useState<ArenaCard[]>([]);
-  const [arenaLoaded, setArenaLoaded] = useState(false);
-  const [loadError, setLoadError] = useState<string | null>(null);
 
-  const [drawerPreset, setDrawerPreset] = useState<PresetRecord | null>(null);
-  const [pendingDrawerName, setPendingDrawerName] = useState<string | null>(null);
-  const [selectedRun, setSelectedRun] = useState<IsoFlopRow | null>(null);
-  const [selectedCard, setSelectedCard] = useState<ArenaCard | null>(null);
+  const [atlasLoading, setAtlasLoading] = useState(false);
+  const [labsLoading, setLabsLoading] = useState(false);
+  const [arenaLoading, setArenaLoading] = useState(false);
+  const [bootError, setBootError] = useState<string | null>(null);
+  const [loadErrors, setLoadErrors] = useState<Record<string, string | null>>({});
+
+  const isMac = useMemo(
+    () => typeof navigator !== 'undefined' && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || ''),
+    [],
+  );
+
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [protocolOpen, setProtocolOpen] = useState(false);
-  const [receiptOpen, setReceiptOpen] = useState(false);
+  const [dossierPresetName, setDossierPresetName] = useState<string | null>(() => params.get('preset'));
+  const [selectedCard, setSelectedCard] = useState<ArenaCard | null>(null);
   const [composerPreset, setComposerPreset] = useState<PresetRecord | null>(null);
-  const [composerRequested, setComposerRequested] = useState(false);
-
-  const [pinned, setPinned] = useState<string[]>([]);
+  const [pinned, setPinned] = useState<string[]>(() => compareNames(params.get('compare')));
   const [compareOpen, setCompareOpen] = useState(false);
-  const pinPreset = (name: string) => setPinned(current => current.includes(name) || current.length >= 3 ? current : [...current, name]);
 
-  const mountedRef = useRef(true);
-  const atlasPromiseRef = useRef<Promise<ResearchAtlas | null> | null>(null);
-  const scalingPromiseRef = useRef<Promise<void> | null>(null);
-  const arenaPromiseRef = useRef<Promise<void> | null>(null);
-  const lastPresetParamRef = useRef<string | null>(null);
-  const lastCompareParamRef = useRef<string | null>(null);
+  // Sync theme + language attributes cleanly
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    document.documentElement.style.colorScheme = theme;
+    window.localStorage.setItem('lmhub_theme', theme);
+  }, [theme]);
 
   useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
+    document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en';
+    window.localStorage.setItem('lmhub_lang', lang);
+  }, [lang]);
+
+  // Global search shortcuts: Cmd/Ctrl+K or '/' outside input fields
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isInput = Boolean(
+        target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable),
+      );
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+      } else if (!isInput && e.key === '/') {
+        e.preventDefault();
+        setPaletteOpen(true);
+      }
     };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  // Load benchmark_data.json first for instant landing on results/leaderboard/ablations.
+  // Boot fetch ONLY lean core_results + search_index
   useEffect(() => {
     let active = true;
-    import('./data/benchmark_data.json')
-      .then((bMod) => {
+    Promise.all([
+      fetchDataJson('core_results.json', parseCoreResults),
+      fetchDataJson('search_index.json', parseSearchIndex),
+    ])
+      .then(([core, idx]) => {
         if (!active) return;
-        setBenchmark(parseBenchmarkData(bMod.default));
+        setCoreData(core);
+        setSearchIndex(idx);
       })
       .catch((err) => {
         if (!active) return;
-        setLoadError(String(err));
+        setBootError(err instanceof Error ? err.message : String(err));
       });
     return () => {
       active = false;
     };
   }, []);
 
-  const ensureAtlas = useCallback(() => {
-    if (atlas) return Promise.resolve(atlas);
-    if (!atlasPromiseRef.current) {
-      atlasPromiseRef.current = import('./data/research_atlas.json')
-        .then((aMod) => {
-          const parsed = parseResearchAtlas(aMod.default);
-          if (mountedRef.current) setAtlas(parsed);
-          return parsed;
-        })
-        .catch((err) => {
-          atlasPromiseRef.current = null;
-          if (mountedRef.current) setLoadError(String(err));
-          return null;
-        });
-    }
-    return atlasPromiseRef.current;
-  }, [atlas]);
+  const setErr = useCallback((key: string, err: unknown | null) => {
+    setLoadErrors((prev) => ({
+      ...prev,
+      [key]: err === null ? null : (err instanceof Error ? err.message : String(err)),
+    }));
+  }, []);
 
-  const ensureScalingData = useCallback(() => {
-    if (t3) return Promise.resolve();
-    if (!scalingPromiseRef.current) {
-      scalingPromiseRef.current = Promise.all([
-        import('./data/t3_scaling.json'),
-        import('./data/t2_50b.json').catch(() => null),
-      ])
-        .then(([t3Mod, t2Mod]) => {
-          if (!mountedRef.current) return;
-          setT3(parseT3Scaling(t3Mod.default));
-          if (t2Mod && typeof t2Mod === 'object' && 'default' in t2Mod) {
-            setT2File(parseT2Scaling(t2Mod.default));
-          }
-        })
-        .catch((err) => {
-          scalingPromiseRef.current = null;
-          if (mountedRef.current) setLoadError(String(err));
-        });
-    }
-    return scalingPromiseRef.current;
-  }, [t3]);
+  const ensureAblations = useCallback((force = false) => {
+    if (ablationsData && !force) return;
+    setErr('ablations', null);
+    fetchDataJson('ablations_data.json', parseAblationsPayload)
+      .then((res) => setAblationsData(res))
+      .catch((err) => setErr('ablations', err));
+  }, [ablationsData, setErr]);
 
-  const ensureArenaCards = useCallback(() => {
-    if (arenaLoaded) return Promise.resolve();
-    if (!arenaPromiseRef.current) {
-      arenaPromiseRef.current = import('./data/arena_cards.json')
-        .then((arMod) => {
-          if (!mountedRef.current) return;
-          setArenaCards(parseArenaCards(arMod.default));
-          setArenaLoaded(true);
-        })
-        .catch((err) => {
-          arenaPromiseRef.current = null;
-          if (mountedRef.current) setLoadError(String(err));
-        });
-    }
-    return arenaPromiseRef.current;
-  }, [arenaLoaded]);
+  const ensureScaling = useCallback((force = false) => {
+    if (scalingData && !force) return;
+    setErr('scaling', null);
+    fetchDataJson('scaling_systems_data.json', parseScalingSystemsPayload)
+      .then((res) => setScalingData(res))
+      .catch((err) => setErr('scaling', err));
+  }, [scalingData, setErr]);
 
-  // Strict tab-lazy loading triggers:
-  // - research_atlas.json ONLY when tab === 'atlas' OR CommandPalette / ModelDrawer / FiveAxisComposer is opened.
+  const ensureAtlas = useCallback((force = false) => {
+    if ((atlasData || atlasLoading) && !force) return;
+    setErr('atlas', null);
+    setAtlasLoading(true);
+    fetchDataJson('research_atlas.json', parseResearchAtlas)
+      .then((res) => setAtlasData(res))
+      .catch((err) => setErr('atlas', err))
+      .finally(() => setAtlasLoading(false));
+  }, [atlasData, atlasLoading, setErr]);
+
+  const ensureLabs = useCallback((force = false) => {
+    if ((labsData || labsLoading) && !force) return;
+    setErr('labs', null);
+    setLabsLoading(true);
+    fetchDataJson('labs_tracks_data.json', parseLabsTracksPayload)
+      .then((res) => setLabsData(res))
+      .catch((err) => setErr('labs', err))
+      .finally(() => setLabsLoading(false));
+  }, [labsData, labsLoading, setErr]);
+
+  const ensureClusterManifests = useCallback((force = false) => {
+    setErr('cluster', null);
+    if (!t2Data || force) fetchDataJson('t2_50b.json', parseT2Scaling).then(setT2Data).catch((err) => setErr('cluster', err));
+    if (!t3Data || force) fetchDataJson('t3_scaling.json', parseT3Scaling).then(setT3Data).catch((err) => setErr('cluster', err));
+    if (!fixedTppData || force) fetchDataJson('fixed_tpp_ladder.json', parseFixedTppLadder).then(setFixedTppData).catch((err) => setErr('cluster', err));
+  }, [t2Data, t3Data, fixedTppData, setErr]);
+
+  const ensureArena = useCallback((force = false) => {
+    ensureLabs(force);
+    if ((arenaCards.length || arenaLoading) && !force) return;
+    setErr('arena', null);
+    setArenaLoading(true);
+    fetchDataJson('arena_cards.json', parseArenaCards)
+      .then((res) => setArenaCards(res))
+      .catch((err) => setErr('arena', err))
+      .finally(() => setArenaLoading(false));
+  }, [arenaCards.length, arenaLoading, ensureLabs, setErr]);
+
+  // Lazy workspace data loading based on active route
   useEffect(() => {
-    const subParam = hashParams.get('sub');
-    const presetParam = hashParams.get('preset');
-    const composerActive = (tab === 'scaling' && subParam === 'composer') || composerRequested || composerPreset !== null;
-    if (tab === 'atlas' || composerActive || pendingDrawerName !== null || Boolean(presetParam)) {
-      void ensureAtlas();
-    }
-  }, [tab, hashParams, composerRequested, composerPreset, pendingDrawerName, ensureAtlas]);
-
-  // - t3_scaling.json + t2_50b.json ONLY when tab === 'scaling' or tab === 'results'.
-  useEffect(() => {
-    if (tab === 'scaling' || tab === 'results') {
-      void ensureScalingData();
-    }
-  }, [tab, ensureScalingData]);
-
-  // - arena_cards.json ONLY when tab === 'arena' or tab === 'leaderboard'.
-  useEffect(() => {
-    if (tab === 'arena' || tab === 'leaderboard') {
-      void ensureArenaCards();
-    }
-  }, [tab, ensureArenaCards]);
-
-  useEffect(() => {
-    const parsed = parseHash(hashStr).params;
-    if (parsed.get('run') || parsed.get('preset')) {
-      setFamily('all');
-    }
-  }, [hashStr]);
-
-  const runs = benchmark?.isoflop?.results ?? [];
-
-  // Synchronize ?preset= and ?compare= hash links once without reopening closed modals.
-  useEffect(() => {
-    const presetParam = hashParams.get('preset');
-    if (!presetParam) {
-      lastPresetParamRef.current = null;
-    } else if (presetParam !== lastPresetParamRef.current) {
-      if (atlas) {
-        const found = atlas.presets.find((p) => p.name === presetParam) ?? null;
-        if (found) {
-          lastPresetParamRef.current = presetParam;
-          setDrawerPreset(found);
-          setPendingDrawerName(null);
-        }
-      } else {
-        setPendingDrawerName(presetParam);
+    if (workspace === 'ablations' && !ablationsData && !loadErrors.ablations) {
+      ensureAblations();
+    } else if (workspace === 'scaling') {
+      if (!scalingData && !loadErrors.scaling) {
+        ensureScaling();
       }
+      if (!loadErrors.cluster) ensureClusterManifests();
+    } else if (workspace === 'architectures') {
+      if (!loadErrors.atlas) ensureAtlas();
+      if (subView === 'arena' && !loadErrors.arena) ensureArena();
     }
+  }, [workspace, subView, ablationsData, scalingData, loadErrors, ensureAblations, ensureScaling, ensureAtlas, ensureArena, ensureClusterManifests]);
 
-    const compareParam = hashParams.get('compare');
-    if (!compareParam) {
-      lastCompareParamRef.current = null;
-    } else if (compareParam !== lastCompareParamRef.current) {
-      const candidateNames = compareNames(compareParam);
-      const validNames = candidateNames.filter(
-        (name) => runs.some((r) => r.preset === name) || Boolean(atlas?.presets.some((p) => p.name === name)),
-      );
-      if (validNames.length >= 2) {
-        lastCompareParamRef.current = compareParam;
-        setPinned(validNames);
-        setCompareOpen(true);
-      } else if (!atlas && candidateNames.length >= 2) {
-        void ensureAtlas();
-      }
-    }
-  }, [hashStr, hashParams, atlas, runs, ensureAtlas]);
-
-  // Resolve deferred drawer open when lazy atlas arrives.
+  // Load Atlas on demand whenever Dossier or Compare modal opens
   useEffect(() => {
-    if (!pendingDrawerName || !atlas) return;
-    const found = atlas.presets.find((p) => p.name === pendingDrawerName) ?? null;
-    setDrawerPreset(found);
-    setPendingDrawerName(null);
-  }, [pendingDrawerName, atlas]);
+    if (dossierPresetName || compareOpen) ensureAtlas();
+  }, [dossierPresetName, compareOpen, ensureAtlas]);
 
-  const tabsRef = useRef<HTMLDivElement>(null);
-
+  // Honor ?preset= deep links cleanly
   useEffect(() => {
-    document.documentElement.setAttribute('data-theme', theme);
-    window.localStorage.setItem('lmhub_theme', theme);
-  }, [theme]);
+    const p = params.get('preset');
+    if (p) setDossierPresetName(p);
+  }, [params]);
 
-  useEffect(() => {
-    const presetCount = atlas?.preset_count ?? 258;
-    const optCount = atlas?.landscape?.optimizer_count ?? COMPOSER_OPTIMIZERS.length;
-    const labCount = benchmark?.conjectures?.lab_count ?? 45;
-    document.documentElement.setAttribute('lang', lang === 'zh' ? 'zh-CN' : 'en');
-    document.title = lang === 'zh'
-      ? `LM Hub 观测台 V0.7 · ${presetCount} 种架构、${optCount} 种优化器、${labCount} 项实验`
-      : `LM Hub Observatory V0.7 · ${presetCount} Architectures, ${optCount} Optimizers, ${labCount} Labs`;
-    window.localStorage.setItem('lmhub_lang', lang);
-  }, [lang, atlas, benchmark]);
+  const runs = useMemo<IsoFlopRow[]>(() => {
+    if (!coreData) return [];
+    return coreData.isoflop.results.map((r) => ({
+      ...r,
+      config_summary: hydrateConfigSummary(r.config_summary, coreData.config_defaults),
+    }));
+  }, [coreData]);
 
-  useEffect(() => {
-    const activeBtn = tabsRef.current?.querySelector('.tab-btn.active');
-    if (activeBtn instanceof HTMLElement) {
-      activeBtn.scrollIntoView({ inline: 'nearest', block: 'nearest' });
-    }
-  }, [tab]);
-
-  const navigateTab = (next: TabId, query = '') => {
-    const targetHash = query ? `#${next}?${query}` : `#${next}`;
-    const nextParams = new URLSearchParams(query);
-    setSelectedRun(null);
-    setSelectedCard(null);
-    setProtocolOpen(false);
-    setReceiptOpen(false);
-    if (!nextParams.has('compare')) setCompareOpen(false);
-    if (!nextParams.has('preset')) {
-      setDrawerPreset(null);
-      setPendingDrawerName(null);
-    }
-    if (next === 'scaling' && nextParams.get('sub') === 'composer') {
-      setComposerRequested(true);
-    }
-    if (window.location.hash !== targetHash) {
-      window.location.hash = targetHash;
-    }
-    window.scrollTo({ top: 0, behavior: 'smooth' });
-  };
+  const baselineRun = useMemo(
+    () => runs.find((r) => r.preset === (coreData?.isoflop.baseline ?? 'dense_gqa')),
+    [runs, coreData],
+  );
 
   const presetMap = useMemo(() => {
-    const map = new Map<string, PresetRecord>();
-    for (const p of atlas?.presets ?? []) {
-      map.set(p.name, p);
+    const m = new Map<string, PresetRecord>();
+    for (const p of atlasData?.presets ?? []) m.set(p.name, p);
+    return m;
+  }, [atlasData]);
+
+  const labsList = useMemo(() => {
+    const raw = labsData?.conjectures.labs;
+    if (!raw) return [];
+    return Array.isArray(raw) ? raw : Object.values(raw);
+  }, [labsData]);
+
+  const replaceHashParams = useCallback((updates: Record<string, string | undefined>, targetWs?: WorkspaceId) => {
+    const parsed = parseHash(window.location.hash);
+    const merged: Record<string, string | undefined> = {};
+    parsed.params.forEach((v, k) => { merged[k] = v; });
+    for (const [k, v] of Object.entries(updates)) {
+      if (v === undefined || v === '') delete merged[k];
+      else merged[k] = v;
     }
-    return map;
-  }, [atlas]);
-
-  const baseline = runs.find((r) => r.preset === 'dense_gqa');
-  const protocolFingerprint =
-    benchmark?.protocol_fingerprint ??
-    runs[0]?.protocol_fingerprint ??
-    t3?.protocol_fingerprint ??
-    '00000000';
-  const protocolScope =
-    benchmark?.protocol_scope ??
-    benchmark?.isoflop?.cost_scope ??
-    'Compute-matched T0-v2 Micro-CPU reference suite.';
-  const schemaLabel = benchmark?.schema ?? `isoflop-${benchmark?.isoflop?.tier ?? 'T0'}`;
-
-  const presentFamilies = useMemo(() => {
-    const src =
-      tab === 'atlas'
-        ? (atlas?.presets ?? []).map((p) => p.family)
-        : runs.map((r) => inferRunFamily(r, presetMap));
-    const set = new Set<string>(src);
-    if (runs.some((r) => r.preset === 'dense_gqa')) set.add('baseline');
-    return FAMILY_ORDER.filter((f) => set.has(f));
-  }, [tab, atlas, runs, presetMap]);
+    const nextHash = routeHash(targetWs ?? parsed.workspace, merged);
+    if (window.location.hash !== nextHash) {
+      window.history.replaceState(null, '', nextHash);
+    }
+  }, []);
 
   useEffect(() => {
-    if (family !== 'all' && !presentFamilies.includes(family as (typeof FAMILY_ORDER)[number])) {
-      setFamily('all');
-    }
-  }, [family, presentFamilies]);
+    replaceHashParams({ compare: pinned.length ? pinned.join(',') : undefined });
+  }, [pinned, replaceHashParams]);
 
-  const suiteCount = benchmark
-    ? (benchmark.ablations?.suite_count ?? (Array.isArray(benchmark.ablations?.suites)
-      ? benchmark.ablations.suites.length
-      : Object.keys(benchmark.ablations?.suites ?? {}).length))
-    : 20;
-  const hwCount = benchmark
-    ? (benchmark.hardware_count ?? benchmark.systems.hardware?.length ?? benchmark.hardware?.length ?? atlas?.landscape?.hardware_count ?? atlas?.hardware_count ?? HARDWARE.length)
-    : HARDWARE.length;
-  const t2Manifest = t2File ?? benchmark?.t2_50b ?? atlas?.t2_50b;
-  const kernelCapabilities = benchmark?.kernel_capabilities ?? benchmark?.vertical_tracks?.kernel_capabilities ?? benchmark?.systems?.kernel_capabilities ?? atlas?.kernel_capabilities;
+  const navigateWorkspace = useCallback((ws: WorkspaceId, qs?: Record<string, string | undefined>) => {
+    const compareVal = pinned.length ? pinned.join(',') : undefined;
+    window.location.hash = routeHash(ws, { ...(compareVal ? { compare: compareVal } : {}), ...(qs ?? {}) });
+  }, [pinned]);
 
-  const openDrawerByName = useCallback((name: string) => {
-    const found = presetMap.get(name);
-    if (found) {
-      setDrawerPreset(found);
-      setPendingDrawerName(null);
-      return;
-    }
-    setPendingDrawerName(name);
-    void ensureAtlas();
-  }, [presetMap, ensureAtlas]);
+  const handleSubChange = useCallback((ws: WorkspaceId, nextSub: string) => {
+    replaceHashParams({ sub: nextSub }, ws);
+  }, [replaceHashParams]);
 
-  const closeModelDrawer = useCallback(() => {
-    setDrawerPreset(null);
-    setPendingDrawerName(null);
-    lastPresetParamRef.current = null;
-    clearHashParam('preset');
+  const handleTogglePin = useCallback((name: string) => {
+    setPinned((prev) => (prev.includes(name) ? prev.filter((p) => p !== name) : addComparePreset(prev, name)));
   }, []);
 
-  const closeCompareModal = useCallback(() => {
-    setCompareOpen(false);
-    lastCompareParamRef.current = null;
-    clearHashParam('compare');
-  }, []);
+  const handlePalettePick = useCallback((hit: PaletteHit) => {
+    if (hit.kind === 'preset') {
+      setDossierPresetName(hit.id);
+    } else if (hit.kind === 'suite') {
+      navigateWorkspace('ablations', { suite: hit.id });
+    } else if (hit.kind === 'lab') {
+      navigateWorkspace('ablations', { lab: hit.id, sub: 'labs' });
+    } else if (hit.kind === 'optimizer') {
+      navigateWorkspace('benchmarks', { sub: 'optimizers' });
+    } else if (hit.kind === 'rule') {
+      navigateWorkspace('architectures', { sub: 'rules' });
+    }
+  }, [navigateWorkspace]);
 
-  const countText = useMemo(() => {
-    if (!benchmark) return '';
-    if (tab === 'atlas') {
-      if (!atlas) return lang === 'zh' ? '图谱加载中…' : 'Loading atlas…';
-      const n =
-        family === 'all'
-          ? atlas.presets.length
-          : atlas.presets.filter((p) => p.family === family).length;
-      return `${t(lang, 'showingCount')} ${n} ${t(lang, 'ofTotal')} ${atlas.presets.length} ${t(lang, 'presetsWord')}`;
-    }
-    if (tab === 'ablations') {
-      const count = Array.isArray(benchmark.ablations?.suites)
-        ? benchmark.ablations.suites.length
-        : Object.keys(benchmark.ablations?.suites ?? {}).length;
-      return `${benchmark.ablations.suite_count ?? count} ${lang === 'zh' ? '套实验' : 'suites'} · ${benchmark.conjectures.lab_count} ${lang === 'zh' ? '验证实验' : 'labs'}`;
-    }
-    if (tab === 'arena') {
-      return `${arenaCards.length} ${lang === 'zh' ? '项记录' : 'entries'}`;
-    }
-    if (tab === 'scaling') {
-      return `${t3?.cells.length ?? 16} T3 · ${benchmark.systems.hardware?.length ?? new Set(benchmark.systems.roofline.map(r => r.hw_id)).size} ${lang === 'zh' ? '加速器' : 'accelerators'}`;
-    }
-    const n =
-      family === 'all'
-        ? runs.length
-        : runs.filter((r) => inferRunFamily(r, presetMap) === family).length;
-    return `${t(lang, 'showingCount')} ${n} ${t(lang, 'ofTotal')} ${runs.length} ${t(lang, 'runsWord')}`;
-  }, [benchmark, atlas, tab, family, runs, presetMap, lang, arenaCards.length, t3]);
+  const meta = coreData?.meta ?? searchIndex?.meta;
 
-  const docsHref = docsUrl(lang);
-  const heroPresetCount = atlas?.preset_count ?? 258;
-  const heroOptCount = atlas?.landscape?.optimizer_count ?? COMPOSER_OPTIMIZERS.length;
-  const heroPluginCount = atlas?.plugin_count ?? 16;
+  const workspaceOptions = useMemo(
+    () =>
+      WORKSPACE_TABS.map((wt) => {
+        const count =
+          wt.id === 'benchmarks'
+            ? runs.length || undefined
+            : wt.id === 'ablations'
+              ? meta?.ablation_suite_count ?? 20
+              : wt.id === 'scaling'
+                ? 106
+                : meta?.preset_count ?? 258;
+        return {
+          id: wt.id,
+          label: lang === 'zh' ? wt.zh : wt.en,
+          count,
+        };
+      }),
+    [lang, runs.length, meta],
+  );
 
   return (
-    <div className="dream-sky">
-      <div className="wrap">
-        <header className="topbar">
-          <button type="button" className="brand" onClick={() => navigateTab('results')}>
-            <span className="brand-mark">LM↗</span>
-            <span>LM Hub</span>
-            <span className="brand-sub">· {t(lang, 'brandSub')}</span>
-          </button>
+    <>
+      <div id="obs-app-root" className={pinned.length > 0 ? 'obs-shell has-dock' : 'obs-shell'}>
+        <a href="#main-workspace" className="skip-link">
+          {lang === 'zh' ? '跳到主工作区' : 'Skip to workspace'}
+        </a>
 
-          <nav className="topbar-links" aria-label="Primary actions">
-            <a className="nav-link" href={docsHref}>
-              {t(lang, 'navDocs')}
-            </a>
-            <button type="button" className="nav-link" onClick={() => setProtocolOpen(true)}>
-              {t(lang, 'navProtocol')}
-            </button>
-            <button type="button" className="nav-pill-btn receipt-btn" onClick={() => setReceiptOpen(true)}>
-              {t(lang, 'navReceipt')}
-            </button>
-            <a
-              className="nav-link"
-              href="https://github.com/ZaychikLiu/lm-hub"
-              target="_blank"
-              rel="noreferrer"
-            >
-              {t(lang, 'navGitHub')} ↗
-            </a>
+        {/* Non-sticky 44px Utility Topbar */}
+        <header className="topbar">
+          <div className="topbar-inner">
             <button
               type="button"
-              className="nav-cta-rose"
-              onClick={() => navigateTab('atlas', 'section=contribute')}
+              className="brand"
+              onClick={() => navigateWorkspace('benchmarks')}
             >
-              {t(lang, 'navContribute')}
+              <span className="brand-mark">LM</span>
+              <span>LM Hub Observatory</span>
+              <span className="brand-version">V{meta?.version ?? '0.8.0'}</span>
             </button>
-            <button
-              type="button"
-              className="nav-pill-btn"
-              aria-pressed={theme === 'dark'}
-              onClick={() => setTheme((x) => (x === 'light' ? 'dark' : 'light'))}
-            >
-              {theme === 'light' ? t(lang, 'themeDark') : t(lang, 'themeLight')}
-            </button>
-            <button
-              type="button"
-              className="nav-pill-btn"
-              onClick={() => setLang((l) => (l === 'en' ? 'zh' : 'en'))}
-            >
-              {t(lang, 'langToggle')}
-            </button>
-          </nav>
+
+            <div className="topbar-tools">
+              <button
+                type="button"
+                className="search-trigger"
+                onClick={() => setPaletteOpen(true)}
+                aria-label={t(lang, 'searchShortcutHint')}
+              >
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {lang === 'zh' ? '搜索预设 / 消融 / 实验室' : 'Search presets, suites, labs'}
+                </span>
+                <span className="kbd-hint">{isMac ? '⌘K' : 'Ctrl K'}</span>
+              </button>
+
+              <button type="button" className="util-btn" onClick={() => setProtocolOpen(true)}>
+                {t(lang, 'navProtocol')}
+              </button>
+              <button
+                type="button"
+                className="util-btn"
+                onClick={() => setLang((l) => (l === 'en' ? 'zh' : 'en'))}
+              >
+                {t(lang, 'langToggle')}
+              </button>
+              <button
+                type="button"
+                className="util-btn"
+                onClick={() => setTheme((th) => (th === 'light' ? 'dark' : 'light'))}
+              >
+                {theme === 'light' ? t(lang, 'themeDark') : t(lang, 'themeLight')}
+              </button>
+              <a className="util-btn" href={docsUrl(lang, '')}>
+                {t(lang, 'navDocs')} ↗
+              </a>
+              <a className="util-btn" href={REPO_URL} target="_blank" rel="noreferrer">
+                {t(lang, 'navGitHub')} ↗
+              </a>
+            </div>
+          </div>
         </header>
 
-        {loadError && (
-          <div className="card" style={{ color: 'var(--rose)', marginBottom: 16 }}>
-            {lang === 'zh' ? '观测台数据加载失败：' : 'Failed to load observatory data: '}{loadError}
-          </div>
-        )}
+        {/* Sticky 50px Workspace Navigation */}
+        <nav className="nav-sticky" aria-label={lang === 'zh' ? '主工作区导航' : 'Primary Workspace Navigation'}>
+          <div
+            className="nav-sticky-inner"
+            onMouseEnter={() => {
+              prefetchDataJson('ablations_data.json');
+              prefetchDataJson('scaling_systems_data.json');
+            }}
+          >
+            <TabList
+              ariaLabel="Workspaces"
+              variant="workspace"
+              value={workspace}
+              onChange={(ws) => navigateWorkspace(ws)}
+              options={workspaceOptions}
+            />
 
-        <main>
-          {!benchmark ? (
-            <div className="card" style={{ padding: 36, textAlign: 'center', color: 'var(--muted)' }}>
-              {lang === 'zh' ? '正在加载观测台数据...' : 'Loading observatory telemetry...'}
-            </div>
-          ) : (
-            <>
-              {tab === 'results' && (
-                <section className="observatory-hero">
-                  <img src="./brand/observatory-hero.svg" alt="" className="hero-backdrop" aria-hidden="true" />
-                  <div>
-                    <div className="hero-eyebrow">{t(lang, 'heroEyebrow')}</div>
-                    <h1>
-                      {t(lang, 'heroTitlePrefix')}
-                      <em>{t(lang, 'heroTitleEm')}</em>
-                    </h1>
-                    <p className="hero-lead">{t(lang, 'heroLead')}</p>
-
-                    <div className="hero-stats">
-                      <div className="hero-stat">
-                        <strong>{heroPresetCount}</strong>
-                        <span>{t(lang, 'statPresets')}</span>
-                      </div>
-                      <div className="hero-stat">
-                        <strong>{heroOptCount}</strong>
-                        <span>{t(lang, 'statOptimizers')}</span>
-                      </div>
-                      <div className="hero-stat">
-                        <strong>{hwCount}</strong>
-                        <span>{t(lang, 'statHardware')}</span>
-                      </div>
-                      <div className="hero-stat">
-                        <strong>{benchmark.conjectures.lab_count}</strong>
-                        <span>{t(lang, 'statLabs')}</span>
-                      </div>
-                      <div className="hero-stat">
-                        <strong>{heroPluginCount} · {suiteCount}</strong>
-                        <span>{t(lang, 'statPlugins')} · {t(lang, 'statAblations')}</span>
-                      </div>
-                    </div>
-
-                    <div className="hero-actions">
-                      <button
-                        type="button"
-                        className="btn-primary"
-                        onClick={() => setProtocolOpen(true)}
-                      >
-                        {t(lang, 'ctaProtocol')}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-secondary"
-                        onClick={() => navigateTab('leaderboard')}
-                      >
-                        {t(lang, 'ctaLeaderboard')}
-                      </button>
-                      <a className="btn-secondary" href={docsHref}>
-                        {t(lang, 'ctaDocs')}
-                      </a>
-                    </div>
-                  </div>
-
-                  <Constellation
-                    runs={runs}
-                    presets={presetMap}
-                    activeFamily={family}
-                    lang={lang}
-                    theme={theme}
-                    onSelectPreset={openDrawerByName}
-                    onPinPreset={pinPreset}
-                  />
-                </section>
-              )}
-
-              <nav className="workspace-navigation" aria-label="Observatory navigation">
-                <div className="workspace-nav-inner">
-                  <div ref={tabsRef} className="tabs" role="tablist" aria-label="Observatory workspaces">
-                    {TAB_META.map((item) => (
-                      <button
-                        key={item.id}
-                        id={`tab-${item.id}`}
-                        type="button"
-                        role="tab"
-                        aria-selected={tab === item.id}
-                        aria-controls={`panel-${item.id}`}
-                        className={`tab-btn ${tab === item.id ? 'active' : ''}`}
-                        onClick={() => navigateTab(item.id)}
-                      >
-                        {item.num} {item[lang]}
-                      </button>
-                    ))}
-                  </div>
-
-                  <div className="workspace-count">{countText}</div>
-                </div>
-
-                {/* Persistent Honest 3-Tier Scope Bar */}
-                <div className="tier-scope-bar">
-                  <div className="tier-pills">
-                    <button
-                      type="button"
-                      className={`tier-pill ${tab !== 'scaling' ? 'active' : ''}`}
-                      onClick={() => navigateTab('results')}
-                    >
-                      {t(lang, 'tierT0')}
-                    </button>
-                    <button
-                      type="button"
-                      className={`tier-pill open-cell ${tab === 'scaling' && hashParams.get('sub') === 't2' ? 'active' : ''}`}
-                      onClick={() => navigateTab('scaling', 'sub=t2')}
-                    >
-                      {t(lang, 'tierT2')}
-                    </button>
-                    <button
-                      type="button"
-                      className={`tier-pill open-cell ${tab === 'scaling' && hashParams.get('sub') !== 't2' ? 'active' : ''}`}
-                      onClick={() => navigateTab('scaling', 'sub=t3')}
-                    >
-                      {t(lang, 'tierT3')}
-                    </button>
-                  </div>
-                  <span style={{ color: 'var(--muted)' }}>
-                    {t(lang, 'tierNote')}
-                  </span>
-                </div>
-
-                {(tab === 'results' || tab === 'leaderboard' || tab === 'atlas') && (
-                  <div className="workspace-filters">
-                    <button
-                      type="button"
-                      aria-pressed={family === 'all'}
-                      className={`filter-pill ${family === 'all' ? 'active' : ''}`}
-                      onClick={() => setFamily('all')}
-                    >
-                      {familyLabel('all', lang)}
-                    </button>
-                    {presentFamilies.map((fam) => {
-                      const tone = toneForFamily(fam, theme);
-                      return (
-                        <button
-                          key={fam}
-                          type="button"
-                          aria-pressed={family === fam}
-                          className={`filter-pill ${family === fam ? 'active' : ''}`}
-                          style={
-                            {
-                              '--pill-ink': tone.ink,
-                              '--pill-soft': tone.soft,
-                            } as React.CSSProperties
-                          }
-                          onClick={() => setFamily(fam)}
-                        >
-                          <span className="filter-dot" style={{ background: tone.ink }} />
-                          <span>{familyLabel(fam, lang)}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </nav>
-
-              <Suspense fallback={<div className="card" role="status">{lang === 'zh' ? '正在加载工作区…' : 'Loading workspace…'}</div>}>
-              <div id={`panel-${tab}`} role="tabpanel" aria-labelledby={`tab-${tab}`}>
-                {tab === 'results' && (
-                  <ResultsWorkbench
-                    runs={runs}
-                    onPinPreset={pinPreset}
-                    baseline={baseline}
-                    presets={presetMap}
-                    optimizers={benchmark.optimizers?.results ?? []}
-                    parity={benchmark.parity?.results ?? []}
-                    precision={benchmark.parity.precision}
-                    precisionScope={benchmark.parity.precision_scope}
-                    activeFamily={family}
-                    costScope={benchmark.isoflop?.cost_scope}
-                    initialRunId={hashParams.get('run')}
-                    lang={lang}
-                    theme={theme}
-                    onSelectRun={setSelectedRun}
-                    onOpenDrawer={openDrawerByName}
-                    onResetFamily={() => setFamily('all')}
-                  />
-                )}
-
-                {tab === 'leaderboard' && (
-                  <LeaderboardView
-                    runs={runs}
-                    presets={presetMap}
-                    activeFamily={family}
-                    lang={lang}
-                    theme={theme}
-                    onSelectRun={setSelectedRun}
-                    onOpenDrawer={openDrawerByName}
-                    onCompareRun={pinPreset}
-                    onResetFamily={() => setFamily('all')}
-                  />
-                )}
-
-                {tab === 'ablations' && (
-                  <AblationsView
-                    initialSuiteId={hashParams.get('suite')}
-                    initialLabId={hashParams.get('lab')}
-                    suitesInput={benchmark.ablations?.suites ?? []}
-                    labsInput={benchmark.conjectures?.labs ?? []}
-                    verticalTracks={benchmark.vertical_tracks}
-                    lang={lang}
-                  />
-                )}
-
-                {tab === 'arena' && (!arenaLoaded ? (
-                  <div className="card" role="status" style={{ padding: 32, textAlign: 'center', color: 'var(--muted)' }}>
-                    {lang === 'zh' ? '正在加载竞技场披露卡片…' : 'Loading Arena disclosure cards…'}
-                  </div>
-                ) : (
-                  <ArenaGymView
-                    cards={arenaCards}
-                    verticalTracks={benchmark.vertical_tracks}
-                    lang={lang}
-                    onSelectCard={setSelectedCard}
-                    onOpenDrawer={openDrawerByName}
-                  />
-                ))}
-
-                {tab === 'scaling' && (!t3 ? (
-                  <div className="card" role="status" style={{ padding: 32, textAlign: 'center', color: 'var(--muted)' }}>
-                    {lang === 'zh' ? '正在加载 T2/T3 缩放清单…' : 'Loading T2/T3 scaling manifests…'}
-                  </div>
-                ) : (
-                  <ScalingSystemsView
-                    initialHardwareId={hashParams.get('hardware')}
-                    scaling={benchmark.scaling?.results ?? []}
-                    scalingScope={benchmark.scaling?.scope}
-                    mup={benchmark.mup}
-                    systems={benchmark.systems}
-                    t2={t2Manifest}
-                    t3={t3}
-                    universalRef={benchmark.universal_scaling_reference}
-                    fixedTpp={benchmark.fixed_tpp_ladder}
-                    kernelCapabilities={kernelCapabilities}
-                    presets={atlas?.presets ?? []}
-                    atlasLoaded={Boolean(atlas)}
-                    composerPreset={composerPreset}
-                    initialSubTab={
-                      hashParams.get('sub') === 'systems'
-                        ? 'systems'
-                        : hashParams.get('sub') === 'composer'
-                          ? 'composer'
-                          : hashParams.get('sub') === 't2'
-                            ? 't2'
-                            : hashParams.get('sub') === 't3'
-                              ? 't3'
-                              : undefined
-                    }
-                    lang={lang}
-                    onOpenComposer={() => {
-                      setComposerRequested(true);
-                      void ensureAtlas();
-                    }}
-                    onNavigateContribute={(cellId) =>
-                      navigateTab('atlas', cellId ? `section=contribute&cell=${encodeURIComponent(cellId)}` : 'section=contribute')
-                    }
-                  />
-                ))}
-
-                {tab === 'atlas' && (!atlas ? (
-                  <div className="card" role="status" style={{ padding: 32, textAlign: 'center', color: 'var(--muted)' }}>
-                    {lang === 'zh' ? '正在加载架构图谱与工程规则…' : 'Loading Model Atlas & engineering rules…'}
-                  </div>
-                ) : (
-                  <ModelAtlasView
-                    presets={atlas.presets}
-                    pluginsInput={atlas.plugins}
-                    engineeringRules={atlas.engineering_rules}
-                    designTimeline={atlas.design_timeline}
-                    runs={runs}
-                    t3={t3}
-                    activeFamily={family}
-                    initialRuleId={hashParams.get('rule')}
-                    initialSection={hashParams.get('section')}
-                    initialCellId={hashParams.get('cell')}
-                    lang={lang}
-                    theme={theme}
-                    onSelectPreset={openDrawerByName}
-                    onPinPreset={pinPreset}
-                    onCompareRun={pinPreset}
-                    onResetFamily={() => setFamily('all')}
-                  />
-                ))}
-              </div>
-              </Suspense>
-            </>
-          )}
-        </main>
-
-        {benchmark && (
-          <>
-            <footer className="site-footer">
-              <span>{t(lang, 'footerLeft')}</span>
-              <span className="mono">
-                {t(lang, 'footerRight')} {schemaLabel}{atlas ? ` · ${atlas.schema}` : ''} · #{protocolFingerprint.slice(0, 8)}
-              </span>
-            </footer>
-
-            <CommandPalette atlas={atlas} benchmark={benchmark} lang={lang} onOpen={() => void ensureAtlas()} />
-            <CompareTray names={pinned} lang={lang} onRemove={name => setPinned(current => current.filter(p => p !== name))} onClear={() => setPinned([])} onOpen={() => setCompareOpen(true)} />
-            <Suspense fallback={<div role="status">{lang === 'zh' ? '正在加载…' : 'Loading…'}</div>}>
-            {compareOpen && <CompareModal names={pinned} presets={presetMap} runs={runs} lang={lang} onClose={closeCompareModal} />}
-            {pendingDrawerName && !drawerPreset && (
-              <div className="drawer-backdrop" onClick={closeModelDrawer}>
-                <div className="drawer-panel" role="dialog" aria-modal="true" aria-label={pendingDrawerName} onClick={(e) => e.stopPropagation()}>
-                  <div className="modal-head">
-                    <h3>{pendingDrawerName}</h3>
-                    <button type="button" className="close-btn" onClick={closeModelDrawer} aria-label={t(lang, 'closeWord')}>×</button>
-                  </div>
-                  <p style={{ color: 'var(--muted)' }}>
-                    {lang === 'zh' ? '正在加载预设档案与成本审计…' : 'Loading preset dossier & audited costs…'}
-                  </p>
-                </div>
-              </div>
+            {activeFamily !== 'all' && (
+              <button
+                type="button"
+                className="nav-context-pill"
+                onClick={() => setActiveFamily('all')}
+              >
+                <span>{familyLabel(activeFamily, lang)}</span>
+                <span>×</span>
+              </button>
             )}
-            {drawerPreset && <ModelDrawer
-              onPinPreset={pinPreset}
-              preset={drawerPreset}
-              run={drawerPreset ? runs.find((r) => r.preset === drawerPreset.name) : undefined}
+          </div>
+        </nav>
+
+        {/* Main Workspace Canvas */}
+        <main id="main-workspace" className="wrap">
+          {bootError && (
+            <div className="scope-banner warn" style={{ marginBottom: 16 }}>
+              <strong>{lang === 'zh' ? '启动错误：' : 'Boot Error:'}</strong> {bootError}
+            </div>
+          )}
+
+          {workspace === 'ablations' && loadErrors.ablations && (
+            <div className="scope-banner warn" style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+              <span>{lang === 'zh' ? `消融数据加载失败：${loadErrors.ablations}` : `Failed to load ablations data: ${loadErrors.ablations}`}</span>
+              <button type="button" className="btn btn-sm" onClick={() => ensureAblations(true)}>{lang === 'zh' ? '重试' : 'Retry'}</button>
+            </div>
+          )}
+          {workspace === 'scaling' && (loadErrors.scaling || loadErrors.cluster) && (
+            <div className="scope-banner warn" style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+              <span>{lang === 'zh' ? `扩展与系统数据加载失败：${loadErrors.scaling ?? loadErrors.cluster}` : `Failed to load scaling/cluster data: ${loadErrors.scaling ?? loadErrors.cluster}`}</span>
+              <button type="button" className="btn btn-sm" onClick={() => { ensureScaling(true); ensureClusterManifests(true); }}>{lang === 'zh' ? '重试' : 'Retry'}</button>
+            </div>
+          )}
+          {workspace === 'architectures' && (loadErrors.atlas || loadErrors.arena) && (
+            <div className="scope-banner warn" style={{ marginBottom: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+              <span>{lang === 'zh' ? `架构图谱/竞技场加载失败：${loadErrors.atlas ?? loadErrors.arena}` : `Failed to load atlas/arena data: ${loadErrors.atlas ?? loadErrors.arena}`}</span>
+              <button type="button" className="btn btn-sm" onClick={() => { ensureAtlas(true); ensureArena(true); }}>{lang === 'zh' ? '重试' : 'Retry'}</button>
+            </div>
+          )}
+
+          {!coreData && !bootError && (
+            <div className="empty-state">
+              {lang === 'zh' ? '正在加载观测台核心实测数据...' : 'Loading Observatory core metrics...'}
+            </div>
+          )}
+
+          {coreData && workspace === 'benchmarks' && (
+            <BenchmarksWorkspace
+              runs={runs}
+              baseline={baselineRun}
+              presets={presetMap}
+              optimizers={coreData.optimizers.results}
+              parity={coreData.parity.results}
+              precision={coreData.parity.precision}
+              activeFamily={activeFamily}
+              initialSubView={subView}
+              initialRunId={params.get('run')}
+              pinned={pinned}
               lang={lang}
               theme={theme}
-              onClose={closeModelDrawer}
-              onLoadInComposer={(p) => {
-                setComposerPreset(p);
-                setComposerRequested(true);
-                navigateTab('scaling', 'sub=composer');
-              }}
+              onPinPreset={handleTogglePin}
+              onOpenDossier={(name) => setDossierPresetName(name)}
+              onSelectFamily={setActiveFamily}
+              onResetFamily={() => setActiveFamily('all')}
+              onSubChange={(next) => handleSubChange('benchmarks', next)}
             />
-            }
-            {selectedRun && <ExperimentModal
-              run={selectedRun}
-              baseline={baseline}
-              preset={selectedRun ? presetMap.get(selectedRun.preset) : undefined}
-              lang={lang}
-              onClose={() => setSelectedRun(null)}
-              onOpenDrawer={openDrawerByName}
-            />
-            }
-            {protocolOpen && <ProtocolModal
-              open={protocolOpen}
-              fingerprint={protocolFingerprint}
-              scope={protocolScope}
-              lang={lang}
-              onClose={() => setProtocolOpen(false)}
-            />
-            }
-            {selectedCard && <DisclosureModal
-              card={selectedCard}
-              lang={lang}
-              onClose={() => setSelectedCard(null)}
-              onOpenDrawer={openDrawerByName}
-            />
-            }
-            {receiptOpen && <AutopilotReceiptModal
-              open={receiptOpen}
-              atlas={atlas}
-              benchmark={benchmark}
-              lang={lang}
-              onClose={() => setReceiptOpen(false)}
-            />
-            }
+          )}
+
+          {workspace === 'ablations' && (
+            <Suspense fallback={<div className="empty-state">{lang === 'zh' ? '加载消融工作区...' : 'Loading Ablations...'}</div>}>
+              {ablationsData ? (
+                <AblationsView
+                  suitesInput={ablationsData.ablations.suites}
+                  labs={labsList}
+                  verticalTracks={labsData?.vertical_tracks}
+                  labsLoading={labsLoading}
+                  initialSub={subView}
+                  initialSuiteId={params.get('suite')}
+                  initialLabId={params.get('lab')}
+                  lang={lang}
+                  theme={theme}
+                  onRequestLabs={() => ensureLabs()}
+                  onSubChange={(next) => handleSubChange('ablations', next)}
+                />
+              ) : !loadErrors.ablations ? (
+                <div className="empty-state">{lang === 'zh' ? '正在按需获取 20 套消融矩阵...' : 'Fetching 20 controlled ablation suites...'}</div>
+              ) : null}
             </Suspense>
-          </>
-        )}
+          )}
+
+          {workspace === 'scaling' && (
+            <Suspense fallback={<div className="empty-state">{lang === 'zh' ? '加载缩放与系统边界...' : 'Loading Scaling & Systems...'}</div>}>
+              {scalingData ? (
+                <ScalingSystemsView
+                  scaling={scalingData.scaling.results}
+                  scalingScope={scalingData.scaling.scope}
+                  mup={scalingData.mup}
+                  systems={scalingData.systems}
+                  t2={t2Data}
+                  t3={t3Data}
+                  universalRef={scalingData.universal_scaling_reference}
+                  fixedTpp={fixedTppData}
+                  kernelCapabilities={scalingData.systems.kernel_capabilities}
+                  initialHardwareId={params.get('hw')}
+                  initialSubTab={subView}
+                  lang={lang}
+                  onRequestClusterManifests={() => ensureClusterManifests()}
+                  onSubChange={(next) => handleSubChange('scaling', next)}
+                />
+              ) : !loadErrors.scaling ? (
+                <div className="empty-state">{lang === 'zh' ? '正在获取扩展律与 Roofline 数据...' : 'Fetching scaling laws and systems rooflines...'}</div>
+              ) : null}
+            </Suspense>
+          )}
+
+          {workspace === 'architectures' && (
+            <Suspense fallback={<div className="empty-state">{lang === 'zh' ? '加载架构图谱...' : 'Loading Architectures...'}</div>}>
+              <ArchitecturesWorkspace
+                presets={atlasData?.presets ?? []}
+                pluginsInput={atlasData?.plugins ?? []}
+                engineeringRules={atlasData?.engineering_rules ?? []}
+                designTimeline={atlasData?.design_timeline ?? []}
+                runs={runs}
+                arenaCards={arenaCards}
+                verticalTracks={labsData?.vertical_tracks}
+                atlasLoading={atlasLoading}
+                arenaLoading={arenaLoading}
+                activeFamily={activeFamily}
+                pinned={pinned}
+                composerPreset={composerPreset}
+                initialSubView={subView}
+                initialSection={params.get('section')}
+                lang={lang}
+                theme={theme}
+                onPinPreset={handleTogglePin}
+                onOpenDossier={(name) => setDossierPresetName(name)}
+                onSelectComposerPreset={(preset) => setComposerPreset(preset)}
+                onSelectArenaCard={(card) => setSelectedCard(card)}
+                onResetFamily={() => setActiveFamily('all')}
+                onRequestAtlas={() => ensureAtlas()}
+                onRequestArena={() => ensureArena()}
+                onSubChange={(next) => handleSubChange('architectures', next)}
+              />
+            </Suspense>
+          )}
+
+          <footer style={{ marginTop: 40, paddingTop: 16, borderTop: '1px solid var(--line)', display: 'flex', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10, fontSize: 12.5, color: 'var(--muted)' }}>
+            <span>{t(lang, 'footerLeft')}</span>
+            <span className="mono">{t(lang, 'footerRight')} {coreData?.schema ?? 'lmhub-core-results-v2'}</span>
+          </footer>
+        </main>
+
+        <CompareTray
+          pinned={pinned}
+          runs={runs}
+          lang={lang}
+          onAddAnchor={() => setPinned((p) => addComparePreset(p, 'dense_gqa'))}
+          onRemove={(name) => setPinned((p) => p.filter((x) => x !== name))}
+          onClear={() => setPinned([])}
+          onOpen={() => setCompareOpen(true)}
+        />
       </div>
-    </div>
+
+      {/* Overlays mounted cleanly outside inert #obs-app-root */}
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        index={searchIndex}
+        lang={lang}
+        onPick={handlePalettePick}
+      />
+
+      <ArchitectureDossier
+        open={Boolean(dossierPresetName)}
+        loading={atlasLoading}
+        presetName={dossierPresetName}
+        preset={dossierPresetName ? presetMap.get(dossierPresetName) ?? null : null}
+        run={dossierPresetName ? runs.find((r) => r.preset === dossierPresetName) ?? null : null}
+        anchorPreset={presetMap.get('dense_gqa') ?? null}
+        pinned={dossierPresetName ? pinned.includes(dossierPresetName) : false}
+        lang={lang}
+        onClose={() => {
+          setDossierPresetName(null);
+          replaceHashParams({ preset: undefined });
+        }}
+        onCompare={handleTogglePin}
+        onOpenComposer={(p) => {
+          setComposerPreset(p);
+          setDossierPresetName(null);
+          navigateWorkspace('architectures', { sub: 'composer' });
+        }}
+      />
+
+      <ProtocolModal
+        open={protocolOpen}
+        fingerprint={coreData?.isoflop.dataset?.revision ? String(coreData.isoflop.dataset.revision) : 't0-v2-protocol'}
+        scope={coreData?.isoflop.scope ?? 'Compute-matched T0-v2 reference protocol (±1% preflight, ±2% cumulative FLOPs).'}
+        lang={lang}
+        onClose={() => setProtocolOpen(false)}
+      />
+
+      <DisclosureModal
+        card={selectedCard}
+        lang={lang}
+        onClose={() => setSelectedCard(null)}
+        onOpenDrawer={(name) => setDossierPresetName(name)}
+      />
+
+      {compareOpen && (
+        <Suspense fallback={null}>
+          <CompareModal
+            open={compareOpen}
+            names={pinned}
+            presets={presetMap}
+            runs={runs}
+            lang={lang}
+            theme={theme}
+            onClose={() => setCompareOpen(false)}
+            onRemove={(name) => setPinned((p) => p.filter((x) => x !== name))}
+          />
+        </Suspense>
+      )}
+    </>
   );
 };
 

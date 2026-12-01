@@ -3,6 +3,9 @@ title: 路线图
 description: 从 T0 架构与数值验证台走向开放 T3 10²⁰ FLOPs 扩展与 GPU/Triton 后端的里程碑。
 ---
 
+- **已完成（`v0.8`）**：
+  - 全新重构 4 工作区 Web 观测台（`Benchmarks`、`Ablations & Labs`、`Scaling & Systems`、`Atlas & Ecosystem`），采用按需拆分 JSON 负载（`core_results.json`、`ablations_data.json`、`labs_tracks_data.json`、`scaling_systems_data.json`、`search_index.json`、`research_atlas.json`）、无障碍抽屉/对比弹窗、统一 106 单元开放集群认领表（`T2-50B`、`T3 10²⁰ FLOPs`、`Fixed-TPP`）与交互式 Universal Scaling 早期前缀预测面板；
+  - 深化工程与公平协议：加固 `Pion`、`HyperballOptimizer` μP `O(1)` 宽度学习率迁移、`ZeroCenteredRMSNorm`、`kv_quant_mode` STE、`precision_sim_context`、`FairnessLedger` 锚点失败阻断及双语 Starlight 文档同步。
 - **已完成（`v0.7`）**：
   - 新增保谱正交等价优化器 `Pion`（`pion`，共 `30` 种注册优化器）、分角色 Frobenius 权重范数遥测（`weight_frobenius_by_role`、`detect_role_norm_anomalies`）及本地合成微吞吐基准工具（`lmhub throughput`）；
   - 新增通用缩放律轨迹坍缩 $\Phi(x)$ 与 20% 早期截断预测（`lmhub/scaling/universal.py`、`lmhub universal-fit`）、定理 1 `sqrt_t` / `completep` 时程 LR/WD 缩放（`lmhub/scaling/batch_lr.py`）以及 80 单元开放 `Fixed-TPP` 外推阶梯（`configs/scaling/fixed_tpp_ladder.json`，全部 `open`，绝不从 T0 微基准外推）；

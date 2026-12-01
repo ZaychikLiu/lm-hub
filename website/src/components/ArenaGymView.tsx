@@ -8,6 +8,7 @@ interface ArenaGymViewProps {
   cards: ArenaCard[];
   verticalTracks: VerticalTracks;
   lang: Lang;
+  embedded?: boolean;
   onSelectCard: (card: ArenaCard) => void;
   onOpenDrawer: (presetName: string) => void;
 }
@@ -88,6 +89,7 @@ export const ArenaGymView: React.FC<ArenaGymViewProps> = ({
   cards,
   verticalTracks,
   lang,
+  embedded = false,
   onSelectCard,
   onOpenDrawer,
 }) => {
@@ -98,24 +100,26 @@ export const ArenaGymView: React.FC<ArenaGymViewProps> = ({
   const remainingFlops = Number((gymDemo.budget_after as Record<string, unknown>)?.remaining_flops ?? beforeFlops * 0.99);
   const usedPct = beforeFlops > 0 ? Math.min(100, Math.max(0, ((beforeFlops - remainingFlops) / beforeFlops) * 100)) : 0;
 
-  return (
-    <section className="section-block">
-      <div className="section-head">
-        <div>
-          <div className="section-eyebrow">{t(lang, 'arenaEyebrow')}</div>
-          <h1>
-            {t(lang, 'arenaTitlePrefix')}
-            <em>{t(lang, 'arenaTitleEm')}</em>
-          </h1>
-          <p className="section-desc">{t(lang, 'arenaDesc')}</p>
+  const content = (
+    <>
+      {!embedded && (
+        <div className="section-head">
+          <div>
+            <div className="section-eyebrow">{t(lang, 'arenaEyebrow')}</div>
+            <h1>
+              {t(lang, 'arenaTitlePrefix')}
+              <em>{t(lang, 'arenaTitleEm')}</em>
+            </h1>
+            <p className="section-desc">{t(lang, 'arenaDesc')}</p>
+          </div>
+          <a
+            className="btn-secondary"
+            href={docsUrl(lang, "arena/overview")}
+          >
+            {t(lang, 'ctaDocs')}
+          </a>
         </div>
-        <a
-          className="btn-secondary"
-          href={docsUrl(lang, "arena/overview")}
-        >
-          {t(lang, 'ctaDocs')}
-        </a>
-      </div>
+      )}
 
       {/* 4 Governance Principles */}
       <div className="four-col" style={{ marginBottom: 18 }}>
@@ -148,13 +152,13 @@ export const ArenaGymView: React.FC<ArenaGymViewProps> = ({
             </div>
           </div>
           <span className="status-badge info">
-            {lang === 'zh' ? '数据结构' : 'schema'}: lmhub-arena-card-v1
+            {lang === 'zh' ? '数据结构' : 'schema'}: {cards[0]?.schema ?? 'lmhub-arena-card-v2'}
           </span>
         </div>
 
         <div className="two-col">
           {cards.map((card) => (
-            <article key={card.id} className="card" style={{ background: 'var(--surface-tint)', padding: 16 }}>
+            <article key={card.id} className="surface-inset" style={{ padding: 16 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 10, marginBottom: 8 }}>
                 <div>
                   <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 6 }}>
@@ -284,6 +288,8 @@ export const ArenaGymView: React.FC<ArenaGymViewProps> = ({
           </div>
         </div>
       </div>
-    </section>
+    </>
   );
+
+  return embedded ? <div>{content}</div> : <section className="section-block">{content}</section>;
 };

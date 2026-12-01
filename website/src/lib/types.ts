@@ -1,11 +1,11 @@
 export type Lang = 'en' | 'zh';
 export type Theme = 'light' | 'dark';
+export type WorkspaceId = 'benchmarks' | 'ablations' | 'scaling' | 'architectures';
 export type TabId =
+  | WorkspaceId
   | 'results'
   | 'leaderboard'
-  | 'ablations'
   | 'arena'
-  | 'scaling'
   | 'atlas';
 
 export type TrackId =
@@ -30,6 +30,9 @@ export type Mds6AxisKey =
 export interface FairnessLedger {
   schema?: string;
   admitted: boolean;
+  protocol_valid?: boolean;
+  vs_anchor?: 'anchor' | 'superior' | 'equivalent' | 'inferior' | 'unpaired' | string;
+  is_anchor?: boolean;
   badge: string;
   eval_mode?: EvalMode | string;
   triple_aligned?: boolean;
@@ -95,6 +98,7 @@ export type Ci95Value =
 export interface NoiseFloorInfo {
   floor?: number;
   noise_floor?: number;
+  delta_noise_band?: number;
   z_score?: number;
   above_noise_floor?: boolean;
   clears_noise_floor?: boolean;
@@ -348,15 +352,19 @@ export interface IsoFlopRow {
 
 export interface OptimizerRow {
   optimizer: string;
-  config_fingerprint: string;
+  config_fingerprint?: string;
   val_loss: number;
   val_bpb: number;
+  delta_val_bpb?: number;
   mqar_acc: number;
   induction_acc: number;
   tokens_per_sec: number;
-  max_attn_logit: number;
+  max_attn_logit?: number;
   update_to_weight_rms: number;
   effective_rank: number;
+  admitted?: boolean;
+  optimizer_step_flops_overhead_pct?: number;
+  fairness?: FairnessLedger | null;
   throughput_scope?: string;
   learning_curve: LearningPoint[];
   health?: HealthSnapshot;
@@ -649,6 +657,21 @@ export interface AblationArm {
   ci_95?: Ci95Value;
   ci_low?: number;
   ci_high?: number;
+  delta_ci_95?: { ci_low?: number; ci_high?: number; std_error?: number } | null;
+  paired_bootstrap?: {
+    mean_diff?: number;
+    ci_low?: number;
+    ci_high?: number;
+    p_value?: number;
+    significant?: boolean;
+    std_error?: number;
+  } | null;
+  extrap_val_bpb?: number;
+  optimizer_step_flops_overhead_pct?: number;
+  tuned_lr?: number;
+  tuned_wd?: number;
+  horizon_rule?: string;
+  lr_schedule_requested?: string;
   seed_std?: number | Record<string, number>;
   fairness?: FairnessLedger | null;
   mds6?: Mds6Diagnostics | null;
@@ -663,6 +686,7 @@ export interface AblationSuite {
   title: string;
   axis: string;
   description: string;
+  zh_description?: string;
   anchor_arm: string;
   source_provenance: string;
   eval_mode?: EvalMode | string;
@@ -676,6 +700,7 @@ export interface AblationSuite {
 export interface ConjectureLab {
   id: string;
   title: string;
+  zh_title?: string;
   category: string;
   source_provenance: string;
   hypothesis: string;
@@ -820,6 +845,18 @@ export interface UniversalScheduleFit {
     schedule?: string;
     extrapolation_valid: boolean;
     warnings: string[];
+  };
+  scale_trajectories?: Array<{
+    params: number;
+    compute: number;
+    steps: number[];
+    losses: number[];
+  }>;
+  held_out_trajectory?: {
+    params: number;
+    compute: number;
+    steps: number[];
+    losses: number[];
   };
 }
 
@@ -1058,4 +1095,55 @@ export interface ArenaCard {
     params_total: number;
     dev_bpb: number | null;
   };
+}
+
+export interface ObservatoryMeta {
+  version: string;
+  preset_count: number;
+  optimizer_count: number;
+  ablation_suite_count: number;
+  conjecture_lab_count: number;
+  family_count: number;
+  rule_count: number;
+}
+
+export interface CoreResults {
+  schema?: string;
+  meta: ObservatoryMeta;
+  config_defaults?: Record<string, unknown>;
+  isoflop: BenchmarkData['isoflop'];
+  optimizers: BenchmarkData['optimizers'];
+  parity: BenchmarkData['parity'];
+}
+
+export interface AblationsPayload {
+  schema?: string;
+  meta: ObservatoryMeta;
+  ablations: BenchmarkData['ablations'];
+}
+
+export interface LabsTracksPayload {
+  schema?: string;
+  meta: ObservatoryMeta;
+  conjectures: BenchmarkData['conjectures'];
+  vertical_tracks: BenchmarkData['vertical_tracks'];
+}
+
+export interface ScalingSystemsPayload {
+  schema?: string;
+  meta: ObservatoryMeta;
+  scaling: BenchmarkData['scaling'];
+  mup: BenchmarkData['mup'];
+  systems: BenchmarkData['systems'];
+  universal_scaling_reference?: UniversalScalingReference;
+}
+
+export interface SearchIndex {
+  schema?: string;
+  meta: ObservatoryMeta;
+  presets: Array<{ name: string; title: string; family: string; track: string }>;
+  suites: Array<{ suite: string; title: string; axis: string; anchor_arm: string }>;
+  labs: Array<{ id: string; title: string; zh_title: string; category: string; verdict: string }>;
+  rules: Array<{ rank?: number; domain: string; zh_domain: string; rule: string }>;
+  optimizers: string[];
 }

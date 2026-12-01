@@ -21,7 +21,7 @@ description: 解析硬件规格、注意力 KV 与递归状态账本、投机解
 
 - `compare_cp_strategies(...)` 比较 `ring`、`zigzag_ring`、`ulysses`、`usp_2d` 与 `lasp2_linear` 在上下文并行下的通信与负载均衡；
 - `analyze_ep_alltoall_roofline(...)` 分析专家并行分发/聚合通信量与 DeepEP 两批重叠计算时间；
-- `simulate_chunked_goodput(...)` 对比共部署 Sarathi 分块预填充与 P/D 分离（`pd_disagg=True`）在 TTFT/TPOT SLO 约束下的有效好吞吐；
+- `simulate_chunked_goodput(...)` 对比共部署 Sarathi 分块预填充与 P/D 分离（`pd_disagg=True`）在 TTFT/TPOT SLO 约束下的有效吞吐；
 - `BoundedPrefixCacheSimulator` 联合建模 HBM/DRAM 逐出、TTL 过期、SSM 检查点步长重算，配合 `Eagle3DraftHead` 与 `tree_speculative_verify`。
 
 ```bash

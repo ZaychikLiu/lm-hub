@@ -244,20 +244,30 @@ def precision_sim_context(
         raise ValueError(f"Unknown precision mode: {eff_mode}")
     stochastic = bool(getattr(cfg, "stochastic_rounding", False)) if stochastic_rounding is None else bool(stochastic_rounding)
     candidates = _candidate_quant_linears(model)
-    handles = []
+    originals: list[tuple[nn.Linear, Any, bool]] = []
 
-    def simulate(module, args, output, precision=eff_mode, sr=stochastic):
-        inputs = _ste_qdq(args[0], precision, stochastic_rounding=sr)
-        weight = _ste_qdq(module.weight, precision, stochastic_rounding=sr)
-        bias = module.bias.float() if module.bias is not None else None
-        return F.linear(inputs, weight, bias).to(output.dtype)
+    def _make_sim_forward(mod: nn.Linear, precision: str = eff_mode, sr: bool = stochastic):
+        def simulate(input_tensor: Tensor) -> Tensor:
+            inputs = _ste_qdq(input_tensor, precision, stochastic_rounding=sr)
+            weight = _ste_qdq(mod.weight, precision, stochastic_rounding=sr)
+            bias = mod.bias.float() if mod.bias is not None else None
+            return F.linear(inputs, weight, bias).to(input_tensor.dtype)
+        return simulate
 
     try:
-        handles = [module.register_forward_hook(simulate) for _, module in candidates]
+        for _, module in candidates:
+            was_active = bool(getattr(module, "_precision_sim_active", False))
+            originals.append((module, module.forward, was_active))
+            module._precision_sim_active = True
+            module.forward = _make_sim_forward(module)
         yield
     finally:
-        for handle in handles:
-            handle.remove()
+        for module, orig_forward, was_active in originals:
+            module.forward = orig_forward
+            if was_active:
+                module._precision_sim_active = True
+            elif hasattr(module, "_precision_sim_active"):
+                delattr(module, "_precision_sim_active")
 
 
 def measure_precision_distortion(model, input_ids,

@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {
-  buildSyntheticSmokeSample,
+import * as coreTasks from '../src/lib/coreTasks.ts';
+const {
   CORE_22_CATALOG,
   centerCoreScore,
   isMds6Payload,
   parseCoreEvalPayload,
   parseMds6Payload,
-} from '../src/lib/coreTasks.ts';
+} = coreTasks;
 
 test('CORE_22_CATALOG defines 22 unique tasks across all 4 categories', () => {
   assert.equal(CORE_22_CATALOG.length, 22);
@@ -47,11 +47,8 @@ test('parseCoreEvalPayload handles valid and invalid payloads cleanly', () => {
   assert.throws(() => parseCoreEvalPayload({ tasks: {} }));
 });
 
-test('buildSyntheticSmokeSample flags non-benchmark smoke origin explicitly', () => {
-  const sample = buildSyntheticSmokeSample('dense_gqa', 'kda');
-  assert.equal(sample.isSyntheticSmoke, true);
-  assert.equal(Object.keys(sample.reference).length, 22);
-  assert.equal(Object.keys(sample.candidate).length, 22);
+test('synthetic smoke generator stays removed from coreTasks exports', () => {
+  assert.equal('buildSyntheticSmokeSample' in coreTasks, false);
 });
 
 test('isMds6Payload and parseMds6Payload validate lmhub-diag-v1 diagnostic JSON', () => {

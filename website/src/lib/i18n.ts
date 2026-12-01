@@ -1,4 +1,4 @@
-import type { Lang, TabId } from './types';
+import type { Lang } from './types';
 
 export const FAMILY_LABELS: Record<string, { en: string; zh: string }> = {
   all: { en: 'All families', zh: '全部家族' },
@@ -138,7 +138,7 @@ const CONFIG_LABELS: Record<string, { en: string; zh: string }> = {
   "muonh": { en: "MuonH (Hyperball)", zh: "MuonH 超球面优化器" },
   "pion": { en: "Pion (Spectrum-Preserving)", zh: "Pion（保谱正交等价优化器）" },
   "gatednorm": { en: "GatedNorm (low-rank)", zh: "GatedNorm 低秩门控归一化" },
-  "ihc": { en: "iHC (Identity HC)", zh: "iHC 恒等超连接" },
+  "ihc": { en: "iHC (Identity HC)", zh: "恒等超连接 (iHC)" },
   "use_pko": { en: "PKO (Prev-Key Offset)", zh: "PKO 前键偏移" },
   "use_ngram_memory": { en: "N-gram Hash Memory", zh: "N-gram 哈希记忆" },
   "canon_abcd": { en: "Canon A–D Taps", zh: "Canon A–D 因果短卷积" },
@@ -162,6 +162,9 @@ const CONFIG_LABELS: Record<string, { en: string; zh: string }> = {
   "verified": { en: "Verified", zh: "已验证" },
   "falsified": { en: "Falsified", zh: "已否证" },
   "mechanism_demonstrated": { en: "Mechanism demonstrated", zh: "已演示机制" },
+  "mixed": { en: "Mixed", zh: "结果分化" },
+  "inconclusive": { en: "Inconclusive", zh: "尚无定论" },
+  "refuted": { en: "Refuted", zh: "已证伪" },
 };
 
 /** Translate known configuration identifiers; preserve unknown scientific names. */
@@ -169,14 +172,14 @@ export function configLabel(value: string, lang: Lang): string {
   return CONFIG_LABELS[value]?.[lang] ?? value;
 }
 
-export const TAB_META: Array<{ id: TabId; en: string; zh: string; num: string }> = [
-  { id: 'results', en: 'Results', zh: '基准结果', num: '01' },
-  { id: 'leaderboard', en: 'Leaderboard', zh: '排行榜', num: '02' },
-  { id: 'ablations', en: 'Ablations & Labs', zh: '消融与实验', num: '03' },
-  { id: 'arena', en: 'Arena & Gym', zh: '竞技场', num: '04' },
-  { id: 'scaling', en: 'Scaling & Systems', zh: '缩放与系统', num: '05' },
-  { id: 'atlas', en: 'Atlas & Contribute', zh: '图谱与贡献', num: '06' },
+export const WORKSPACE_TABS: Array<{ id: 'benchmarks' | 'ablations' | 'scaling' | 'architectures'; en: string; zh: string; num: string }> = [
+  { id: 'benchmarks', en: 'Benchmarks', zh: '基准与排行', num: '01' },
+  { id: 'ablations', en: 'Ablations & Labs', zh: '消融与实验室', num: '02' },
+  { id: 'scaling', en: 'Scaling & Systems', zh: '缩放与系统', num: '03' },
+  { id: 'architectures', en: 'Architectures', zh: '架构图谱与设计', num: '04' },
 ];
+
+export const TAB_META = WORKSPACE_TABS;
 
 const DICT = {
   en: {
@@ -186,6 +189,7 @@ const DICT = {
     navReceipt: 'Receipt',
     navGitHub: 'GitHub',
     navContribute: '+ Contribute',
+    searchShortcutHint: 'Search presets, suites, labs...',
     langToggle: '中文',
     themeDark: 'Dark',
     themeLight: 'Light',
@@ -193,9 +197,9 @@ const DICT = {
     tierT0: 'T0 Micro-CPU Reference · 60 steps',
     tierT2: 'T2-50B Open Weights · 10 Open Cells',
     tierT3: 'T3 10²⁰ Open · 16 Cells',
-    tierNote: 'T0 curves are metered; T2-50B and T3 10²⁰ cells remain explicitly OPEN (zero fabricated scores).',
+    tierNote: 'T0 curves are metered; T2-50B, T3 10²⁰, and Fixed-TPP cells remain explicitly OPEN (zero fabricated scores).',
 
-    heroEyebrow: '1 Human · 0 Committees · Compute-Matched LM Observatory · V0.7',
+    heroEyebrow: '1 Human · 0 Committees · Compute-Matched LM Observatory · V0.8',
     heroTitlePrefix: 'How should a language model ',
     heroTitleEm: 'spend its compute?',
     heroLead:
@@ -285,8 +289,6 @@ const DICT = {
     coreViewSpec: '22-Task Spec',
     coreViewPair: 'Paired Dots',
     coreViewMatrix: 'Category Heatmap',
-    corePreviewSmoke: 'Preview Synthetic Smoke',
-    coreHideSmoke: 'Hide Synthetic Smoke',
     coreImportBtn: 'Import CORE-22 / MDS-6 JSON',
     coreImportedBtn: 'Imported Diag / CORE JSON',
 
@@ -301,7 +303,7 @@ const DICT = {
     withinNoiseLabel: 'Within Noise',
     evalModeWord: 'Eval Mode',
 
-    ablEyebrow: '03 / CONTROLLED ABLATIONS & LABS',
+    ablEyebrow: 'CONTROLLED ABLATIONS & LABS',
     ablTitlePrefix: 'Isolated Mechanisms, ',
     ablTitleEm: 'Deterministic Labs & Tracks',
     ablDesc:
@@ -337,7 +339,7 @@ const DICT = {
     tisOn: 'TIS on',
     tisOff: 'off',
 
-    arenaEyebrow: '04 / ARENA & SIGNED GYM',
+    arenaEyebrow: 'ARENA & SIGNED GYM',
     arenaTitlePrefix: 'Autonomous & Human Entries, ',
     arenaTitleEm: 'Disclosure & Metered Gym',
     arenaDesc:
@@ -346,7 +348,7 @@ const DICT = {
     arenaGymHeading: 'Signed Research Gym · 8 MCP Tools',
     arenaReceiptHeading: 'Signed HMAC Evidence Sample',
 
-    scaleEyebrow: '05 / SCALING & SYSTEMS',
+    scaleEyebrow: 'SCALING & SYSTEMS',
     scaleTitlePrefix: 'T2/T3 Open Ladders, ',
     scaleTitleEm: 'Roofline Ceilings & 5-Axis Composer',
     scaleDesc:
@@ -366,7 +368,7 @@ const DICT = {
     loadPresetLabel: 'Load canonical preset',
     hardwareLabel: 'Hardware target',
 
-    atlasEyebrow: '06 / MODEL ATLAS & CONTRIBUTE',
+    atlasEyebrow: 'MODEL ATLAS & CONTRIBUTE',
     atlasTitlePrefix: 'Presets, Plugins, ',
     atlasTitleEm: 'Mechanism Studio & Contribute',
     atlasDesc:
@@ -398,6 +400,29 @@ const DICT = {
     noResults: 'No matching entries for the current filter.',
     resetFilter: 'Reset filters',
 
+    compareDockLabel: 'Compare Dock',
+    addAnchorBtn: '+ dense_gqa Anchor',
+    copyCompareLink: 'Copy ?compare=',
+    copiedWord: 'Copied',
+    compareOpenBtn: 'Compare Matrix',
+    dossierOverview: 'Overview',
+    dossierConfigDiff: 'Config Diff vs Anchor',
+    dossierFairness: 'Fairness & MDS-6',
+    dossierReproduce: 'Reproduce',
+    epistemicMeasured: 'T0-v2 Measured',
+    epistemicAnalytical: 'Analytical Formula',
+    epistemicSynthetic: 'Synthetic Solver',
+    epistemicOpen: 'Open · 0 Submitted',
+    forestReanchorHint: 'Click any arm to re-anchor ΔBPB',
+    forestZeroDelta: '0 (Anchor)',
+    prefixSliderLabel: 'Observation Prefix',
+    mixerWord: 'Mixer',
+    peWord: 'Positional Encoding',
+    residualWord: 'Residual / Norm',
+    ffnWord: 'FFN / MoE',
+    loopWord: 'Recurrence / Loop',
+    memoryWord: 'Memory Aug',
+
     footerLeft: 'LM Hub · Open LLM Architecture, Scaling & Systems Observatory (MIT License)',
     footerRight: 'Schema:',
   },
@@ -408,6 +433,7 @@ const DICT = {
     navReceipt: '研发小票',
     navGitHub: 'GitHub',
     navContribute: '+ 提交方法',
+    searchShortcutHint: '搜索预设、消融套件、实验室...',
     langToggle: 'EN',
     themeDark: '深色',
     themeLight: '浅色',
@@ -415,9 +441,9 @@ const DICT = {
     tierT0: 'T0 微型 CPU 参考套 · 60 步',
     tierT2: 'T2-50B 开放权重 · 10 开放格子',
     tierT3: 'T3 10²⁰ 开放 · 16 单元',
-    tierNote: 'T0 曲线为实测结果；T2-50B 与 T3 10²⁰ 格子均显式标注 OPEN（绝不伪造分数）。',
+    tierNote: 'T0 曲线为实测结果；T2-50B、T3 10²⁰ 与 Fixed-TPP 格子均显式标注 OPEN（绝不伪造分数）。',
 
-    heroEyebrow: '1 人驱动 · 0 委员会 · 等算力 LM 观测台 · V0.7',
+    heroEyebrow: '1 人驱动 · 0 委员会 · 等算力 LM 观测台 · V0.8',
     heroTitlePrefix: '固定训练预算下，模型应如何',
     heroTitleEm: '分配每一分算力？',
     heroLead:
@@ -506,8 +532,6 @@ const DICT = {
     coreViewSpec: '22 项任务规范',
     coreViewPair: '双模型对照点图',
     coreViewMatrix: '分类热力矩阵',
-    corePreviewSmoke: '预览合成冒烟数据',
-    coreHideSmoke: '关闭冒烟预览',
     coreImportBtn: '导入 CORE-22 / MDS-6 JSON',
     coreImportedBtn: '已导入诊断 / CORE JSON',
 
@@ -522,7 +546,7 @@ const DICT = {
     withinNoiseLabel: '噪声范围内',
     evalModeWord: '评估模式',
 
-    ablEyebrow: '03 / 受控消融与验证实验室',
+    ablEyebrow: '受控消融与验证实验室',
     ablTitlePrefix: '单变量消融、',
     ablTitleEm: '确定性验证与垂直赛道',
     ablDesc:
@@ -558,7 +582,7 @@ const DICT = {
     tisOn: '开启 TIS',
     tisOff: '关闭',
 
-    arenaEyebrow: '04 / 竞技场与签名 Gym',
+    arenaEyebrow: '竞技场与签名 Gym',
     arenaTitlePrefix: 'Agent 与人类参赛者、',
     arenaTitleEm: '人工介入披露与计量 Gym',
     arenaDesc:
@@ -567,7 +591,7 @@ const DICT = {
     arenaGymHeading: '签名研究 Gym · 8 项 MCP 工具',
     arenaReceiptHeading: 'HMAC 签名证据样本',
 
-    scaleEyebrow: '05 / 规模扩展与系统边界',
+    scaleEyebrow: '规模扩展与系统边界',
     scaleTitlePrefix: 'T2/T3 开放阶梯、',
     scaleTitleEm: '16 加速器 Roofline 与五轴设计器',
     scaleDesc:
@@ -587,7 +611,7 @@ const DICT = {
     loadPresetLabel: '加载标准预设',
     hardwareLabel: '目标硬件',
 
-    atlasEyebrow: '06 / 模型图谱与贡献指南',
+    atlasEyebrow: '模型图谱与贡献指南',
     atlasTitlePrefix: '架构预设、插件、',
     atlasTitleEm: '机理动画室与开放贡献',
     atlasDesc:
@@ -619,6 +643,29 @@ const DICT = {
     noResults: '当前筛选条件下暂无匹配条目。',
     resetFilter: '重置筛选',
 
+    compareDockLabel: '对比工作栏',
+    addAnchorBtn: '+ dense_gqa 基线锚点',
+    copyCompareLink: '复制对比链接',
+    copiedWord: '已复制',
+    compareOpenBtn: '打开对比矩阵',
+    dossierOverview: '架构概览',
+    dossierConfigDiff: '相对基线配置差异',
+    dossierFairness: '公平性与 MDS-6',
+    dossierReproduce: '复现命令',
+    epistemicMeasured: 'T0-v2 实测',
+    epistemicAnalytical: '解析模型',
+    epistemicSynthetic: '合成求解器',
+    epistemicOpen: '开放 · 0 条提交',
+    forestReanchorHint: '点击任意实验臂即可重设 ΔBPB 锚点',
+    forestZeroDelta: '0（对照锚点）',
+    prefixSliderLabel: '观测前缀比例',
+    mixerWord: '序列混合器 (Mixer)',
+    peWord: '位置编码 (PE)',
+    residualWord: '残差与归一化',
+    ffnWord: '前馈与 MoE',
+    loopWord: '循环与深度模式',
+    memoryWord: '外挂记忆增强',
+
     footerLeft: 'LM Hub · 开源大模型架构、缩放与系统评测观测台（MIT 开源协议）',
     footerRight: '数据协议：',
   },
@@ -628,4 +675,19 @@ export type I18nKey = keyof typeof DICT.en;
 
 export function t(lang: Lang, key: I18nKey): string {
   return DICT[lang][key];
+}
+
+export function localizeWarning(message: string, lang: Lang): string {
+  if (lang !== 'zh') return message;
+  const lower = message.toLowerCase();
+  if (lower.includes('constant learning-rate') || lower.includes('constant lr')) {
+    return '常数学习率调度缺乏显式退火阶段；Universal Scaling Collapse 与终局外推在恒定学习率下失效。';
+  }
+  if (lower.includes('below minimum parameter threshold')) {
+    return '模型参数规模低于 Universal Scaling 合法尺度下限，严禁将微型算力规律跨尺度外推。';
+  }
+  if (lower.includes('below minimum tpp threshold')) {
+    return 'Token-Per-Parameter (TPP) 低于有效稳态塌缩阈值，轨迹预测仅供参考边界提示。';
+  }
+  return message;
 }

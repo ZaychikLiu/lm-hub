@@ -1,82 +1,209 @@
-import { useEffect, useMemo, useState } from 'react';
-import type { BenchmarkData, Lang, ResearchAtlas } from '../lib/types';
-import { fuzzyMatch, routeHash } from '../lib/routes';
+import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { fuzzyMatch } from '../lib/routes';
+import type { Lang, SearchIndex } from '../lib/types';
+import { configLabel, familyLabel, t } from '../lib/i18n';
 import { DialogShell } from './DialogShell';
 
-interface Entry { label: string; detail: string; href: string }
-export function CommandPalette({
-  atlas,
-  benchmark,
-  lang,
-  onOpen,
-}: {
-  atlas: ResearchAtlas | null;
-  benchmark: BenchmarkData;
-  lang: Lang;
-  onOpen?: () => void;
-}) {
-  const [open, setOpen] = useState(false);
-  const [query, setQuery] = useState('');
-  const [active, setActive] = useState(0);
+export type PaletteHit =
+  | { kind: 'preset'; id: string; label: string; sub: string; searchText: string }
+  | { kind: 'suite'; id: string; label: string; sub: string; searchText: string }
+  | { kind: 'lab'; id: string; label: string; sub: string; searchText: string }
+  | { kind: 'rule'; id: string; label: string; sub: string; searchText: string }
+  | { kind: 'optimizer'; id: string; label: string; sub: string; searchText: string };
 
-  const openPalette = () => {
-    setOpen(true);
-    setQuery('');
-    setActive(0);
-    onOpen?.();
+interface CommandPaletteProps {
+  open: boolean;
+  onClose: () => void;
+  index: SearchIndex | null;
+  lang: Lang;
+  onPick: (hit: PaletteHit) => void;
+}
+
+export const CommandPalette: React.FC<CommandPaletteProps> = ({
+  open,
+  onClose,
+  index,
+  lang,
+  onPick,
+}) => {
+  const [query, setQuery] = useState('');
+  const [cursor, setCursor] = useState(0);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const listboxId = useId();
+
+  const items = useMemo<PaletteHit[]>(() => {
+    if (!index) return [];
+    const list: PaletteHit[] = [];
+    for (const p of index.presets) {
+      list.push({
+        kind: 'preset',
+        id: p.name,
+        label: p.title || p.name,
+        sub: `${p.name} · ${familyLabel(p.family, lang)}`,
+        searchText: `${p.name} ${p.title} ${p.family} ${p.track}`,
+      });
+    }
+    for (const s of index.suites) {
+      list.push({
+        kind: 'suite',
+        id: s.suite,
+        label: s.title || s.suite,
+        sub: `${lang === 'zh' ? '消融套件' : 'Suite'} · ${s.axis} (${s.anchor_arm})`,
+        searchText: `${s.suite} ${s.title} ${s.axis} ${s.anchor_arm}`,
+      });
+    }
+    for (const l of index.labs) {
+      const title = lang === 'zh' && l.zh_title ? l.zh_title : l.title;
+      list.push({
+        kind: 'lab',
+        id: l.id,
+        label: title,
+        sub: `${lang === 'zh' ? '验证实验' : 'Lab'} · ${configLabel(l.category, lang)} · ${configLabel(l.verdict, lang)}`,
+        searchText: `${l.id} ${l.title} ${l.zh_title} ${l.category}`,
+      });
+    }
+    for (const o of index.optimizers) {
+      list.push({
+        kind: 'optimizer',
+        id: o,
+        label: o,
+        sub: lang === 'zh' ? '优化器几何对比' : 'Optimizer shootout',
+        searchText: `optimizer ${o}`,
+      });
+    }
+    for (const r of index.rules) {
+      list.push({
+        kind: 'rule',
+        id: String(r.rank ?? r.domain),
+        label: `#${r.rank ?? '—'} · ${lang === 'zh' && r.zh_domain ? r.zh_domain : r.domain}`,
+        sub: r.rule.slice(0, 76),
+        searchText: `${r.domain} ${r.zh_domain} ${r.rule}`,
+      });
+    }
+    return list;
+  }, [index, lang]);
+
+  const kindLabel = (kind: PaletteHit['kind']): string => {
+    if (lang !== 'zh') return kind;
+    switch (kind) {
+      case 'preset': return '预设';
+      case 'suite': return '消融';
+      case 'lab': return '实验';
+      case 'optimizer': return '优化器';
+      case 'rule': return '规则';
+    }
   };
 
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return items.slice(0, 20);
+    const scored: Array<{ score: number; item: PaletteHit }> = [];
+    for (const item of items) {
+      if (!fuzzyMatch(q, item.searchText)) continue;
+      const idLow = item.id.toLowerCase();
+      const lblLow = item.label.toLowerCase();
+      const txtLow = item.searchText.toLowerCase();
+      let score = 10;
+      if (idLow === q || lblLow === q) score = 0;
+      else if (idLow.startsWith(q) || lblLow.startsWith(q)) score = 1;
+      else if (idLow.includes(q) || lblLow.includes(q)) score = 2;
+      else if (txtLow.includes(q)) score = 3;
+      scored.push({ score, item });
+    }
+    scored.sort((a, b) => a.score - b.score || a.item.label.length - b.item.label.length);
+    return scored.slice(0, 24).map((s) => s.item);
+  }, [items, query]);
+
   useEffect(() => {
-    const handler = (event: KeyboardEvent) => {
-      const target = event.target;
-      const typing = target instanceof HTMLElement && (target.isContentEditable || /INPUT|TEXTAREA|SELECT/.test(target.tagName));
-      if ((event.key.toLowerCase() === 'k' && (event.metaKey || event.ctrlKey)) || (event.key === '/' && !typing)) {
-        event.preventDefault();
-        setOpen(value => {
-          const next = !value;
-          if (next) onOpen?.();
-          return next;
-        });
-        setQuery('');
-        setActive(0);
-      }
-    };
-    window.addEventListener('keydown', handler);
-    return () => window.removeEventListener('keydown', handler);
-  }, [onOpen]);
+    if (open) {
+      setQuery('');
+      setCursor(0);
+      window.setTimeout(() => inputRef.current?.focus(), 0);
+    }
+  }, [open]);
 
-  const entries = useMemo<Entry[]>(() => {
-    const presetEntries: Entry[] = atlas
-      ? atlas.presets.map(p => ({ label: p.name, detail: `${p.family} · ${p.title}`, href: routeHash('atlas', { preset: p.name }) }))
-      : benchmark.isoflop.results.map(r => ({ label: r.preset, detail: `T0 · ${r.optimizer}`, href: routeHash('results', { run: r.preset }) }));
-    const ruleEntries: Entry[] = atlas
-      ? atlas.engineering_rules.map(r => ({ label: lang === 'zh' ? r.zh_rule ?? r.rule : r.rule, detail: lang === 'zh' ? r.zh_pitfall ?? r.pitfall : r.pitfall, href: routeHash('atlas', { rule: String(r.rank) }) }))
-      : [];
-    return [
-      ...presetEntries,
-      ...Object.values(benchmark.ablations.suites).map(s => ({ label: s.title, detail: s.suite, href: routeHash('ablations', { suite: s.suite }) })),
-      ...Object.values(benchmark.conjectures.labs).map(l => ({ label: l.title, detail: l.id, href: routeHash('ablations', { lab: l.id }) })),
-      ...[...new Set([...benchmark.systems.roofline.map(h => h.hw_id), ...(benchmark.systems.hardware ?? []).map(h => String(h.id ?? h.hw_id ?? h.name ?? '')).filter(Boolean)])].map(id => ({ label: id, detail: lang === 'zh' ? '硬件' : 'Hardware', href: routeHash('scaling', { sub: 'systems', hardware: id }) })),
-      ...ruleEntries,
-    ];
-  }, [atlas, benchmark, lang]);
+  useEffect(() => {
+    if (!open) return;
+    const activeEl = document.getElementById(`${listboxId}-${cursor}`);
+    activeEl?.scrollIntoView({ block: 'nearest' });
+  }, [cursor, listboxId, open]);
 
-  const matches = entries.filter(e => fuzzyMatch(query, `${e.label} ${e.detail}`)).slice(0, 40);
-  return <>
-    <button className="command-launch nav-pill-btn" type="button" onClick={openPalette}>{lang === 'zh' ? '搜索' : 'Search'} <kbd>⌘K /</kbd></button>
-    {open && <DialogShell onClose={() => setOpen(false)} label={lang === 'zh' ? '全局搜索' : 'Global search'}>
-      <div className="modal-head"><h3>{lang === 'zh' ? '搜索观测台' : 'Search Observatory'}</h3><button className="close-btn" onClick={() => setOpen(false)} aria-label={lang === 'zh' ? '关闭' : 'Close'}>×</button></div>
-      <input autoFocus className="search-input" style={{maxWidth:'100%'}} value={query} aria-label={lang === 'zh' ? '搜索模型、实验或硬件' : 'Search presets, experiments or hardware'} onChange={e => {setQuery(e.target.value);setActive(0);}} onKeyDown={e => {
-        if(e.key === 'ArrowDown') {e.preventDefault();setActive(i => Math.min(matches.length - 1, i + 1));}
-        if(e.key === 'ArrowUp') {e.preventDefault();setActive(i => Math.max(0, i - 1));}
-        if(e.key === 'Enter' && matches[active]) {window.location.hash = matches[active].href;setOpen(false);}
-      }}/>
-      {!atlas && (
-        <div className="mono" style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 8 }}>
-          {lang === 'zh' ? '正在加载完整 258 预设与工程规则图谱…' : 'Loading full 258-preset atlas & engineering rules…'}
-        </div>
-      )}
-      <div className="command-results" aria-live="polite">{matches.length ? matches.map((entry,index) => <a key={`${entry.href}-${index}`} className={`rail-item ${index === active ? 'active' : ''}`} href={entry.href} onClick={() => setOpen(false)}><span><strong>{entry.label}</strong><small style={{display:'block',color:'var(--muted)'}}>{entry.detail}</small></span><span>↗</span></a>) : <p>{lang === 'zh' ? '没有匹配结果' : 'No matches'}</p>}</div>
-    </DialogShell>}
-  </>;
-}
+  const activeItem = filtered[cursor];
+
+  const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setCursor((c) => (filtered.length ? (c + 1) % filtered.length : 0));
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setCursor((c) => (filtered.length ? (c - 1 + filtered.length) % filtered.length : 0));
+    } else if (e.key === 'Enter' && activeItem) {
+      e.preventDefault();
+      onPick(activeItem);
+      onClose();
+    }
+  };
+
+  return (
+    <DialogShell
+      open={open}
+      onClose={onClose}
+      ariaLabel={lang === 'zh' ? '快速搜索观测台' : 'Search Observatory'}
+      dialogClassName="palette-card"
+    >
+      <div className="palette-input-row">
+        <input
+          ref={inputRef}
+          type="search"
+          role="combobox"
+          aria-label={t(lang, 'searchShortcutHint')}
+          aria-expanded={open}
+          aria-controls={listboxId}
+          aria-activedescendant={activeItem ? `${listboxId}-${cursor}` : undefined}
+          placeholder={t(lang, 'searchShortcutHint')}
+          value={query}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            setCursor(0);
+          }}
+          onKeyDown={handleKeyDown}
+          style={{ flex: 1, border: 0, background: 'transparent', fontSize: 14, boxShadow: 'none' }}
+        />
+        <span className="kbd-hint">Esc</span>
+      </div>
+      <div id={listboxId} role="listbox" className="palette-results">
+        {!index && (
+          <div className="empty-state">
+            {lang === 'zh' ? '索引加载中...' : 'Loading search index...'}
+          </div>
+        )}
+        {index && filtered.length === 0 && (
+          <div className="empty-state">{t(lang, 'noResults')}</div>
+        )}
+        {filtered.map((item, idx) => (
+          <div
+            key={`${item.kind}-${item.id}-${idx}`}
+            id={`${listboxId}-${idx}`}
+            role="option"
+            tabIndex={-1}
+            aria-selected={idx === cursor}
+            className={`palette-item ${idx === cursor ? 'selected' : ''}`}
+            onMouseEnter={() => setCursor(idx)}
+            onClick={() => {
+              onPick(item);
+              onClose();
+            }}
+          >
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontWeight: 600, fontSize: 13.5, color: 'var(--ink-strong)' }}>{item.label}</div>
+              <div style={{ fontSize: 12, color: 'var(--muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {item.sub}
+              </div>
+            </div>
+            <span className="pill mono">{kindLabel(item.kind)}</span>
+          </div>
+        ))}
+      </div>
+    </DialogShell>
+  );
+};

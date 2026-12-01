@@ -43,11 +43,11 @@ def test_optimizer_calibrated_comparison_discloses_real_costs():
     anchor_row = next(r for r in rows if r['arm'] == result['anchor_arm'])
     anchor = anchor_row['flops_per_token']
     assert result['comparison_basis'] == 'iso_flops'
-    base_audit = audit_model_cost(LMConfig(**anchor_row['config']), optimizer_step_tokens=64)
+    base_audit = audit_model_cost(LMConfig(**anchor_row['config']), optimizer_step_tokens=4096)
     assert len({LMConfig(**row['uncalibrated_config']).fingerprint for row in rows}) == 1
     for row in rows:
         key = OPTIMIZER_COST_KEYS[row['factor_settings']['optimizer']]
-        audit = audit_model_cost(LMConfig(**row['config']), optimizer_step_tokens=64)
+        audit = audit_model_cost(LMConfig(**row['config']), optimizer_step_tokens=4096)
         assert row['admitted'] and row['rel_flops_err'] <= .015
         assert row['flops_per_token'] == pytest.approx(audit['flops_per_token_by_optimizer'][key])
         assert row['rel_flops_err'] == pytest.approx(abs(row['flops_per_token'] / anchor - 1))

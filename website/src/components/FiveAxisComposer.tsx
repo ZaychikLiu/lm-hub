@@ -79,7 +79,21 @@ const CORE_MOE_ROUTER_MODES = ['shared', 'per_step', 'step_conditioned'];
 const CORE_PES = ['half_truncated_rope', 'rope', 'partial_rope', 'yarn', 'nope', 'fope', 'alibi', 'grape', 'drope', 'rope_2d', 'pope'];
 const CORE_NORMS = ['rmsnorm', 'zero_centered_rmsnorm', 'gated_norm', 'dyt', 'layernorm', 'param_free_rmsnorm', 'seednorm', 'avnorm', 'derf'];
 
-export function FiveAxisComposer({ presets, composerPreset, lang }: { presets: PresetRecord[]; composerPreset: PresetRecord | null; lang: Lang }) {
+export function FiveAxisComposer({
+  presets,
+  composerPreset,
+  lang,
+  embedded = false,
+  focusAxis,
+}: {
+  presets: PresetRecord[];
+  composerPreset: PresetRecord | null;
+  lang: Lang;
+  embedded?: boolean;
+  focusAxis?: string;
+}) {
+  const axisFocusStyle = (axis: string): React.CSSProperties | undefined =>
+    focusAxis === axis ? { outline: '2px solid var(--cta)', background: 'var(--cta-tint)' } : undefined;
   const [cfg, setRawCfg] = useState<Partial<ConfigSummary> & { seq_len: number; loop_repeats: number; moe_balance?: string }>(() =>
     composerPreset ? createPresetConfig(composerPreset, DEFAULT_CFG) : DEFAULT_CFG,
   );
@@ -214,13 +228,14 @@ export function FiveAxisComposer({ presets, composerPreset, lang }: { presets: P
   const cacheAtSeq = estimate.kvOrStateBytesPerToken * cfg.seq_len + estimate.fixedStateBytes;
   const t3TokenHorizon = estimate.flopsPerToken > 0 ? 1e20 / estimate.flopsPerToken : 0;
 
-  return (
-    <div className="card">
-      <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 12, marginBottom: 14 }}>
+  const composerHeader = (
+    <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: embedded ? 'flex-end' : 'space-between', alignItems: 'center', gap: 12, marginBottom: 14 }}>
+      {!embedded && (
         <h2 style={{ margin: 0, fontSize: 17, color: 'var(--ink-strong)' }}>
           {t(lang, 'composerHeading')}
         </h2>
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+      )}
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
           <label className="composer-preset-label">
             <span style={{ color: 'var(--muted)' }}>{t(lang, 'loadPresetLabel')}:</span>
             <select
@@ -248,12 +263,16 @@ export function FiveAxisComposer({ presets, composerPreset, lang }: { presets: P
           {copyStatus && <span role="status" className="mono" style={{ fontSize: 12, color: 'var(--sage)' }}>{copyStatus}</span>}
         </div>
       </div>
+  );
 
+  const inner = (
+    <>
+      {composerHeader}
       <div className="two-col">
         <div>
           <div className="kv-grid" style={{ marginBottom: 12 }}>
             {(cfg.ffn === 'moe' || cfg.ffn === 'latent_moe') && (
-              <label className="kv-item">
+              <label className="kv-item" style={axisFocusStyle('ffn')}>
                 <span>{lang === 'zh' ? 'MoE 路由平衡' : 'MoE routing balance'}</span>
                 <select value={cfg.moe_balance ?? 'aux_loss'} onChange={(e) => setCfg({ ...cfg, moe_balance: e.target.value })}>
                   {Array.from(new Set(['relu_routing', 'aux_loss', 'aux_free', 'quantile', 'mqb', 'hash', 'expert_choice', 'zero_expert_top_p', ...presets.map((preset) => preset.config_summary.moe_balance).filter((v): v is string => !!v)])).map((mode) => (
@@ -263,7 +282,7 @@ export function FiveAxisComposer({ presets, composerPreset, lang }: { presets: P
               </label>
             )}
             {(['pe', 'norm'] as const).map((axis) => (
-              <label className="kv-item" key={axis}>
+              <label className="kv-item" key={axis} style={axisFocusStyle(axis === 'pe' ? 'pe' : 'residual')}>
                 <span>{axis === 'pe' ? (lang === 'zh' ? '位置编码' : 'Position Encoding') : (lang === 'zh' ? '归一化' : 'Normalization')}</span>
                 <select value={cfg[axis]} onChange={(e) => setCfg({ ...cfg, [axis]: e.target.value })}>
                   {Array.from(new Set([cfg[axis] ?? '', ...(axis === 'pe' ? CORE_PES : CORE_NORMS), ...presets.map((p) => p.config_summary[axis])])).filter(Boolean).map((value) => (
@@ -272,7 +291,7 @@ export function FiveAxisComposer({ presets, composerPreset, lang }: { presets: P
                 </select>
               </label>
             ))}
-            <label className="kv-item">
+            <label className="kv-item" style={axisFocusStyle('mixer')}>
               <span>{lang === 'zh' ? '序列混合器' : 'Sequence Mixer'}</span>
               <select
                 value={cfg.mixer}
@@ -289,7 +308,7 @@ export function FiveAxisComposer({ presets, composerPreset, lang }: { presets: P
               </select>
             </label>
 
-            <label className="kv-item">
+            <label className="kv-item" style={axisFocusStyle('residual')}>
               <span>{lang === 'zh' ? '残差通路' : 'Residual Highway'}</span>
               <select
                 value={cfg.residual}
@@ -302,7 +321,7 @@ export function FiveAxisComposer({ presets, composerPreset, lang }: { presets: P
               </select>
             </label>
 
-            <label className="kv-item">
+            <label className="kv-item" style={axisFocusStyle('ffn')}>
               <span>{lang === 'zh' ? '前馈 / MoE' : 'FFN / MoE'}</span>
               <select
                 value={cfg.ffn ?? 'swiglu'}
@@ -315,7 +334,7 @@ export function FiveAxisComposer({ presets, composerPreset, lang }: { presets: P
               </select>
             </label>
 
-            <label className="kv-item">
+            <label className="kv-item" style={axisFocusStyle('loop_mode')}>
               <span>{lang === 'zh' ? '循环模式' : 'Loop Mode'}</span>
               <select
                 value={cfg.loop_mode ?? 'none'}
@@ -328,7 +347,7 @@ export function FiveAxisComposer({ presets, composerPreset, lang }: { presets: P
               </select>
             </label>
 
-            <label className="kv-item">
+            <label className="kv-item" style={axisFocusStyle('loop_mode')}>
               <span>{lang === 'zh' ? '记忆增强' : 'Memory Aug'}</span>
               <select
                 value={cfg.memory_aug ?? 'none'}
@@ -513,7 +532,7 @@ export function FiveAxisComposer({ presets, composerPreset, lang }: { presets: P
         </div>
 
         <div>
-          <ArchDiagram config={cfg} accent="var(--blue)" />
+          <ArchDiagram config={cfg} accent="var(--blue)" lang={lang} />
           <p style={{ color: 'var(--muted)', fontSize: 12 }}>
             {lang === 'zh'
               ? '解析估算：用于比较结构，不等同于图谱中的后端成本审计或实测吞吐。逐元素算子与损失计算为近似值。'
@@ -549,6 +568,8 @@ export function FiveAxisComposer({ presets, composerPreset, lang }: { presets: P
           <LiveCompositionSimulator cfg={cfg} estimate={estimate} lang={lang} />
         </div>
       </div>
-    </div>
+    </>
   );
+
+  return embedded ? inner : <div className="card">{inner}</div>;
 }

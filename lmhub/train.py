@@ -284,11 +284,11 @@ def _validation_batches(config, args):
 def _validate_fsdp2_optimizer(optimizer) -> None:
     """Fail fast when an optimizer uses proxy parameters or non-parameter-shaped state."""
     from lmhub.optim.optimizers import (
-        GaLoreOptimizer, HybridOptimizer, PSGDKron, SOAP, Shampoo,
-        StreamingMuon, _GroupedMatrixOptimizer,
+        GaLoreOptimizer, HybridOptimizer, MuonR, PSGDKron, Pion, SOAP,
+        Shampoo, StreamingMuon, _GroupedMatrixOptimizer,
     )
     children = optimizer.optimizers if isinstance(optimizer, HybridOptimizer) else [optimizer]
-    unsupported = (_GroupedMatrixOptimizer, PSGDKron, Shampoo, SOAP, StreamingMuon, GaLoreOptimizer)
+    unsupported = (_GroupedMatrixOptimizer, PSGDKron, Shampoo, SOAP, StreamingMuon, GaLoreOptimizer, Pion, MuonR)
     for child in children:
         if isinstance(child, unsupported):
             raise NotImplementedError(
@@ -913,6 +913,7 @@ def _train(args):
             raise ValueError(f'Multi-rank resume step mismatch after load: {synced_steps}')
     wsm_checkpoints = list(state.get('wsm_checkpoints', ()))
     saved_forensics = state.pop('spike_forensics', None)
+    saved_health_monitor = state.pop('health_monitor', None)
     logger = MetricsLogger(rank_output)
     logger.rewind_events(state['step'])
     public_config = config.to_dict()
@@ -929,6 +930,13 @@ def _train(args):
     write_provenance(rank_output, metadata)
     validation = _validation_batches(config, args)
     monitor = InternalHealthMonitor() if telemetry_every > 0 else None
+    if monitor is not None:
+        if isinstance(saved_health_monitor, dict) and hasattr(monitor, 'load_state_dict'):
+            monitor.load_state_dict(saved_health_monitor)
+        else:
+            monitor.record_initial_anchors(base)
+        if getattr(monitor, '_init_role_norms', None) is None:
+            monitor.record_initial_anchors(base)
     forensics = SpikeForensicsTracker() if telemetry_every > 0 else None
     if forensics is not None and isinstance(saved_forensics, dict):
         forensics.load_state_dict(saved_forensics)
@@ -959,6 +967,8 @@ def _train(args):
                     tpu['xla_model'].mark_step()
                     state['xla_rng_state'] = int(tpu['xla_model'].get_rng_state(device=device))
                 ckpt_state = {**state, 'config': public_config}
+                if monitor is not None and hasattr(monitor, 'state_dict'):
+                    ckpt_state['health_monitor'] = _json_safe(monitor.state_dict())
                 if forensics is not None:
                     ckpt_state['spike_forensics'] = _json_safe(forensics.state_dict())
                 save_checkpoint(rank_output / 'checkpoints' / f"step-{state['step']}", checkpoint_model, checkpoint_optimizer,

@@ -141,19 +141,31 @@ export const LearningChart: React.FC<LearningChartProps> = ({
     return items.slice(0, 5);
   }, [snapStep, runs, baseline, getValue, focusedPreset, metric, deltaMode, colorMap]);
 
+  const visibleSteps = useMemo(() => {
+    if (steps.length <= 8) return steps;
+    const stride = Math.ceil(steps.length / 8);
+    return steps.filter((s, idx) => idx === 0 || idx === steps.length - 1 || s === cursorStep || idx % stride === 0);
+  }, [steps, cursorStep]);
+
+  const handlePointerX = (clientX: number, rect: DOMRect) => {
+    const sx = ((clientX - rect.left) / Math.max(1, rect.width)) * width;
+    const stepEst = minStep + ((sx - pad.l) / Math.max(1, width - pad.l - pad.r)) * (maxStep - minStep);
+    setHoverStep(Math.max(minStep, Math.min(maxStep, stepEst)));
+  };
+
   return (
     <div className="plot-shell" ref={wrapRef}>
       <svg
         viewBox={`0 0 ${width} ${H}`}
-        style={{ width: '100%', height: 'auto', display: 'block' }}
+        style={{ width: '100%', height: 'auto', display: 'block', touchAction: 'pan-y' }}
         role="img"
         aria-label={deltaMode ? 'Delta vs Dense GQA' : `Learning curve for ${metric}`}
-        onMouseMove={(e) => {
-          const rect = e.currentTarget.getBoundingClientRect();
-          const sx = ((e.clientX - rect.left) / rect.width) * width;
-          const stepEst = minStep + ((sx - pad.l) / Math.max(1, width - pad.l - pad.r)) * (maxStep - minStep);
-          setHoverStep(Math.max(minStep, Math.min(maxStep, stepEst)));
+        onMouseMove={(e) => handlePointerX(e.clientX, e.currentTarget.getBoundingClientRect())}
+        onTouchMove={(e) => {
+          const touch = e.touches[0];
+          if (touch) handlePointerX(touch.clientX, e.currentTarget.getBoundingClientRect());
         }}
+        onTouchEnd={() => setHoverStep(null)}
         onMouseLeave={() => setHoverStep(null)}
       >
         <defs>
@@ -175,7 +187,7 @@ export const LearningChart: React.FC<LearningChartProps> = ({
           );
         })}
 
-        {steps.map((s) => (
+        {visibleSteps.map((s) => (
           <text
             key={s}
             x={mapX(s)}
@@ -269,7 +281,7 @@ export const LearningChart: React.FC<LearningChartProps> = ({
 
       {snapStep !== null && tipRows.length > 0 && (
         <div className="plot-tooltip">
-          <div style={{ fontWeight: 650, color: 'var(--ink-strong)', marginBottom: 4 }}>
+          <div style={{ fontWeight: 600, color: 'var(--ink-strong)', marginBottom: 4 }}>
             {lang === 'zh' ? '检查点' : 'Step'} {snapStep}
           </div>
           {tipRows.map((it) => (
@@ -280,6 +292,28 @@ export const LearningChart: React.FC<LearningChartProps> = ({
           ))}
         </div>
       )}
+
+      <div className="constellation-legend" style={{ marginTop: 8 }}>
+        {runs.map((row) => {
+          const isBase = row.preset === 'dense_gqa';
+          const col = isBase ? 'var(--ink-soft)' : colorMap.get(row.preset) ?? 'var(--blue)';
+          const isFocused = focusedPreset === row.preset;
+          return (
+            <button
+              key={row.preset}
+              type="button"
+              className="legend-dot mono"
+              aria-pressed={isFocused}
+              onMouseEnter={() => onHoverPreset?.(row.preset)}
+              onMouseLeave={() => onHoverPreset?.(null)}
+              onClick={() => onSelectRun?.(row)}
+            >
+              <i style={{ background: col }} />
+              <span>{row.preset}{isBase ? (lang === 'zh' ? ' (锚点)' : ' (anchor)') : ''}</span>
+            </button>
+          );
+        })}
+      </div>
     </div>
   );
 };

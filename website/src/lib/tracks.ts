@@ -3,6 +3,7 @@ import type {
   AblationSuite,
   Ci95Value,
   CiBounds,
+  ConfigSummary,
   IsoFlopRow,
   Lang,
   Mds6AxisKey,
@@ -192,12 +193,14 @@ export function extractNoiseFloor(
     noise_floor?: number | NoiseFloorInfo;
     fairness?: { above_noise_floor?: boolean } | null;
   },
-): { floor: number | null; above: boolean | null; zScore: number | null } {
+): { floor: number | null; deltaBand: number | null; above: boolean | null; zScore: number | null } {
   const nfObj = item.noise_floor && typeof item.noise_floor === 'object' ? item.noise_floor : null;
   const floorRaw = typeof item.noise_floor === 'number'
     ? item.noise_floor
     : nfObj?.floor ?? nfObj?.noise_floor;
   const floor = typeof floorRaw === 'number' && Number.isFinite(floorRaw) ? floorRaw : null;
+  const bandRaw = nfObj?.delta_noise_band;
+  const deltaBand = typeof bandRaw === 'number' && Number.isFinite(bandRaw) ? bandRaw : null;
   const zRaw = nfObj?.z_score;
   const zScore = typeof zRaw === 'number' && Number.isFinite(zRaw) ? zRaw : null;
   const above =
@@ -210,7 +213,7 @@ export function extractNoiseFloor(
           : typeof nfObj?.clears_noise_floor === 'boolean'
             ? nfObj.clears_noise_floor
             : null;
-  return { floor, above, zScore };
+  return { floor, deltaBand, above, zScore };
 }
 
 export function extractSeedStd(
@@ -290,6 +293,11 @@ export interface FairnessDisplay {
   tone: 'ok' | 'warn' | 'bad';
   label: string;
   rawBadge: string;
+  protocolValid: boolean;
+  isAnchor: boolean;
+  vsAnchor: 'anchor' | 'superior' | 'equivalent' | 'inferior' | 'unpaired' | string;
+  vsAnchorLabel: string;
+  vsAnchorTone: 'anchor' | 'ok' | 'warn' | 'bad' | 'info';
   evalMode: string | null;
   aboveNoiseFloor: boolean | null;
   reasons: string[];
@@ -306,6 +314,7 @@ const REASON_LABELS: Record<string, { en: string; zh: string }> = {
   max_grad_norm_exceeded: { en: 'gradient norm threshold exceeded', zh: '梯度范数超限' },
   runaway_spike_detected: { en: 'training loss/telemetry spike detected', zh: '检测到训练尖峰告警' },
   not_statistically_significant: { en: '95% paired bootstrap CI includes 0', zh: '95% 配对自助置信区间包含 0' },
+  statistically_inferior_to_anchor: { en: 'statistically worse than anchor', zh: '统计上显著弱于对照锚点' },
   within_random_chance_noise_floor: { en: 'within random-chance noise floor', zh: '处于随机猜测噪声基底范围内' },
   hpo_lr_tuning_mismatch: { en: 'HPO LR tuning parity mismatch', zh: 'HPO 学习率调优不对等' },
   hpo_trial_budget_exceeded: { en: 'HPO trial budget exceeded', zh: 'HPO 试验次数超出基线预算' },
@@ -319,8 +328,32 @@ export function formatFairnessReason(reason: string, lang: Lang): string {
   return REASON_LABELS[reason]?.[lang] ?? reason.replaceAll('_', ' ');
 }
 
+function resolveVsAnchorBadge(
+  vsAnchor: string,
+  upperBadge: string,
+  lang: Lang,
+): { vsAnchorLabel: string; vsAnchorTone: 'anchor' | 'ok' | 'warn' | 'bad' | 'info' } {
+  if (vsAnchor === 'anchor' || upperBadge === 'ANCHOR') {
+    return { vsAnchorLabel: lang === 'zh' ? '对照锚点' : 'ANCHOR', vsAnchorTone: 'anchor' };
+  }
+  if (vsAnchor === 'inferior' || upperBadge === 'INFERIOR') {
+    return { vsAnchorLabel: lang === 'zh' ? '弱于锚点' : 'INFERIOR', vsAnchorTone: 'bad' };
+  }
+  if (vsAnchor === 'superior' || upperBadge === 'ADMITTED' || upperBadge === 'ORACLE_VERIFIED') {
+    return { vsAnchorLabel: lang === 'zh' ? '显著优于锚点' : 'SUPERIOR', vsAnchorTone: 'ok' };
+  }
+  if (vsAnchor === 'equivalent' || upperBadge === 'WITHIN_NOISE') {
+    return { vsAnchorLabel: lang === 'zh' ? '与锚点无显著差异' : 'WITHIN_NOISE', vsAnchorTone: 'warn' };
+  }
+  return { vsAnchorLabel: lang === 'zh' ? '未配对对照' : 'UNPAIRED', vsAnchorTone: 'info' };
+}
+
 export function resolveFairnessDisplay(
-  row: Pick<IsoFlopRow, 'admitted' | 'fairness' | 'eval_mode' | 'above_noise_floor' | 'noise_floor' | 'rel_flops_err' | 'cumulative_flops_err' | 'health'>,
+  row: Pick<IsoFlopRow, 'admitted' | 'fairness' | 'eval_mode' | 'above_noise_floor' | 'noise_floor'> & {
+    rel_flops_err?: number;
+    cumulative_flops_err?: number;
+    health?: IsoFlopRow['health'];
+  },
   lang: Lang,
 ): FairnessDisplay {
   const f = row.fairness;
@@ -330,21 +363,31 @@ export function resolveFairnessDisplay(
   if (f) {
     const reasons = f.disqualification_reasons ?? [];
     const upper = String(f.badge ?? '').toUpperCase();
-    const isAdmitted = Boolean(f.admitted) || upper === 'ADMITTED' || upper === 'ORACLE_VERIFIED' || upper === 'FAIR_ADMITTED';
-    const isProvisional = !isAdmitted && (upper === 'WITHIN_NOISE' || upper === 'PROVISIONAL');
-    const status = isAdmitted ? 'admitted' : isProvisional ? 'provisional' : 'disqualified';
+    const isAnchor = Boolean(f.is_anchor) || upper === 'ANCHOR' || f.vs_anchor === 'anchor';
+    const protocolValid = f.protocol_valid !== undefined ? Boolean(f.protocol_valid) : upper !== 'DISQUALIFIED' && upper !== 'CIRCULAR_RISK';
+    const vsAnchor = (f.vs_anchor ?? (isAnchor ? 'anchor' : f.admitted ? 'superior' : upper === 'INFERIOR' ? 'inferior' : upper === 'WITHIN_NOISE' ? 'equivalent' : 'unpaired')) as FairnessDisplay['vsAnchor'];
+    const { vsAnchorLabel, vsAnchorTone } = resolveVsAnchorBadge(vsAnchor, upper, lang);
+
+    const isAdmitted = Boolean(f.admitted) || isAnchor || upper === 'ADMITTED' || upper === 'ORACLE_VERIFIED' || upper === 'FAIR_ADMITTED';
+    const isProvisional = !isAdmitted && protocolValid && (upper === 'WITHIN_NOISE' || upper === 'PROVISIONAL' || vsAnchor === 'equivalent');
+    const isProtocolOnly = !isAdmitted && !isProvisional && protocolValid;
+    const status = isAdmitted || isProtocolOnly ? 'admitted' : isProvisional ? 'provisional' : 'disqualified';
     const tone = status === 'admitted' ? 'ok' : status === 'provisional' ? 'warn' : 'bad';
-    const label =
-      status === 'admitted'
+    const label = isAnchor
+      ? (lang === 'zh' ? '协议锚点' : 'Protocol Anchor')
+      : isAdmitted
         ? (upper === 'ORACLE_VERIFIED'
             ? (lang === 'zh' ? 'Oracle 公平准入' : 'Fair Admitted (Oracle)')
             : (lang === 'zh' ? '公平准入' : 'Fair Admitted'))
-        : status === 'provisional'
-          ? (lang === 'zh' ? '暂定 (噪声内)' : 'Provisional')
-          : (lang === 'zh' ? '取消准入' : 'Disqualified');
+        : isProtocolOnly
+          ? (lang === 'zh' ? '协议合规' : 'Protocol Valid')
+          : status === 'provisional'
+            ? (lang === 'zh' ? '暂定 (噪声内)' : 'Provisional')
+            : (lang === 'zh' ? '取消准入' : 'Disqualified');
     const readableReasons = reasons.map((r) => formatFairnessReason(r, lang));
     const tooltipParts = [
       `${label} [${f.badge}]`,
+      `vs_anchor=${vsAnchor}`,
       evalMode ? `eval_mode=${evalMode}` : '',
       readableReasons.length ? `${lang === 'zh' ? '原因' : 'Reasons'}: ${readableReasons.join('; ')}` : '',
     ].filter(Boolean);
@@ -353,6 +396,11 @@ export function resolveFairnessDisplay(
       tone,
       label,
       rawBadge: f.badge,
+      protocolValid,
+      isAnchor,
+      vsAnchor,
+      vsAnchorLabel,
+      vsAnchorTone,
       evalMode,
       aboveNoiseFloor: nf.above,
       reasons,
@@ -360,9 +408,12 @@ export function resolveFairnessDisplay(
     };
   }
 
-  // Fallback for single-seed pre-Wave-3 T0 rows (no FairnessLedger attached yet)
+  // Fallback for single-seed reference T0 rows without an attached FairnessLedger
   const alerts = row.health?.alerts ?? [];
-  const costOk = row.admitted && row.rel_flops_err <= 0.015 && row.cumulative_flops_err <= 0.02;
+  const costOk =
+    row.admitted &&
+    (row.rel_flops_err ?? 0) <= 0.015 &&
+    (row.cumulative_flops_err ?? 0) <= 0.02;
   if (!costOk || alerts.length > 0) {
     const reasons = [
       ...(costOk ? [] : ['rel_flops_err_exceeded']),
@@ -373,6 +424,11 @@ export function resolveFairnessDisplay(
       tone: 'bad',
       label: lang === 'zh' ? '未准入' : 'Disqualified',
       rawBadge: 'DISQUALIFIED',
+      protocolValid: false,
+      isAnchor: false,
+      vsAnchor: 'unpaired',
+      vsAnchorLabel: lang === 'zh' ? '未准入' : 'DISQUALIFIED',
+      vsAnchorTone: 'bad',
       evalMode,
       aboveNoiseFloor: nf.above,
       reasons,
@@ -385,6 +441,11 @@ export function resolveFairnessDisplay(
     tone: 'warn',
     label: lang === 'zh' ? '暂定 (T0 单种子)' : 'Provisional',
     rawBadge: 'PROVISIONAL',
+    protocolValid: true,
+    isAnchor: false,
+    vsAnchor: 'unpaired',
+    vsAnchorLabel: lang === 'zh' ? '待多种子审计' : 'PROVISIONAL',
+    vsAnchorTone: 'info',
     evalMode,
     aboveNoiseFloor: nf.above,
     reasons: [],
@@ -393,6 +454,13 @@ export function resolveFairnessDisplay(
         ? '已满足单种子 FLOPs 成本对齐；多随机种子 FairnessLedger 检验待 T0-v2 导出后补齐。'
         : 'Cost-matched on single-seed T0; multi-seed FairnessLedger admission awaits T0-v2 export.',
   };
+}
+
+export function hydrateConfigSummary(
+  summary: Partial<ConfigSummary> | undefined,
+  defaults?: Record<string, unknown>,
+): ConfigSummary {
+  return { ...(defaults ?? {}), ...(summary ?? {}) } as ConfigSummary;
 }
 
 export function resolveEvalMode(

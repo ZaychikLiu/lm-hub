@@ -218,6 +218,32 @@ def fit_coupled_nd_law(points: list[dict], fixed_E: float | None = None) -> dict
     return _fit(points, fixed_E, True)
 
 
+def _rung_step_order(rung: dict) -> np.ndarray | None:
+    if "steps" in rung and rung["steps"] is not None:
+        steps_arr = np.asarray(rung["steps"], dtype=np.float64)
+        if steps_arr.ndim != 1 or steps_arr.size == 0:
+            raise ValueError("Rung steps must be a nonempty 1D sequence")
+        if not np.all(np.isfinite(steps_arr)):
+            raise ValueError("Rung steps must be finite")
+        return np.argsort(steps_arr)
+    return None
+
+
+def _rung_terminal_value(point: dict, keys: tuple[str, ...], order: np.ndarray | None = None) -> float:
+    for key in keys:
+        if key in point and point[key] is not None:
+            val = point[key]
+            if isinstance(val, (list, tuple, np.ndarray)):
+                arr = np.asarray(val, dtype=np.float64)
+                if arr.ndim != 1 or arr.size == 0:
+                    raise ValueError(f"Rung {key} sequence must be nonempty 1D")
+                if order is not None and arr.size == order.size:
+                    arr = arr[order]
+                return float(arr[-1])
+            return float(val)
+    raise ValueError(f"Point is missing {keys[0]} (accepted aliases: {keys})")
+
+
 def verify_scaling_ladder(
     rungs: list[dict],
     *,
@@ -228,29 +254,40 @@ def verify_scaling_ladder(
     Rungs accept C/compute/flops, or N and D to derive C=6ND. Sorting is by
     compute; spacing is compute spacing, not a claim about individual N or D.
     When at least 2 rungs provide trajectory ``losses``, also runs
-    ``fit_universal_collapse`` and checks ``trajectory_collapse_ok``.
+    ``fit_universal_collapse`` and checks ``trajectory_collapse_ok`` and
+    ``scale_regime_valid``.
     """
     if isinstance(max_collapse_rmse, bool) or not math.isfinite(max_collapse_rmse) or max_collapse_rmse <= 0:
         raise ValueError("max_collapse_rmse must be finite and positive")
+    all_schedules = {str(r["schedule"]) for r in rungs if r.get("schedule") is not None}
+    if len(all_schedules) > 1:
+        raise ValueError(f"Mixed schedules across scaling ladder rungs: {sorted(all_schedules)}")
+
     rows = []
     for rung in rungs:
+        order = _rung_step_order(rung)
         if any(k in rung for k in ('C', 'compute', 'flops')):
-            c = _value(rung, ('C', 'compute', 'flops'))
+            c = _rung_terminal_value(rung, ('C', 'compute', 'flops'), order)
         elif "flops_per_token" in rung:
-            d = _value(rung, ('D', 'd', 'tokens', 'n_tokens'))
+            d = _rung_terminal_value(rung, ('D', 'd', 'tokens', 'n_tokens'), order)
             c = float(rung["flops_per_token"]) * d
         else:
-            n = _value(rung, ('N', 'n', 'params', 'n_params'))
-            d = _value(rung, ('D', 'd', 'tokens', 'n_tokens'))
+            n = _rung_terminal_value(rung, ('N', 'n', 'params', 'n_params'), order)
+            d = _rung_terminal_value(rung, ('D', 'd', 'tokens', 'n_tokens'), order)
             if not (math.isfinite(n) and math.isfinite(d) and n > 0 and d > 0):
                 raise ValueError('Rung N and D must be finite and positive')
             c = 6 * n * d
         if any(k in rung for k in ('loss', 'L', 'l')):
-            loss = _value(rung, ('loss', 'L', 'l'))
+            loss = _rung_terminal_value(rung, ('loss', 'L', 'l'), order)
         elif "losses" in rung and rung["losses"]:
-            loss = float(rung["losses"][-1])
+            losses_arr = np.asarray(rung["losses"], dtype=np.float64)
+            if losses_arr.ndim != 1 or losses_arr.size == 0:
+                raise ValueError("Rung losses must be a nonempty 1D sequence")
+            if order is not None and losses_arr.size == order.size:
+                losses_arr = losses_arr[order]
+            loss = float(losses_arr[-1])
         else:
-            loss = _value(rung, ('loss', 'L', 'l'))
+            loss = _rung_terminal_value(rung, ('loss', 'L', 'l'), order)
         if not (math.isfinite(c) and c > 0 and math.isfinite(loss) and loss > 0):
             raise ValueError('Rung compute and loss must be finite and positive')
         rows.append({'compute': c, 'loss': loss})
@@ -263,16 +300,42 @@ def verify_scaling_ladder(
 
     trajectory_rungs = [r for r in rungs if "losses" in r and r["losses"] is not None]
     collapse: dict[str, Any] | None = None
+    guard_warnings: list[str] = []
     if len(trajectory_rungs) >= 2:
         from .universal import fit_universal_collapse
-        schedules = {r.get("schedule") for r in trajectory_rungs if r.get("schedule") is not None}
+        sorted_traj_rungs = []
+        for r in trajectory_rungs:
+            order = _rung_step_order(r)
+            if order is not None:
+                r_copy = dict(r)
+                r_copy["steps"] = np.asarray(r["steps"], dtype=np.float64)[order].tolist()
+                losses_arr = np.asarray(r["losses"], dtype=np.float64)
+                if losses_arr.size == order.size:
+                    r_copy["losses"] = losses_arr[order].tolist()
+                toks = r.get("tokens")
+                if isinstance(toks, (list, tuple, np.ndarray)):
+                    toks_arr = np.asarray(toks, dtype=np.float64)
+                    if toks_arr.size == order.size:
+                        r_copy["tokens"] = toks_arr[order].tolist()
+                sorted_traj_rungs.append(r_copy)
+            else:
+                sorted_traj_rungs.append(r)
+
+        schedules = {str(r["schedule"]) for r in sorted_traj_rungs if r.get("schedule") is not None}
+        if len(schedules) > 1:
+            raise ValueError(f"Mixed schedules across scaling ladder rungs: {sorted(schedules)}")
         collapse_kw: dict[str, Any] = {}
         if len(schedules) == 1:
             collapse_kw["schedule"] = next(iter(schedules))
-        collapse = fit_universal_collapse(trajectory_rungs, **collapse_kw)
+        collapse = fit_universal_collapse(sorted_traj_rungs, **collapse_kw)
         checks["trajectory_collapse_ok"] = bool(collapse["collapse_rmse"] <= max_collapse_rmse)
+        guard = collapse.get("scale_regime_guard") or {}
+        guard_valid = bool(guard.get("extrapolation_valid", True))
+        checks["scale_regime_valid"] = guard_valid
+        if not guard_valid:
+            guard_warnings.extend(guard.get("warnings", []))
 
-    warnings = [name for name, valid in checks.items() if not valid]
+    warnings = [name for name, valid in checks.items() if not valid] + guard_warnings
     out: dict[str, Any] = {
         'valid': all(checks.values()),
         'passed': all(checks.values()),

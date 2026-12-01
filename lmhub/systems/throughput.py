@@ -129,98 +129,119 @@ def benchmark_model_throughput(
     config.validate()
     length = int(config.seq_len)
     dev = torch.device(device)
-    torch.manual_seed(int(seed))
 
-    model = build_model(config).to(dev)
-    tokens = torch.randint(0, config.vocab_size, (batch_size, length), device=dev, dtype=torch.long)
-    targets = tokens.roll(-1, dims=1)
-
-    cost = audit_model_cost(
+    train_cost = audit_model_cost(
         config,
         seq_len=length,
         batch_size=batch_size,
         optimizer_step_tokens=batch_size * length,
     )
+    has_mtp_heads = bool(getattr(config, "use_mtp_heads", 0))
+    eval_cost = (
+        audit_model_cost(
+            config.with_updates(use_mtp_heads=0),
+            seq_len=length,
+            batch_size=batch_size,
+            optimizer_step_tokens=batch_size * length,
+        )
+        if has_mtp_heads
+        else train_cost
+    )
 
     was_tracing = False
     peak_bytes = 0
-    if dev.type == "cuda":
-        torch.cuda.reset_peak_memory_stats(dev)
-    else:
-        was_tracing = tracemalloc.is_tracing()
-        if not was_tracing:
-            tracemalloc.start()
-        else:
-            tracemalloc.reset_peak()
+    memory_scope = "cuda_device" if dev.type == "cuda" else "python_heap_only"
+    fork_devices = [dev] if dev.type == "cuda" else []
+    with torch.random.fork_rng(devices=fork_devices):
+        torch.manual_seed(int(seed))
+        if dev.type == "cuda":
+            torch.cuda.manual_seed_all(int(seed))
 
-    try:
-        model.eval()
-        with torch.no_grad():
-            for _ in range(warmup_steps):
-                model(tokens, collect_telemetry=False)
-            _sync_device(dev)
-            if dev.type == "cuda":
-                torch.cuda.reset_peak_memory_stats(dev)
-            elif was_tracing:
-                tracemalloc.reset_peak()
-            t0 = time.perf_counter()
-            for _ in range(measure_steps):
-                model(tokens, collect_telemetry=False)
-            _sync_device(dev)
-            prefill_elapsed_s = max(time.perf_counter() - t0, 1e-12)
-
-        prefill_tok_s = float((batch_size * length * measure_steps) / prefill_elapsed_s)
-        forward_flops_per_token = float(cost["forward_flops_per_token"])
-        achieved_gflops_s = float(prefill_tok_s * forward_flops_per_token / 1e9)
-
-        forward_backward_elapsed_s: float | None = None
-        forward_backward_tok_s: float | None = None
-        achieved_train_gflops_s: float | None = None
-        if include_backward:
-            model.train()
-            for _ in range(warmup_steps):
-                model.zero_grad(set_to_none=True)
-                out = model(tokens, targets=targets, collect_telemetry=False)
-                loss = out.get("loss")
-                if loss is None:
-                    loss = F.cross_entropy(out["logits"].flatten(0, 1), targets.flatten())
-                loss.backward()
-            model.zero_grad(set_to_none=True)
-            _sync_device(dev)
-            t_fb0 = time.perf_counter()
-            for _ in range(measure_steps):
-                model.zero_grad(set_to_none=True)
-                out = model(tokens, targets=targets, collect_telemetry=False)
-                loss = out.get("loss")
-                if loss is None:
-                    loss = F.cross_entropy(out["logits"].flatten(0, 1), targets.flatten())
-                loss.backward()
-            model.zero_grad(set_to_none=True)
-            _sync_device(dev)
-            forward_backward_elapsed_s = float(max(time.perf_counter() - t_fb0, 1e-12))
-            forward_backward_tok_s = float((batch_size * length * measure_steps) / forward_backward_elapsed_s)
-            fb_flops_per_token = forward_flops_per_token + float(cost["backward_flops_per_token"])
-            achieved_train_gflops_s = float(forward_backward_tok_s * fb_flops_per_token / 1e9)
-
-        decode_tok_s: float | None = None
-        decode_supported = False
-        decode_elapsed_s: float | None = None
-        if include_kv_decode:
-            decode_tok_s, decode_supported, decode_elapsed_s = _measure_kv_decode(
-                model,
-                vocab_size=config.vocab_size,
-                batch_size=batch_size,
-                decode_steps=decode_steps,
-                device=dev,
-            )
+        model = build_model(config).to(dev)
+        tokens = torch.randint(0, config.vocab_size, (batch_size, length), device=dev, dtype=torch.long)
+        targets = tokens.roll(-1, dims=1)
 
         if dev.type == "cuda":
-            peak_bytes = int(torch.cuda.max_memory_allocated(dev))
+            torch.cuda.reset_peak_memory_stats(dev)
         else:
-            _, peak_bytes = tracemalloc.get_traced_memory()
-    finally:
-        if dev.type != "cuda" and not was_tracing and tracemalloc.is_tracing():
-            tracemalloc.stop()
+            was_tracing = tracemalloc.is_tracing()
+            if not was_tracing:
+                tracemalloc.start()
+            else:
+                tracemalloc.reset_peak()
+
+        try:
+            model.eval()
+            with torch.no_grad():
+                for _ in range(warmup_steps):
+                    model(tokens, collect_telemetry=False)
+                _sync_device(dev)
+                if dev.type == "cuda":
+                    torch.cuda.reset_peak_memory_stats(dev)
+                elif tracemalloc.is_tracing():
+                    tracemalloc.reset_peak()
+                t0 = time.perf_counter()
+                for _ in range(measure_steps):
+                    model(tokens, collect_telemetry=False)
+                _sync_device(dev)
+                prefill_elapsed_s = max(time.perf_counter() - t0, 1e-12)
+
+            prefill_tok_s = float((batch_size * length * measure_steps) / prefill_elapsed_s)
+            forward_flops_per_token = float(eval_cost["forward_flops_per_token"])
+            achieved_gflops_s = float(prefill_tok_s * forward_flops_per_token / 1e9)
+
+            forward_backward_elapsed_s: float | None = None
+            forward_backward_tok_s: float | None = None
+            achieved_train_gflops_s: float | None = None
+            if include_backward:
+                model.train()
+                for _ in range(warmup_steps):
+                    model.zero_grad(set_to_none=True)
+                    out = model(tokens, targets=targets, collect_telemetry=False)
+                    loss = out.get("loss")
+                    if loss is None:
+                        loss = F.cross_entropy(out["logits"].flatten(0, 1), targets.flatten())
+                    loss.backward()
+                fb_elapsed = 0.0
+                for _ in range(measure_steps):
+                    model.zero_grad(set_to_none=True)
+                    _sync_device(dev)
+                    t_step0 = time.perf_counter()
+                    out = model(tokens, targets=targets, collect_telemetry=False)
+                    loss = out.get("loss")
+                    if loss is None:
+                        loss = F.cross_entropy(out["logits"].flatten(0, 1), targets.flatten())
+                    loss.backward()
+                    _sync_device(dev)
+                    fb_elapsed += time.perf_counter() - t_step0
+                model.zero_grad(set_to_none=True)
+                forward_backward_elapsed_s = float(max(fb_elapsed, 1e-12))
+                forward_backward_tok_s = float((batch_size * length * measure_steps) / forward_backward_elapsed_s)
+                fb_flops_per_token = float(train_cost["forward_flops_per_token"]) + float(train_cost["backward_flops_per_token"])
+                achieved_train_gflops_s = float(forward_backward_tok_s * fb_flops_per_token / 1e9)
+
+            decode_tok_s: float | None = None
+            decode_supported = False
+            decode_elapsed_s: float | None = None
+            if include_kv_decode:
+                decode_tok_s, decode_supported, decode_elapsed_s = _measure_kv_decode(
+                    model,
+                    vocab_size=config.vocab_size,
+                    batch_size=batch_size,
+                    decode_steps=decode_steps,
+                    device=dev,
+                )
+
+            if dev.type == "cuda":
+                peak_bytes = int(torch.cuda.max_memory_allocated(dev))
+            else:
+                _, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            if dev.type != "cuda" and not was_tracing and tracemalloc.is_tracing():
+                tracemalloc.stop()
+
+    peak_memory_mb = float(peak_bytes / (1024.0 * 1024.0))
+    python_heap_peak_mb = None if dev.type == "cuda" else peak_memory_mb
 
     return {
         "schema": "lmhub-throughput-v1",
@@ -235,11 +256,13 @@ def benchmark_model_throughput(
         "measure_steps": int(measure_steps),
         "include_backward": bool(include_backward),
         "include_kv_decode": bool(include_kv_decode),
-        "params_total": int(cost["params_total"]),
-        "params_active": int(cost["params_active"]),
-        "audited_flops_per_token": float(cost["flops_per_token"]),
+        "params_total": int(train_cost["params_total"]),
+        "params_active": int(train_cost["params_active"]),
+        "audited_flops_per_token": float(train_cost["flops_per_token"]),
         "forward_flops_per_token": forward_flops_per_token,
-        "backward_flops_per_token": float(cost["backward_flops_per_token"]),
+        "train_forward_flops_per_token": float(train_cost["forward_flops_per_token"]),
+        "backward_flops_per_token": float(train_cost["backward_flops_per_token"]),
+        "audit_basis": "eval_no_mtp_heads" if has_mtp_heads else "matched",
         "prefill_elapsed_s": float(prefill_elapsed_s),
         "prefill_tok_s": prefill_tok_s,
         "achieved_gflops_s": achieved_gflops_s,
@@ -250,6 +273,8 @@ def benchmark_model_throughput(
         "decode_steps": int(decode_steps) if include_kv_decode else 0,
         "decode_elapsed_s": decode_elapsed_s,
         "decode_tok_s": decode_tok_s,
+        "memory_scope": memory_scope,
         "peak_memory_bytes": int(peak_bytes),
-        "peak_memory_mb": float(peak_bytes / (1024.0 * 1024.0)),
+        "peak_memory_mb": peak_memory_mb,
+        "python_heap_peak_mb": python_heap_peak_mb,
     }

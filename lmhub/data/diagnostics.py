@@ -351,14 +351,14 @@ def _eval_long_context_slope(
     model, v_size: int, s_len: int, allow_extrapolation: bool, seed: int, n_boot: int
 ) -> dict[str, Any]:
     device = _device(model)
-    in_len = min(s_len, 64)
+    in_len = min(s_len, 96)
     gen = torch.Generator(device="cpu").manual_seed(seed + 404)
     in_batch = torch.randint(0, v_size, (1, in_len + 1), generator=gen, dtype=torch.long, device=device)
     edges = tuple(sorted({max(2, in_len // 4), max(3, in_len // 2), max(4, (3 * in_len) // 4)} - {in_len}))
     edges = tuple(e for e in edges if 1 <= e < in_len - 1) or (max(2, in_len // 2),)
     in_slope_res = evaluate_long_ppl_slope(model, [in_batch], bucket_edges=edges)
 
-    extrap_len = min(s_len * 2, 128) if allow_extrapolation and s_len <= 64 else None
+    extrap_len = min(s_len * 2, 192) if allow_extrapolation and s_len <= 128 else None
     extrap_res = None
     extrap_supported = False
     extrap_error: str | None = None

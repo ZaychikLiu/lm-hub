@@ -43,6 +43,9 @@ class FairnessLedger:
     admitted: bool
     disqualification_reasons: list[str] = field(default_factory=list)
     badge: str = "DISQUALIFIED"
+    protocol_valid: bool = False
+    vs_anchor: Literal["anchor", "superior", "equivalent", "inferior", "unpaired"] = "unpaired"
+    is_anchor: bool = False
     schema: str = FAIRNESS_SCHEMA
     details: dict[str, Any] = field(default_factory=dict)
 
@@ -50,6 +53,9 @@ class FairnessLedger:
         return {
             "schema": self.schema,
             "admitted": self.admitted,
+            "protocol_valid": self.protocol_valid,
+            "vs_anchor": self.vs_anchor,
+            "is_anchor": self.is_anchor,
             "badge": self.badge,
             "eval_mode": self.eval_mode,
             "triple_aligned": self.triple_aligned,
@@ -104,10 +110,12 @@ def evaluate_fairness_ledger(
     anchor_tokens: int | None = None,
     cumulative_flops: float | None = None,
     expected_cumulative_flops: float | None = None,
+    cache_bytes_ratio: float | None = None,
+    anchor_protocol_valid: bool = True,
     max_rel_flops_err: float = 0.01,
     max_cumulative_flops_err: float = 0.02,
     max_rel_tokens_err: float = 0.01,
-    max_rel_params_err: float = 0.15,
+    max_rel_params_err: float | None = 0.15,
     losses: Sequence[float] | None = None,
     final_loss: float | None = None,
     max_grad_norm: float | None = None,
@@ -137,6 +145,7 @@ def evaluate_fairness_ledger(
     eval_mode: Literal["unweighted_bpb_probe", "oracle", "loss_only"] = "unweighted_bpb_probe",
     probe_loss_weight_eval: float = 1.0,
     circular_probe_detected: bool = False,
+    is_anchor: bool = False,
 ) -> FairnessLedger:
     """Audit a run/comparison against all LM Hub fairness criteria and return a FairnessLedger."""
     if eval_mode not in EVAL_MODES:
@@ -185,7 +194,7 @@ def evaluate_fairness_ledger(
         if val is None:
             alignment_ok = False
             reasons.append(f"missing_or_invalid_{name}")
-        elif val > limit:
+        elif limit is not None and val > limit:
             alignment_ok = False
             reasons.append(f"{name}_exceeded")
 
@@ -268,6 +277,7 @@ def evaluate_fairness_ledger(
     chance_boot: dict[str, Any] | None = None
     stat_sig = False
     above_floor = False
+    vs_anchor: Literal["anchor", "superior", "equivalent", "inferior", "unpaired"] = "anchor" if is_anchor else "unpaired"
 
     if candidate_scores is None:
         reasons.append("missing_candidate_scores")
@@ -286,9 +296,23 @@ def evaluate_fairness_ledger(
                     seed=seed,
                 )
                 favorable = (paired_stats["ci_high"] < 0.0) if lower_is_better else (paired_stats["ci_low"] > 0.0)
-                stat_sig = bool(paired_stats["significant"] and favorable)
-                if not stat_sig:
+                unfavorable = (paired_stats["ci_low"] > 0.0) if lower_is_better else (paired_stats["ci_high"] < 0.0)
+                if is_anchor:
+                    vs_anchor = "anchor"
+                    stat_sig = False
+                elif paired_stats["significant"] and favorable:
+                    vs_anchor = "superior"
+                    stat_sig = True
+                elif paired_stats["significant"] and unfavorable:
+                    vs_anchor = "inferior"
+                    stat_sig = True
+                    reasons.append("statistically_inferior_to_anchor")
+                else:
+                    vs_anchor = "equivalent"
+                    stat_sig = False
                     reasons.append("not_statistically_significant")
+            elif is_anchor:
+                vs_anchor = "anchor"
             else:
                 reasons.append("missing_paired_baseline_scores")
 
@@ -361,21 +385,37 @@ def evaluate_fairness_ledger(
     hpo_ok = len(hpo_reasons) == 0
     reasons.extend(hpo_reasons)
 
-    admitted = bool(
+    circular_risk = "eval_mode_loss_only_circular_risk" in reasons or "circular_probe_collapse" in reasons
+    if not is_anchor and not anchor_protocol_valid:
+        reasons.append("anchor_disqualified")
+    protocol_valid = bool(
         alignment_ok
         and health_ok
-        and stat_sig
-        and above_floor
         and hpo_ok
         and eval_mode in ("unweighted_bpb_probe", "oracle")
-        and not reasons
+        and not circular_risk
+        and (is_anchor or anchor_protocol_valid)
     )
+    if is_anchor:
+        admitted = bool(protocol_valid and above_floor)
+    else:
+        admitted = bool(
+            protocol_valid
+            and stat_sig
+            and vs_anchor == "superior"
+            and above_floor
+            and not reasons
+        )
 
-    if admitted:
+    if is_anchor and protocol_valid and above_floor:
+        badge = "ANCHOR"
+    elif admitted:
         badge = "ORACLE_VERIFIED" if eval_mode == "oracle" else "ADMITTED"
-    elif "eval_mode_loss_only_circular_risk" in reasons or "circular_probe_collapse" in reasons:
+    elif circular_risk:
         badge = "CIRCULAR_RISK"
-    elif alignment_ok and health_ok and hpo_ok and not (stat_sig and above_floor):
+    elif protocol_valid and vs_anchor == "inferior":
+        badge = "INFERIOR"
+    elif protocol_valid and not (stat_sig and above_floor):
         badge = "WITHIN_NOISE"
     else:
         badge = "DISQUALIFIED"
@@ -417,8 +457,13 @@ def evaluate_fairness_ledger(
         },
     }
 
+    r_cache = _finite_nonneg(cache_bytes_ratio)
     return FairnessLedger(
-        triple_aligned=alignment_ok,
+        triple_aligned=bool(
+            alignment_ok
+            and (r_par is not None and r_par <= 0.15)
+            and (r_cache is None or r_cache <= 1.25)
+        ),
         rel_flops_err=r_flops,
         cumulative_flops_err=r_cum,
         rel_tokens_err=r_tok,
@@ -430,6 +475,9 @@ def evaluate_fairness_ledger(
         hpo_budget_matched=hpo_ok,
         eval_mode=eval_mode,
         admitted=admitted,
+        protocol_valid=protocol_valid,
+        vs_anchor=vs_anchor,
+        is_anchor=bool(is_anchor),
         disqualification_reasons=reasons,
         badge=badge,
         details=details,

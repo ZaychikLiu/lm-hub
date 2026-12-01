@@ -24,10 +24,10 @@
   "internetUsed": false,
   "llms": [],
   "methodId": "canon_depth_lab",
-  "modelHash": "67a31d0af02d2912",
+  "modelHash": "dfb5b4238963053e",
   "noveltySummary": "Combines Full AttnRes multi-head depth queries, Canon A-D causal convolutions, and zero-init per-head sigmoid output gates.",
   "protocolHash": "a085c258d96d70761606c6230fff19005c8e527983686c01600dbcd0c6094599",
-  "record_fingerprint": "66da11327eb82538c7350d339a3ca3f6f3dd073fa0d380d1da887411b1f06142",
+  "record_fingerprint": "a907c6604cdab89f0238743ce83055f60b9b606b5bb8229f9889427683ff8fc8",
   "researchers": [],
   "runIds": [
     "t0_v2_canon_depth_lab"
@@ -40,12 +40,12 @@
   "track": "dense",
   "verification": "t0-measured",
   "verificationMetrics": {
-    "dev_bpb": 2.0413166015909994,
+    "dev_bpb": 2.04132,
     "fairness_badge": "ADMITTED",
     "flops_per_token": 525515.78125,
-    "induction_acc": 0.14583333333333334,
-    "mds6_composite": 0.26799277928541093,
-    "mqar_acc": 0.15104166666666666,
+    "induction_acc": 0.145833,
+    "mds6_composite": 0.276256,
+    "mqar_acc": 0.151042,
     "params_total": 44528
   }
 }

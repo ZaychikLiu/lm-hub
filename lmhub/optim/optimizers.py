@@ -414,20 +414,17 @@ class HyperballOptimizer(_FP32StateOptimizer):
                 else:
                     state["radius"] = torch.as_tensor(state["radius"], device=p.device, dtype=torch.float32)
                 radius = state["radius"]
-                g = p.grad.float()
-                if "momentum_buffer" not in state:
-                    state["momentum_buffer"] = torch.zeros_like(g)
-                state["momentum_buffer"] = state["momentum_buffer"].float()
-                state["momentum_buffer"].lerp_(g, 1 - group["momentum"])
-                update = state["momentum_buffer"]
-                if p.ndim >= 2:
-                    update = newton_schulz_5(update.reshape(p.shape[0], -1), group["ns_steps"], group["ns_mode"]).reshape_as(p)
-                update = update / update.norm().clamp_min(group["eps"])
-                candidate = p.float() - group["lr"] * update
-                norm = candidate.norm()
-                # If a step hits the origin, the old point remains a valid sphere point.
-                candidate = torch.where(norm > 0, candidate / torch.where(norm > 0, norm, torch.ones_like(norm)) * radius, p.float())
-                p.copy_(candidate.to(p.dtype))
+                with torch.autocast(device_type=p.device.type, enabled=False):
+                    g = p.grad.float()
+                    if "momentum_buffer" not in state:
+                        state["momentum_buffer"] = torch.zeros_like(g)
+                    state["momentum_buffer"] = state["momentum_buffer"].float()
+                    state["momentum_buffer"].lerp_(g, 1 - group["momentum"])
+                    update = state["momentum_buffer"]
+                    if p.ndim >= 2:
+                        update = newton_schulz_5(update.reshape(p.shape[0], -1), group["ns_steps"], group["ns_mode"]).reshape_as(p)
+                    candidate = _hyperball_step(p.float(), update, radius, group["lr"], group["eps"], per_slice=False)
+                    p.copy_(candidate.to(p.dtype))
         return loss
 
 
@@ -1726,8 +1723,8 @@ class Pion(_FP32StateOptimizer):
         ns_steps = group["ns_steps"]
         retraction = group["retraction"]
         eps = group["eps"]
-        if isinstance(lr, bool) or not isinstance(lr, (int, float)) or not math.isfinite(lr) or lr <= 0:
-            raise ValueError("Pion requires finite positive lr")
+        if isinstance(lr, bool) or not isinstance(lr, (int, float)) or not math.isfinite(lr) or lr < 0:
+            raise ValueError("Pion requires finite nonnegative lr")
         if (isinstance(momentum, bool) or not isinstance(momentum, (int, float))
                 or not math.isfinite(momentum) or not 0 <= momentum < 1):
             raise ValueError("Pion requires momentum in [0, 1)")
@@ -1772,9 +1769,10 @@ class Pion(_FP32StateOptimizer):
                 with torch.autocast(device_type=w.device.type, enabled=False):
                     g = w.grad.float()
                     x = w.float()
-                    g_eff = newton_schulz_5(g, steps=ns_steps, eps=eps) if use_msign else g
-                    g_out = g_eff @ x.T - x @ g_eff.T
-                    g_in = x.T @ g_eff - g_eff.T @ x
+                    gx = g @ x.T
+                    g_out = gx - gx.T
+                    xg = x.T @ g
+                    g_in = xg - xg.T
                     m_out = state.setdefault(
                         "m_out",
                         torch.zeros((x.shape[0], x.shape[0]), device=x.device, dtype=torch.float32),
@@ -1785,11 +1783,18 @@ class Pion(_FP32StateOptimizer):
                     )
                     m_out.lerp_(g_out, 1.0 - momentum)
                     m_in.lerp_(g_in, 1.0 - momentum)
+                    if lr == 0.0:
+                        continue
                     a_out = 0.5 * (m_out - m_out.T)
                     a_in = 0.5 * (m_in - m_in.T)
-                    if normalize_skew:
-                        a_out = a_out * (math.sqrt(a_out.shape[0]) / a_out.norm().clamp_min(eps))
-                        a_in = a_in * (math.sqrt(a_in.shape[0]) / a_in.norm().clamp_min(eps))
+                    if use_msign:
+                        u_out = newton_schulz_5(a_out, steps=ns_steps, eps=eps)
+                        u_in = newton_schulz_5(a_in, steps=ns_steps, eps=eps)
+                        a_out = 0.5 * (u_out - u_out.T)
+                        a_in = 0.5 * (u_in - u_in.T)
+                    elif normalize_skew:
+                        a_out = a_out / a_out.norm().clamp_min(1.0)
+                        a_in = a_in / a_in.norm().clamp_min(1.0)
                     device = x.device
                     work_x, work_out, work_in = (
                         (x.cpu(), a_out.cpu(), a_in.cpu())
@@ -1847,19 +1852,35 @@ SUPPORTED_OPTIMIZERS = ("adamw", "muon_hybrid", "normuon_hybrid", "anvil_hybrid"
                  "psgd_kron", "shampoo_hybrid", "polar_express_hybrid", "newton_muon", "muonh", "pion")
 
 
-def build_optimizer(model, name="muon_hybrid", lr=1e-3, weight_decay=0.01, group_mode="matrix", **kwargs):
+def build_optimizer(
+    model,
+    name="muon_hybrid",
+    lr=1e-3,
+    weight_decay=0.01,
+    group_mode="matrix",
+    adam_lr: float | None = None,
+    **kwargs,
+):
     """Use AdamW for protected roles, including routers and tied embeddings."""
     supported = SUPPORTED_OPTIMIZERS
     if name not in supported:
         raise ValueError(f"Unknown optimizer {name!r}; expected one of {supported}")
     if group_mode not in {"matrix", "headwise", "joint_qk"}:
         raise ValueError("Unknown matrix group_mode")
+    if adam_lr is not None:
+        if isinstance(adam_lr, bool) or not isinstance(adam_lr, (int, float)) or not math.isfinite(adam_lr) or adam_lr < 0:
+            raise ValueError("Invalid adam_lr")
+        adam_lr = float(adam_lr)
+    from ..models.norms import ZeroCenteredRMSNorm
+    allow_wd_norm_ids = {id(m.weight) for m in model.modules() if isinstance(m, ZeroCenteredRMSNorm)}
     roles = model.parameter_groups_by_role() if hasattr(model, "parameter_groups_by_role") else _infer_roles_from_named_parameters(model)
     param_names = {id(p): pname.lower() for pname, p in model.named_parameters()}
     if name == "muonh":
         import inspect
         allowed = set(inspect.signature(MuonH.__init__).parameters) - {"self", "params", "lr", "weight_decay", "group_type"}
         selected = {k: v for k, v in kwargs.items() if k in allowed}
+        if adam_lr is not None:
+            selected["adam_lr"] = adam_lr
         seen: set[int] = set()
         non_muonh_groups: list[dict[str, Any]] = []
         matrix: list[Tensor] = []
@@ -1882,8 +1903,16 @@ def build_optimizer(model, name="muon_hybrid", lr=1e-3, weight_decay=0.01, group
                 continue
             if role == "lm_head":
                 non_muonh_groups.append({"params": params, "group_type": "adamh", "weight_decay": 0.0, "role": role})
+            elif role == "norm_1d":
+                wd_params = [p for p in params if id(p) in allow_wd_norm_ids or getattr(p, "_lmhub_allow_wd", False)]
+                no_wd_ids = {id(p) for p in wd_params}
+                no_wd_params = [p for p in params if id(p) not in no_wd_ids]
+                if no_wd_params:
+                    non_muonh_groups.append({"params": no_wd_params, "group_type": "adam", "weight_decay": 0.0, "role": "norm_1d"})
+                if wd_params:
+                    non_muonh_groups.append({"params": wd_params, "group_type": "adam", "weight_decay": weight_decay, "role": "norm_1d_wd"})
             else:
-                no_wd_roles = ("memory_no_wd", "norm_1d", "gate_1d")
+                no_wd_roles = ("memory_no_wd", "gate_1d")
                 non_muonh_groups.append({
                     "params": params,
                     "group_type": "adam",
@@ -1915,8 +1944,17 @@ def build_optimizer(model, name="muon_hybrid", lr=1e-3, weight_decay=0.01, group
                 seen.add(id(p))
                 params.append(p)
         if params:
-            no_wd_roles = ("memory_no_wd", "norm_1d", "gate_1d")
-            adam_groups.append({"params": params, "weight_decay": 0.0 if role in no_wd_roles else weight_decay, "role": role})
+            if role == "norm_1d":
+                wd_params = [p for p in params if id(p) in allow_wd_norm_ids or getattr(p, "_lmhub_allow_wd", False)]
+                wd_ids = {id(p) for p in wd_params}
+                no_wd_params = [p for p in params if id(p) not in wd_ids]
+                if no_wd_params:
+                    adam_groups.append({"params": no_wd_params, "weight_decay": 0.0, "role": "norm_1d"})
+                if wd_params:
+                    adam_groups.append({"params": wd_params, "weight_decay": weight_decay, "role": "norm_1d_wd"})
+            else:
+                no_wd_roles = ("memory_no_wd", "gate_1d")
+                adam_groups.append({"params": params, "weight_decay": 0.0 if role in no_wd_roles else weight_decay, "role": role})
     for p in roles.get("matrix_muon", []):
         if p.requires_grad and id(p) not in seen and p.ndim == 2:
             seen.add(id(p))
@@ -1984,7 +2022,8 @@ def build_optimizer(model, name="muon_hybrid", lr=1e-3, weight_decay=0.01, group
     if layout is not None:
         optimizers[0] = _GroupedMatrixOptimizer(optimizers[0], layout)
     if adam_groups:
-        optimizers.append(torch.optim.AdamW(adam_groups, lr=lr, **adam_kwargs))
+        protected_lr = adam_lr if (name == "pion" and adam_lr is not None) else lr
+        optimizers.append(torch.optim.AdamW(adam_groups, lr=protected_lr, **adam_kwargs))
     if name == "muon_clip":
         return MuonClip(optimizers, model, tau=kwargs.get("tau"))
     return HybridOptimizer(optimizers)
