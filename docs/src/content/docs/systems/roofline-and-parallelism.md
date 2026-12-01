@@ -32,3 +32,11 @@ Compares KV and recurrent-state layout families (`mha`, `gqa`, `mqa`, `mla`, `gv
 python3 -m lmhub roofline --hw b200_sxm --arch mla --seq-len 32768 --params-total 70 --params-active 70
 python3 -m lmhub parallelism --n-gpus 64 --params-total 671 --params-active 37 --ep 8 --cp 2 --cp-mode ring
 ```
+
+## Local Micro-Throughput Harness (`lmhub/systems/throughput.py`)
+
+`benchmark_model_throughput(...)` (`lmhub-throughput-v1`) measures local-host synthetic prefill, forward+backward, and optional `forward_step` decode token/s alongside audited FLOPs (`achieved_gflops_s`) and peak memory (`peak_memory_bytes`). Outputs carry an explicit scope note clarifying that local host measurements do not represent cluster GPU/TPU wallclock throughput.
+
+```bash
+python3 -m lmhub throughput --preset dense_gqa --batch-size 2 --seq-len 32 --steps 3
+```

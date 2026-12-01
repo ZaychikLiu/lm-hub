@@ -1,10 +1,10 @@
 ---
 title: LM Hub — The Zero-Committee Architecture Observatory
-description: Compute-matched LLM architecture observatory across 258 presets, 29 optimizers, 16 plugins, 42 numerical verification labs, and 16 hardware profiles.
+description: Compute-matched LLM architecture observatory across 258 presets, 30 optimizers, 16 plugins, 20 ablation suites, 45 numerical verification labs, and 16 hardware profiles.
 template: splash
 hero:
   title: LM Hub — The Zero-Committee Architecture Observatory
-  tagline: Compute-matched LLM architecture observatory across 258 presets, 29 optimizers, 16 plugins, fail-closed FLOPs & parity auditing, MDS-6 diagnostics, FairnessLedger, 42 verification labs, and open T2-50B / T3 scaling plans.
+  tagline: Compute-matched LLM architecture observatory across 258 presets, 30 optimizers, 16 plugins, fail-closed FLOPs & parity auditing, MDS-6 diagnostics, FairnessLedger, 20 ablation suites, 45 verification labs, Universal Scaling Law, and open T2-50B / T3 / Fixed-TPP scaling plans.
   actions:
     - text: Open Observatory ↗
       link: /lm-hub/
@@ -22,13 +22,13 @@ import { Card, CardGrid } from '@astrojs/starlight/components';
 
 <CardGrid>
   <Card title="Fail-Closed FLOPs & Parity" icon="approve-check-circle">
-    Every architecture binds to one frozen SHA-256 `LMConfig` across 258 presets, 16 plugins, and 29 optimizers (including `MuonH`), traced via `FakeTensorMode` (`0` unknown ops) and verified against FP32 chunkwise/recurrent parity (`< 1e-4`).
+    Every architecture binds to one frozen SHA-256 `LMConfig` across 258 presets, 16 plugins, and 30 optimizers (including `Pion` &amp; `MuonH`), traced via `FakeTensorMode` (`0` unknown ops) and verified against FP32 chunkwise/recurrent parity (`&lt; 1e-4`).
   </Card>
-  <Card title="42 Verification Labs & MDS-6" icon="magnifier">
-    Deterministic CPU hypothesis tests plus the 6-axis `MDS-6` diagnostic suite (`lmhub-diag-v1`), preconditioned GDN eigenstability, Polar Express vs Newton-Schulz, doc-packing isolation, KV quantization fidelity, and completeP invariants.
+  <Card title="45 Verification Labs & MDS-6" icon="magnifier">
+    Deterministic CPU hypothesis tests across 20 ablation suites and 45 labs plus `MDS-6` (`lmhub-diag-v1`), per-role Frobenius norm telemetry, Polar Express vs Newton-Schulz, doc-packing isolation, KV quantization fidelity, and completeP invariants.
   </Card>
-  <Card title="T0-v2 Reference → Open T2-50B & T3 Scaling" icon="rocket">
-    Honest separation between deterministic T0 / T0-v2 Micro-CPU mechanism suites (`110` IsoFLOP candidates gated by `FairnessLedger`) and open production-scale `T2-50B` (`configs/scaling/t2_50b.json`) and `T3` (`configs/scaling/t3.json`) matrices.
+  <Card title="T0-v2 Reference → Open T2-50B, T3 & Fixed-TPP" icon="rocket">
+    Honest separation between deterministic T0 / T0-v2 Micro-CPU mechanism suites (`110` IsoFLOP candidates gated by `FairnessLedger`, zero T0 cluster extrapolation) and open production-scale `T2-50B`, `T3`, and `Fixed-TPP` (`configs/scaling/fixed_tpp_ladder.json`, 80 cells) matrices.
   </Card>
   <Card title="Arena, RLVR & Signed Research Gym" icon="setting">
     RLVR/PEFT/Eagle-3 toolkits alongside an 8-tool MCP/HTTP sandbox with SQLite FLOPs ledger, AST safety checks, HMAC-SHA256 receipts, and L0–L3 autonomy disclosure cards.

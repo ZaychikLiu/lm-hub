@@ -25,7 +25,7 @@ MUON_OPTIMIZERS = frozenset({
     'muon_hybrid', 'normuon_hybrid', 'anvil_hybrid', 'streaming_muon', 'sso_hybrid', 'dion_hybrid',
     'contra_soft_muon', 'transport_muon', 'muonr_hybrid', 'polar_adamw',
     'scion_hybrid', 'echelon_hybrid', 'muon_clip', 'cautious_muon',
-    'polar_express_hybrid', 'newton_muon', 'psgd_kron', 'shampoo_hybrid',
+    'polar_express_hybrid', 'newton_muon', 'psgd_kron', 'shampoo_hybrid', 'pion',
 })
 OPTIMIZER_COST_KEYS = {name: name for name in MUON_OPTIMIZERS}
 OPTIMIZER_COST_KEYS.update({name: name for name in ('adamw', 'adam_atan2',
@@ -344,6 +344,11 @@ def _optimizer_flops(model, name='adamw', *, roles=None):
                 # Two skew generators, two matrix exponentials, and two-sided
                 # transport; use the same degree-18 proxy as the trace ledger.
                 total += 6*m*n*(m+n) + 12*(m**3+n**3) + 18*(m*m+n*n) + 10*m*n
+            elif name == 'pion':
+                # 5-step NS msign, two skew generators, Lie-algebra EMA/norm,
+                # two matrix exponentials, and two-sided orthogonal transport.
+                total += (5 * (4*m*m*n + 2*m*m*m + 3*m*m + 3*m*n)
+                          + 6*m*n*(m+n) + 12*(m**3+n**3) + 28*(m*m+n*n) + 4*m*n)
             elif name == 'sso_hybrid':
                 total += 8 * (4*m*m*n + 2*m*m*m + 3*m*m + 3*m*n) + 8*m*m*n + 20*p.numel()
             else:

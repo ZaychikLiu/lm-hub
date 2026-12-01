@@ -1,6 +1,6 @@
 ---
-title: 消融实验（16 组）
-description: 消融实验（16 组）
+title: 消融实验（20 组）
+description: 消融实验（20 组）
 ---
 
 本页直接读取导出的基准数据。合成任务用于机制验证；宽度校准属于需记录的干扰变量，不能据此推断规模训练排名。
@@ -174,6 +174,7 @@ description: 消融实验（16 组）
 | `Shampoo` | 2.5715 | 11.11% | 1.03% | 1.03% | True |
 | `Polar-Express` | 2.5089 | 9.03% | 0.26% | 0.26% | True |
 | `Newton-Muon` | 2.5578 | 8.33% | 0.04% | 0.04% | True |
+| `Pion` | 2.7629 | 12.50% | 0.42% | 0.42% | True |
 
 ## [linear_families_isoflop](https://zaychikliu.github.io/lm-hub/#ablations?suite=linear_families_isoflop)
 
@@ -333,3 +334,82 @@ description: 消融实验（16 组）
 | `hydra` | 3.1671 | 3.47% | 0.64% | 0.64% | True |
 | `sconv_out` | 3.2454 | 0.69% | 0.16% | 0.16% | True |
 | `sconv_dynamic_out` | 3.2037 | 9.72% | 0.26% | 0.26% | True |
+
+## [pe_longctx_ablation](https://zaychikliu.github.io/lm-hub/#ablations?suite=pe_longctx_ablation)
+
+在固定骨架与等 FLOPs 约束下，对比 RoPE、iRoPE、SSMax、YaRN mscale 与 NoPE 的长上下文位置外推表现。
+
+`axis=pe` · `anchor=RoPE` · `comparison=iso_flops`
+`steps=36` · `seed=42` · `preflight=1.5%` · `cumulative=2.0%`
+
+| 实验臂 | Val BPB ↓ | MQAR ↑ | 预检误差 | 累计误差 | 准入 |
+|---|---:|---:|---:|---:|---|
+| `RoPE` | 3.2712 | 7.64% | 0.00% | 0.00% | True |
+| `NoPE` | 3.1810 | 8.33% | 0.32% | 0.32% | True |
+| `Partial-RoPE` | 3.2546 | 11.11% | 0.14% | 0.14% | True |
+| `YaRN` | 3.2712 | 7.64% | 0.00% | 0.00% | True |
+| `FoPE` | 3.2726 | 6.94% | 0.21% | 0.21% | True |
+| `ALiBi` | 3.1262 | 11.11% | 0.14% | 0.14% | True |
+| `DRoPE` | 3.2712 | 7.64% | 0.00% | 0.00% | True |
+| `Half-Trunc-RoPE` | 3.2473 | 9.03% | 0.00% | 0.00% | True |
+| `PoPE` | 3.6004 | 0.00% | 0.11% | 0.11% | True |
+
+## [norm_ffn_ablation](https://zaychikliu.github.io/lm-hub/#ablations?suite=norm_ffn_ablation)
+
+在等 FLOPs 约束下对比 RMSNorm、GatedNorm 与 SwiGLU、ReLU²、SiTU-GLU、PowLU 等归一化与前馈组合。
+
+`axis=norm_ffn` · `anchor=RMSNorm+SwiGLU` · `comparison=iso_flops`
+`steps=36` · `seed=42` · `preflight=1.5%` · `cumulative=2.0%`
+
+| 实验臂 | Val BPB ↓ | MQAR ↑ | 预检误差 | 累计误差 | 准入 |
+|---|---:|---:|---:|---:|---|
+| `RMSNorm+SwiGLU` | 3.2712 | 7.64% | 0.00% | 0.00% | True |
+| `LayerNorm+SwiGLU` | 3.2347 | 6.94% | 0.40% | 0.40% | True |
+| `Zero-Centered RMSNorm` | 3.2712 | 7.64% | 0.00% | 0.00% | True |
+| `DyT` | 4.1996 | 0.00% | 0.15% | 0.15% | True |
+| `Derf` | 4.2581 | 0.00% | 0.25% | 0.25% | True |
+| `Param-Free RMSNorm` | 3.3497 | 6.94% | 0.21% | 0.21% | True |
+| `ReLU2 FFN` | 3.0793 | 11.11% | 0.23% | 0.23% | True |
+| `SiTU-GLU` | 3.3797 | 4.86% | 0.96% | 0.96% | True |
+| `PowLU FFN` | 3.2002 | 9.72% | 0.94% | 0.94% | True |
+| `ConvSwiGLU` | 3.4786 | 7.64% | 0.94% | 0.94% | True |
+
+## [precision_kv_quant_ablation](https://zaychikliu.github.io/lm-hub/#ablations?suite=precision_kv_quant_ablation)
+
+对照 FP32、FP8、MXFP8、MXFP4+RHT、NVFP4 与因果 KV 量化对输出失真、饱和率及困惑度的影响。
+
+`axis=precision_kv` · `anchor=FP32` · `comparison=iso_flops`
+`steps=36` · `seed=42` · `preflight=1.5%` · `cumulative=2.0%`
+
+| 实验臂 | Val BPB ↓ | MQAR ↑ | 预检误差 | 累计误差 | 准入 |
+|---|---:|---:|---:|---:|---|
+| `FP32` | 3.2712 | 7.64% | 0.00% | 0.00% | True |
+| `BF16` | 3.2709 | 6.94% | 0.00% | 0.00% | True |
+| `FP8-Block` | 3.2824 | 6.94% | 0.00% | 0.00% | True |
+| `MXFP8` | 3.2838 | 7.64% | 0.00% | 0.00% | True |
+| `MXFP4+RHT` | 3.3838 | 6.94% | 0.00% | 0.00% | True |
+| `NVFP4` | 3.3812 | 4.86% | 0.00% | 0.00% | True |
+| `NVFP4+SR` | 3.4974 | 5.56% | 0.00% | 0.00% | True |
+| `FourOverSix` | 3.3739 | 11.11% | 0.00% | 0.00% | True |
+| `BitNet-1.58` | 3.5123 | 11.81% | 1.28% | 1.28% | True |
+| `CLA KV-Share` | 3.2846 | 6.25% | 0.57% | 0.57% | True |
+
+## [optimizer_pion_horizon_ablation](https://zaychikliu.github.io/lm-hub/#ablations?suite=optimizer_pion_horizon_ablation)
+
+在等步数与不同训练时程下对比 Pion 保谱正交优化器与 MuonH、Muon 及 AdamW 的收敛与权重范数轨迹。
+
+`axis=optimizer` · `anchor=AdamW (cosine)` · `comparison=iso_flops`
+`steps=36` · `seed=42` · `preflight=1.5%` · `cumulative=2.0%`
+
+| 实验臂 | Val BPB ↓ | MQAR ↑ | 预检误差 | 累计误差 | 准入 |
+|---|---:|---:|---:|---:|---|
+| `AdamW (cosine)` | 3.3396 | 2.78% | 0.00% | 0.00% | True |
+| `Muon (cosine)` | 2.9400 | 9.72% | 0.26% | 0.26% | True |
+| `Muon (WSD-linear)` | 2.5376 | 8.33% | 0.26% | 0.26% | True |
+| `Muon (constant)` | 2.4779 | 9.72% | 0.26% | 0.26% | True |
+| `MuonH (cosine)` | 3.1807 | 1.39% | 0.02% | 0.02% | True |
+| `Pion (msign, cosine)` | 3.1444 | 9.03% | 0.42% | 0.42% | True |
+| `Pion (msign, WSD-linear)` | 2.7629 | 12.50% | 0.42% | 0.42% | True |
+| `Hyperball (cosine)` | 3.5043 | 4.17% | 0.02% | 0.02% | True |
+| `Polar-Express (cosine)` | 2.9023 | 10.42% | 0.26% | 0.26% | True |
+| `MuonR (cosine)` | 3.5264 | 0.00% | 0.29% | 0.29% | True |

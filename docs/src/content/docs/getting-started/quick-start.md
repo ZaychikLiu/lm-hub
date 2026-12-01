@@ -19,11 +19,11 @@ python3 -m lmhub plugins --audit
 ## 2. Deterministic Micro Benchmarks, Ablations & Labs
 
 ```bash
-# 42 CPU-verifiable hypothesis labs
+# 45 CPU-verifiable hypothesis labs
 python3 -m lmhub conjectures --all --fast
 python3 -m lmhub conjectures --lab polar_express_vs_ns_and_psgd_shampoo
 
-# 16 single-axis & factorial controlled ablation suites (adds moe_residual_240tpp, canon_shortconv_ablation)
+# 20 single-axis & factorial controlled ablation suites
 python3 -m lmhub ablate --suite residual_highways --fast
 
 # Complete T0 / T0-v2 benchmark suite (110 IsoFLOP candidates)
@@ -55,6 +55,8 @@ bash launch/watchdog.sh --preset dense_gqa --output runs/restartable
 python3 -m lmhub roofline --hw h100_sxm --arch mla --seq-len 32768
 python3 -m lmhub parallelism --n-gpus 64 --params-total 671 --params-active 37 --ep 8
 python3 -m lmhub mup-check --preset dense_gqa
+python3 -m lmhub universal-fit --demo --schedule cosine --horizon-rule sqrt_t
+python3 -m lmhub throughput --preset dense_gqa --batch-size 1 --seq-len 8 --steps 1 --no-backward
 python3 -m lmhub check-speedups --preset dense_gqa --mode exact
 python3 -m lmhub megatron-export --preset t3_moe_relu2 --tp 2 --ep 8
 python3 -m lmhub dlm-demo --fast

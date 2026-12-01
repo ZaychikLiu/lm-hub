@@ -4,7 +4,7 @@
 
 <h1>LM Hub — The Zero-Committee Architecture Observatory</h1>
 
-<h3>Compute-matched LLM architecture framework, 42 numerical verification labs,<br>open T2-50B &amp; T3 scaling plans, signed research gym, and interactive observatory</h3>
+<h3>Compute-matched LLM architecture framework, 45 numerical verification labs,<br>open T2-50B, T3 &amp; Fixed-TPP scaling plans, signed research gym, and interactive observatory</h3>
 
 <p>
 <a href="https://zaychikliu.github.io/lm-hub/"><img alt="Observatory" src="https://img.shields.io/badge/Interactive%20Observatory-live-526B85?style=for-the-badge&amp;labelColor=EEF4F9" height="32"></a>&nbsp;
@@ -16,7 +16,7 @@
 <a href="https://github.com/ZaychikLiu/lm-hub/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/badge/CI-verified-3F6F65?style=flat" height="20"></a>&thinsp;
 <a href="https://zaychikliu.github.io/lm-hub/#leaderboard"><img alt="Leaderboard" src="https://img.shields.io/badge/T0%20Leaderboard-110%20runs-526B85?style=flat" height="20"></a>&thinsp;
 <img alt="Presets" src="https://img.shields.io/badge/Presets-258-74638C?style=flat" height="20">&thinsp;
-<img alt="Labs" src="https://img.shields.io/badge/Verification%20Labs-42-965C66?style=flat" height="20">&thinsp;
+<img alt="Labs" src="https://img.shields.io/badge/Verification%20Labs-45-965C66?style=flat" height="20">&thinsp;
 <img alt="Python 3.10–3.13" src="https://img.shields.io/badge/Python-3.10--3.13-A4CBEB?style=flat&amp;logo=python&amp;logoColor=345B86" height="20">&thinsp;
 <img alt="PyTorch" src="https://img.shields.io/badge/PyTorch-%E2%89%A52.2-F4AF98?style=flat&amp;logo=pytorch&amp;logoColor=9D4436" height="20">&thinsp;
 <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/License-MIT-E3D7F4?style=flat" height="20"></a>&thinsp;
@@ -27,19 +27,20 @@
 
 > **No benchmark committee. No silent shortcuts.** Every number binds one frozen SHA-256 `LMConfig` spec to fail-closed `FakeTensorMode` FLOPs accounting, FP32 chunk-vs-recurrent parity gates, `MDS-6` diagnostics, `FairnessLedger` admission, and side-by-side parameter/cache disclosure.
 >
-> **Zero cross-scale pretense.** Current empirical tables report deterministic **T0 / T0-v2 Micro-CPU Reference** (`110` IsoFLOP candidates, `16` ablation suites, `42` verification labs) only; production-scale `T2-50B` (`configs/scaling/t2_50b.json`) and `T3` (`10²⁰` FLOPs, `configs/scaling/t3.json`) cells remain strictly `open` until real cluster runs land.
+> **Zero cross-scale pretense.** Current empirical tables report deterministic **T0 / T0-v2 Micro-CPU Reference** (`110` IsoFLOP candidates, `20` ablation suites, `45` verification labs) only; production-scale `T2-50B` (`configs/scaling/t2_50b.json`), `T3` (`10²⁰` FLOPs, `configs/scaling/t3.json`), and `Fixed-TPP` (`configs/scaling/fixed_tpp_ladder.json`, `80` cells) remain strictly `open` until real cluster runs land, and Universal Scaling Laws are never extrapolated from T0 micro-CPU runs.
 >
 > **Mechanisms before hype.** Compare dense, linear/SSM, sparse, KV-friendly, residual, MoE, looped, and post-training designs on matched compute before committing GPU hours.
 
 ## Highlights
 
-Version 0.6 registers **258 presets, 29 optimizers, 16 plugins, 16 ablation suites, 16 hardware profiles, 42 verification labs, and 110 T0-v2 IsoFLOP candidates**. Preset registration establishes audited mechanism specifications, not completed cluster benchmarks.
+Version 0.7 registers **258 presets, 30 optimizers, 16 plugins, 20 ablation suites, 16 hardware profiles, 45 verification labs, and 110 T0-v2 IsoFLOP candidates**. Preset registration establishes audited mechanism specifications, not completed cluster benchmarks.
 
-- **Frontier sequence, positional &amp; depth mechanisms (`258` presets + `16` `method.json` plugins)** — expands v0.6 with `hydra`, `canon_depth_lab`, `ngram_canon_attnres`, `sconv_out`, `sconv_dynamic_out`, `mla_qknorm`, `mla_nope_qknorm`, `ihc` (Inner Hyper-Connections), `gdn_hybrid_swa512`, `gdn_hybrid_1_1`, `pko_gqa`, and the `grug_moe` residual family (`hc`, `mhc`, `simplehc`, `ihc`), alongside `chunk_attn`, `irope`/`ssmax`/`yarn_mscale`, `SequentialMTPModule`, `PoPE` + CLA/CED, and `PatchEmbedProjector`.
-- **29 optimizers, `T0-v2` &amp; fail-closed compute protocol (`±1%` preflight, `±2%` cumulative)** — adds norm-preserving `MuonH` (`muonh`) alongside `psgd_kron`, `shampoo_hybrid`, `polar_express_hybrid`, and `newton_muon`; enforces `FairnessLedger` anti-circularity admission, `MDS-6` (`lmhub-diag-v1`), `paired_clustered_bootstrap`, `compare_against_noise_floor`, `lmhub-run-audit-v1`, 14 telemetry signals + `SpikeForensicsTracker`, KV-cache quantization, and PTQ simulation.
+- **Frontier sequence, positional &amp; depth mechanisms (`258` presets + `16` `method.json` plugins)** — includes `hydra`, `canon_depth_lab`, `ngram_canon_attnres`, `sconv_out`, `sconv_dynamic_out`, `mla_qknorm`, `mla_nope_qknorm`, `ihc` (Inner Hyper-Connections), `gdn_hybrid_swa512`, `gdn_hybrid_1_1`, `pko_gqa`, and the `grug_moe` residual family (`hc`, `mhc`, `simplehc`, `ihc`), alongside `chunk_attn`, `irope`/`ssmax`/`yarn_mscale`, `SequentialMTPModule`, `PoPE` + CLA/CED, and `PatchEmbedProjector`.
+- **30 optimizers (`Pion` &amp; `MuonH`), `T0-v2` &amp; fail-closed compute protocol (`±1%` preflight, `±2%` cumulative)** — adds spectrum-preserving `Pion` (`pion`, orthogonal-equivalence updates via skew-symmetric momentum + `exp`/`cayley` retraction) alongside `muonh`, `psgd_kron`, `shampoo_hybrid`, `polar_express_hybrid`, and `newton_muon`; enforces `FairnessLedger` anti-circularity admission, `MDS-6` (`lmhub-diag-v1`), `paired_clustered_bootstrap`, `compare_against_noise_floor`, `lmhub-run-audit-v1`, per-role Frobenius norm telemetry (`weight_frobenius_by_role`, `detect_role_norm_anomalies`), `SpikeForensicsTracker`, KV-cache quantization, and PTQ simulation.
+- **Universal Scaling Law, Fixed-TPP open ladder &amp; micro-throughput harness** — adds closed-form $\Phi(x)$ trajectory collapse &amp; 20% early-stop forecasting (`lmhub/scaling/universal.py`, `lmhub universal-fit`), Theorem-1 $\sqrt{T}$ / `completep` horizon LR/WD scaling (`lmhub/scaling/batch_lr.py`), the `80`-cell open `Fixed-TPP` ladder (`configs/scaling/fixed_tpp_ladder.json`), and local synthetic micro-throughput benchmarking (`lmhub throughput`).
 - **RLVR, post-training, Eagle-3 decoding &amp; systems ceilings (`16` hardware profiles)** — `DPO`, `SimPO`, `ORPO`, `Implicit PRM`, `Decoupled GAE`, `OPO`, `Sampled OPD`, `Generalized JSD`, `Tail SFT`, `rsLoRA`/`DoRA`/`LoRA+`, `Eagle3DraftHead` TTT unroll + tree speculative verification, `BoundedPrefixCacheSimulator`, `vera_rubin_nvl72` &amp; `tpu_v7_ironwood`, CP strategy comparison, EP all-to-all roofline, and Sarathi chunked goodput.
 - **Dispatchable kernel &amp; TPU stack + developer CLI UX** — `dispatch_attention` (rectangular causal parity + `FakeTensorMode` reference safety), `tpu_splash_attention` + XLA bucket padding, opt-in `--speedups exact` (`check-speedups`), `lmhub megatron-export`, `launch/scaling/`, `lmhub doctor`, `lmhub diff`, `lmhub new-method`, `lmhub merge-checkpoints`, `prepare.py`, and `Makefile` workflows.
-- **42 deterministic verification labs, Arena cards &amp; Signed Research Gym (`lmhub/gym/`)** — budget-metered `BudgetLedger`, AST-screened child sandbox (`subprocess_rlimit` / Linux `bwrap` / Landlock probe / hardened Docker `Dockerfile`), HMAC-SHA256 receipts, plus an interactive `CORE-22` breakdown &amp; rank trajectory delta view in the Observatory.
+- **45 deterministic verification labs, Arena cards &amp; Signed Research Gym (`lmhub/gym/`)** — budget-metered `BudgetLedger`, AST-screened child sandbox (`subprocess_rlimit` / Linux `bwrap` / Landlock probe / hardened Docker `Dockerfile`), HMAC-SHA256 receipts, plus an interactive `CORE-22` breakdown &amp; rank trajectory delta view in the Observatory.
 
 ## The Observatory
 
@@ -262,11 +263,11 @@ Papers, 5-axis configurations, audited FLOPs/state footprints, and design caveat
 | **Compute Audit** | Zero-allocation `FakeTensorMode` trace covering forward, backward, and optimizer update proxies (supported optimizers) |
 | **Disclosure** | Reports `params_total`, `params_active`, `params_effective`, `kv_or_state_bytes_per_token`, and `fixed_state_bytes` side by side |
 | **Train–Infer Parity** | Canonical FP32 chunkwise-vs-recurrent `max_abs_diff < 1e-4` plus batch-invariance & quantization checks |
-| **Tiers** | Current empirical runs = **T0 Micro-CPU Reference (60 steps)**; `T2-50B` (`configs/scaling/t2_50b.json`) &amp; `T3` (`10²⁰` FLOPs, `configs/scaling/t3.json`) = open for claims |
+| **Tiers** | Current empirical runs = **T0 Micro-CPU Reference (60 steps)**; `T2-50B` (`configs/scaling/t2_50b.json`), `T3` (`10²⁰` FLOPs, `configs/scaling/t3.json`) &amp; `Fixed-TPP` (`configs/scaling/fixed_tpp_ladder.json`) = open for claims |
 
 ## Arena, Signed Gym & Contributing
 
-1. **Add a method or claim a T3 cell**: Open an [Issue Form](https://github.com/ZaychikLiu/lm-hub/issues/new/choose) to preregister your plugin or `T3` cell (`configs/scaling/t3.json`).
+1. **Add a method or claim a T3 / Fixed-TPP cell**: Open an [Issue Form](https://github.com/ZaychikLiu/lm-hub/issues/new/choose) to preregister your plugin, `T3` cell (`configs/scaling/t3.json`), or `Fixed-TPP` cell (`configs/scaling/fixed_tpp_ladder.json`).
 2. **Test under the Signed Gym (`lmhub/gym/`)**: Use `python3 -m lmhub gym-demo` or the 8 MCP-compatible tools (`list_methods`, `audit_candidate`, `calibrate_candidate`, `submit_candidate_run`, `get_budget`, `list_runs`, `compare_against_noise_floor`, `verify_evidence`).
 3. **Export & Submit a PR**: Audit with `lmhub audit-run`, export with `lmhub export-run`, run `lmhub check-public`, and open a Pull Request following [CONTRIBUTING.md](CONTRIBUTING.md).
 
@@ -274,7 +275,7 @@ See [Arena Overview](https://zaychikliu.github.io/lm-hub/docs/arena/overview/) a
 
 ## Roadmap & Community
 
-- **Open `T2-50B` &amp; `T3` (`10²⁰` FLOPs) Scaling Matrices**: claim cells across Dense, MoE, KDA–DSA, and Looped families (`configs/scaling/t2_50b.json`, `configs/scaling/t3.json`) with completeP/muP width-depth transfer (`apply_completep_scaling`) and data-constrained fits before advancing to `T4` / `T5` / `C200`.
+- **Open `T2-50B`, `T3` (`10²⁰` FLOPs) &amp; `Fixed-TPP` Scaling Matrices**: claim cells across Dense, MoE, Linear/SSM, Hybrid, Residual, and Looped families (`configs/scaling/t2_50b.json`, `configs/scaling/t3.json`, `configs/scaling/fixed_tpp_ladder.json`) with Universal Scaling Law trajectory collapse (`lmhub/scaling/universal.py`), Theorem-1 horizon scaling (`lmhub/scaling/batch_lr.py`), and completeP/muP width-depth transfer (`apply_completep_scaling`) before advancing to `T4` / `T5` / `C200`.
 - **Kernel &amp; TPU Backends**: `lmhub/backends/kernels.py` &amp; `tpu_kernels.py` dispatchers with rectangular causal parity, `FlexAttention` hooks, XLA bucketing, and `FakeTensorMode` reference fallbacks.
 - **Discussions &amp; Contributions**: [GitHub Issues](https://github.com/ZaychikLiu/lm-hub/issues) · [GitHub Pull Requests](https://github.com/ZaychikLiu/lm-hub/pulls) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Security Policy](SECURITY.md).
 
@@ -285,7 +286,7 @@ See [Arena Overview](https://zaychikliu.github.io/lm-hub/docs/arena/overview/) a
   title   = {LM Hub: The Zero-Committee Architecture Observatory},
   author  = {{LM Hub contributors}},
   year    = {2026},
-  version = {0.6.0},
+  version = {0.7.0},
   url     = {https://github.com/ZaychikLiu/lm-hub}
 }
 ```

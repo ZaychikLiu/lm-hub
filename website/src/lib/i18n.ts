@@ -136,6 +136,7 @@ const CONFIG_LABELS: Record<string, { en: string; zh: string }> = {
   "polar_express_hybrid": { en: "Polar Express Hybrid", zh: "Polar Express 混合" },
   "newton_muon": { en: "Newton Muon", zh: "Newton Muon" },
   "muonh": { en: "MuonH (Hyperball)", zh: "MuonH 超球面优化器" },
+  "pion": { en: "Pion (Spectrum-Preserving)", zh: "Pion（保谱正交等价优化器）" },
   "gatednorm": { en: "GatedNorm (low-rank)", zh: "GatedNorm 低秩门控归一化" },
   "ihc": { en: "iHC (Identity HC)", zh: "iHC 恒等超连接" },
   "use_pko": { en: "PKO (Prev-Key Offset)", zh: "PKO 前键偏移" },
@@ -194,7 +195,7 @@ const DICT = {
     tierT3: 'T3 10²⁰ Open · 16 Cells',
     tierNote: 'T0 curves are metered; T2-50B and T3 10²⁰ cells remain explicitly OPEN (zero fabricated scores).',
 
-    heroEyebrow: '1 Human · 0 Committees · Compute-Matched LM Observatory · V0.6',
+    heroEyebrow: '1 Human · 0 Committees · Compute-Matched LM Observatory · V0.7',
     heroTitlePrefix: 'How should a language model ',
     heroTitleEm: 'spend its compute?',
     heroLead:
@@ -304,7 +305,7 @@ const DICT = {
     ablTitlePrefix: 'Isolated Mechanisms, ',
     ablTitleEm: 'Deterministic Labs & Tracks',
     ablDesc:
-      'Sixteen controlled ablation matrices with triple-alignment reporting, deterministic verification labs, and diffusion / RLVR / multimodal / signed-gym tracks.',
+      'Twenty controlled ablation matrices with triple-alignment reporting, deterministic verification labs, and diffusion / RLVR / multimodal / signed-gym tracks.',
     suitesHeading: 'Ablation Suites',
     contrastsHeading: 'Single-Factor Contrasts',
     labsHeading: 'Verification Labs',
@@ -416,7 +417,7 @@ const DICT = {
     tierT3: 'T3 10²⁰ 开放 · 16 单元',
     tierNote: 'T0 曲线为实测结果；T2-50B 与 T3 10²⁰ 格子均显式标注 OPEN（绝不伪造分数）。',
 
-    heroEyebrow: '1 人驱动 · 0 委员会 · 等算力 LM 观测台 · V0.6',
+    heroEyebrow: '1 人驱动 · 0 委员会 · 等算力 LM 观测台 · V0.7',
     heroTitlePrefix: '固定训练预算下，模型应如何',
     heroTitleEm: '分配每一分算力？',
     heroLead:
@@ -525,7 +526,7 @@ const DICT = {
     ablTitlePrefix: '单变量消融、',
     ablTitleEm: '确定性验证与垂直赛道',
     ablDesc:
-      '包含 16 套附带三指标对齐汇报的受控消融矩阵、确定性验证实验以及扩散语言模型 / RLVR / 多模态 / 签名 Gym 赛道。',
+      '包含 20 套附带三指标对齐汇报的受控消融矩阵、确定性验证实验以及扩散语言模型 / RLVR / 多模态 / 签名 Gym 赛道。',
     suitesHeading: '受控消融矩阵',
     contrastsHeading: '单因子主效应对比',
     labsHeading: '假设验证实验室',

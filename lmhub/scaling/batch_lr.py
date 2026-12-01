@@ -100,11 +100,14 @@ def scale_lr_wd_for_batch_and_horizon(
     b_noise: float | None = None,
     optimizer: str = "adamw",
     base_beta2: float = 0.95,
+    horizon_rule: str = "wd_only",
 ) -> dict[str, Any]:
     """Scale learning rate, decoupled weight decay, and Adam beta2 across batch & horizon.
 
-    Uses Malladi/Surge SDE scaling with optional ``b_noise`` saturation for LR and
-    preserves cumulative decay exposure ``eta * lambda * steps`` across step horizons.
+    Uses Malladi/Surge SDE scaling with optional ``b_noise`` saturation for LR,
+    optional Theorem-1 symmetric horizon LR scaling (``horizon_rule`` in
+    ``{"wd_only", "sqrt_t", "completep"}``), and preserves cumulative decay
+    exposure ``eta * lambda * steps`` across step horizons.
     """
     for name, val in (
         ("base_lr", base_lr),
@@ -119,8 +122,10 @@ def scale_lr_wd_for_batch_and_horizon(
         raise ValueError("base_beta2 must lie in [0, 1)")
     if b_noise is not None and (isinstance(b_noise, bool) or not math.isfinite(b_noise) or b_noise <= 0):
         raise ValueError("b_noise must be finite and positive when provided")
-    if optimizer not in {"adamw", "muon", "muon_hybrid", "sgd"}:
-        raise ValueError("optimizer must be 'adamw', 'muon', 'muon_hybrid', or 'sgd'")
+    if optimizer not in {"adamw", "muon", "muon_hybrid", "muonh", "pion", "sgd"}:
+        raise ValueError("optimizer must be 'adamw', 'muon', 'muon_hybrid', 'muonh', 'pion', or 'sgd'")
+    if horizon_rule not in {"wd_only", "sqrt_t", "completep"}:
+        raise ValueError("horizon_rule must be 'wd_only', 'sqrt_t', or 'completep'")
 
     if base_steps is not None or target_steps is not None:
         if base_steps is None or target_steps is None:
@@ -150,10 +155,19 @@ def scale_lr_wd_for_batch_and_horizon(
         linear_factor = (target_batch_tokens * (b_noise + base_batch_tokens)) / (
             base_batch_tokens * (b_noise + target_batch_tokens)
         )
-    lr_scale = linear_factor if optimizer == "sgd" else math.sqrt(linear_factor)
+    batch_lr_scale = linear_factor if optimizer == "sgd" else math.sqrt(linear_factor)
+    step_ratio = steps_base / steps_target
+    horizon_ratio = step_ratio / batch_ratio
+    if horizon_rule == "wd_only":
+        horizon_lr_scale = 1.0
+    elif horizon_rule == "sqrt_t":
+        horizon_lr_scale = math.sqrt(horizon_ratio)
+    else:  # completep
+        horizon_lr_scale = horizon_ratio ** (1.0 / 3.0)
+
+    lr_scale = batch_lr_scale * horizon_lr_scale
     scaled_lr = float(base_lr) * lr_scale
 
-    step_ratio = steps_base / steps_target
     wd_scale = step_ratio / lr_scale
     scaled_wd = float(base_wd) * wd_scale
     scaled_beta2 = float(base_beta2 ** batch_ratio)
@@ -163,6 +177,10 @@ def scale_lr_wd_for_batch_and_horizon(
         "weight_decay": scaled_wd,
         "beta2": scaled_beta2,
         "lr_scale": float(lr_scale),
+        "batch_lr_scale": float(batch_lr_scale),
+        "horizon_lr_scale": float(horizon_lr_scale),
+        "horizon_ratio": float(horizon_ratio),
+        "horizon_rule": horizon_rule,
         "wd_scale": float(wd_scale),
         "batch_ratio": float(batch_ratio),
         "step_ratio": float(step_ratio),
@@ -177,6 +195,9 @@ def scale_lr_wd_for_batch_and_horizon(
         "b_noise": b_noise,
         "assumptions": {
             "lr_scaling": "linear_with_gns_saturation" if optimizer == "sgd" else "sqrt_sde_with_gns_saturation",
+            "horizon_rule": horizon_rule,
+            "horizon_ratio": float(horizon_ratio),
+            "horizon_lr_scale": float(horizon_lr_scale),
             "wd_rule": "invariant cumulative decay exposure lr * wd * steps",
         },
     }

@@ -57,6 +57,9 @@ def test_superset_258_presets_and_49_concepts_valid():
         if path == ROOT / 'configs' / 'scaling' / 't2_50b.json':
             assert json.loads(path.read_text())['schema'] == 'lmhub-t2-50b-v1'
             continue
+        if path == ROOT / 'configs' / 'scaling' / 'fixed_tpp_ladder.json':
+            assert json.loads(path.read_text())['schema'] == 'lmhub-fixed-tpp-ladder-v1'
+            continue
         config = LMConfig.from_dict(json.loads(path.read_text()))
         by_name.setdefault(config.name, []).append(config)
     for concept, name in CONCEPTS.items():

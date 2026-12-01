@@ -138,6 +138,12 @@ def test_config_file_roundtrip(path):
         assert len(manifest['cells']) == 10
         assert json.loads(json.dumps(manifest, allow_nan=False)) == manifest
         return
+    if (path.parent.name, path.name) == ('scaling', 'fixed_tpp_ladder.json'):
+        manifest = json.loads(path.read_text())
+        assert manifest['schema'] == 'lmhub-fixed-tpp-ladder-v1'
+        assert len(manifest['cells']) == 80
+        assert json.loads(json.dumps(manifest, allow_nan=False)) == manifest
+        return
     config = LMConfig.from_dict(json.loads(path.read_text()))
     config.validate()
     restored = LMConfig.from_dict(json.loads(config.canonical_json()))

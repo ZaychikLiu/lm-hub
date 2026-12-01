@@ -1,6 +1,6 @@
 {
   "anchor_flops_per_token": 525344.71875,
-  "benchmark_row_fingerprint": "ad6563074a4956385b21bb6f0100a594536b70184abdafe9c7666f5190444933",
+  "benchmark_row_fingerprint": "66c4b9c6514359f5c8bc96c778908b5a22a1e52d1459ceece78034c9bc1f6fb5",
   "benchmark_section": "isoflop",
   "config": {
     "act_ponder_weight": 0.01,
@@ -246,6 +246,7 @@
       "muonr_hybrid": 665473.3854166667,
       "newton_muon": 525824.71875,
       "normuon_hybrid": 525344.71875,
+      "pion": 713823.3854166667,
       "polar_adamw": 493628.71875,
       "polar_express_hybrid": 525344.71875,
       "psgd_kron": 541326.71875,
@@ -321,6 +322,7 @@
       "muonr_hybrid": 665473.3854166667,
       "newton_muon": 525824.71875,
       "normuon_hybrid": 525344.71875,
+      "pion": 713823.3854166667,
       "polar_adamw": 493628.71875,
       "polar_express_hybrid": 525344.71875,
       "psgd_kron": 541326.71875,
@@ -466,6 +468,7 @@
       "muonr_hybrid": 144191136,
       "newton_muon": 36940960,
       "normuon_hybrid": 36572320,
+      "pion": 181323936,
       "polar_adamw": 12214432,
       "polar_express_hybrid": 36572320,
       "psgd_kron": 48846496,
@@ -508,7 +511,7 @@
     "params_effective": 47456.0,
     "steps": 60,
     "tokens_seen": 46080,
-    "training_seconds": 1.6857774602249265,
+    "training_seconds": 1.6677768405061215,
     "val_bpb": 2.283338212449332,
     "val_loss": 1.5826894442240398
   },
@@ -544,7 +547,7 @@
     "weight_decay": 0.01
   },
   "protocol_fingerprint": "a085c258d96d70761606c6230fff19005c8e527983686c01600dbcd0c6094599",
-  "record_fingerprint": "8985a3dd787acd5213f1ada99b1774ce9fced7504db5e28f3f824bfbfc06273a",
+  "record_fingerprint": "720b98b579bc5ea3d3108a3d44c47bf84febea5c094e8eea2d8856fb2b16a211",
   "schema": "lmhub-cost-proof-v1",
   "source_fingerprint": "115990346e7d262cd8c036f1db2c2fdb8ed4b337267baed904d1d9937ee489fa",
   "status": "t0-verified",

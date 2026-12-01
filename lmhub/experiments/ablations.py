@@ -224,6 +224,7 @@ ABLATION_SUITES: dict[str, dict[str, Any]] = {
                 ("Shampoo", "shampoo_hybrid"),
                 ("Polar-Express", "polar_express_hybrid"),
                 ("Newton-Muon", "newton_muon"),
+                ("Pion", "pion"),
             )
         },
         "Optimizer geometry comparison with cost-calibrated Dense GQA capacity",
@@ -394,6 +395,81 @@ ABLATION_SUITES: dict[str, dict[str, Any]] = {
             )
         },
         "Canon depth routing, N-gram memory, Hydra, and output ShortConv ablation",
+    ),
+    "pe_longctx_ablation": _suite(
+        "Positional encodings & extrapolation",
+        "pe",
+        "Controlled positional encoding ablation over a shared GQA + QK-Norm shell.",
+        dict(mixer="gqa", qk_norm=True),
+        {
+            "RoPE": dict(pe="rope"),
+            "NoPE": dict(pe="nope"),
+            "Partial-RoPE": dict(pe="partial_rope"),
+            "YaRN": dict(pe="yarn"),
+            "FoPE": dict(pe="fope"),
+            "ALiBi": dict(pe="alibi"),
+            "DRoPE": dict(pe="drope"),
+            "Half-Trunc-RoPE": dict(pe="half_truncated_rope"),
+            "PoPE": dict(pe="pope"),
+        },
+        "Positional encoding and long-context extrapolation mechanism study",
+    ),
+    "norm_ffn_ablation": _suite(
+        "Normalization & FFN activations",
+        "norm_ffn",
+        "Controlled comparison of normalization layers and gated/polynomial FFN activations.",
+        dict(norm="rmsnorm", ffn="swiglu"),
+        {
+            "RMSNorm+SwiGLU": {},
+            "LayerNorm+SwiGLU": dict(norm="layernorm"),
+            "Zero-Centered RMSNorm": dict(norm="zero_centered_rmsnorm"),
+            "DyT": dict(norm="dyt"),
+            "Derf": dict(norm="derf"),
+            "Param-Free RMSNorm": dict(norm="param_free_rmsnorm"),
+            "ReLU2 FFN": dict(ffn="relu2"),
+            "SiTU-GLU": dict(ffn="situ_glu"),
+            "PowLU FFN": dict(ffn="powlu"),
+            "ConvSwiGLU": dict(ffn="conv_swiglu"),
+        },
+        "Normalization and FFN activation ablation under calibrated FLOPs",
+    ),
+    "precision_kv_quant_ablation": _suite(
+        "Precision & KV-cache quantization",
+        "precision_kv",
+        "Simulated low-precision training, stochastic rounding, BitNet-1.58, and CLA KV sharing over GQA.",
+        dict(mixer="gqa"),
+        {
+            "FP32": dict(precision_sim="fp32"),
+            "BF16": dict(precision_sim="bf16"),
+            "FP8-Block": dict(precision_sim="fp8_block"),
+            "MXFP8": dict(precision_sim="mxfp8"),
+            "MXFP4+RHT": dict(precision_sim="mxfp4_rht"),
+            "NVFP4": dict(precision_sim="nvfp4"),
+            "NVFP4+SR": dict(precision_sim="nvfp4", stochastic_rounding=True),
+            "FourOverSix": dict(precision_sim="four_over_six"),
+            "BitNet-1.58": dict(bitnet_ternary=True),
+            "CLA KV-Share": dict(kv_share_mode="cla"),
+        },
+        "Simulated precision, ternary quantization, and cross-layer KV sharing study",
+    ),
+    "optimizer_pion_horizon_ablation": _suite(
+        "Iso-spectral & horizon schedules",
+        "optimizer",
+        "Optimizer-inclusive IsoFLOP comparison crossing AdamW, Muon, MuonH, Pion, Hyperball, Polar-Express, and MuonR with cosine, WSD-linear, and constant schedules.",
+        {},
+        {
+            "AdamW (cosine)": dict(optimizer="adamw", lr_schedule="cosine"),
+            "Muon (cosine)": dict(optimizer="muon_hybrid", lr_schedule="cosine"),
+            "Muon (WSD-linear)": dict(optimizer="muon_hybrid", lr_schedule="wsd_linear"),
+            "Muon (constant)": dict(optimizer="muon_hybrid", lr_schedule="constant"),
+            "MuonH (cosine)": dict(optimizer="muonh", lr_schedule="cosine"),
+            "Pion (msign, cosine)": dict(optimizer="pion", lr_schedule="cosine"),
+            "Pion (msign, WSD-linear)": dict(optimizer="pion", lr_schedule="wsd_linear"),
+            "Hyperball (cosine)": dict(optimizer="hyperball_hybrid", lr_schedule="cosine"),
+            "Polar-Express (cosine)": dict(optimizer="polar_express_hybrid", lr_schedule="cosine"),
+            "MuonR (cosine)": dict(optimizer="muonr_hybrid", lr_schedule="cosine"),
+        },
+        "Iso-spectral Pion (arXiv:2605.12492) and LR schedule horizon ablation",
     ),
 }
 
@@ -617,7 +693,13 @@ def _ablation_arm_worker(args: tuple[Any, ...]) -> dict[str, Any]:
         optimizer_suite,
         anchor_cost,
         mds6_trials,
+        *extra,
     ) = args
+    arm_lr_schedule = extra[0] if len(extra) > 0 else "wsd"
+    horizon_rule = extra[1] if len(extra) > 1 else "wd_only"
+    train_lr_schedule = "wsd" if arm_lr_schedule == "wsd_linear" else arm_lr_schedule
+    if train_lr_schedule not in ("constant", "cosine", "wsd"):
+        raise ValueError(f"Unsupported ablation lr_schedule {arm_lr_schedule!r}")
     with _cpu_run(seeds_slice[0]):
         cfg = LMConfig(**config_dict)
         tuned_lr = 4e-3
@@ -630,6 +712,7 @@ def _ablation_arm_worker(args: tuple[Any, ...]) -> dict[str, Any]:
             rungs = [max(4, steps // 4), max(8, steps // 2)]
 
             def _trial(lr_val: float, wd_val: float, trial_steps: int, trial_seed: int) -> dict[str, Any]:
+                trial_min_lr = lr_val if train_lr_schedule == "constant" else lr_val * 0.1
                 return _train(
                     cfg,
                     data_by_seed[trial_seed],
@@ -637,9 +720,9 @@ def _ablation_arm_worker(args: tuple[Any, ...]) -> dict[str, Any]:
                     trial_steps,
                     batch_size,
                     trial_seed,
-                    lr_schedule="wsd",
+                    lr_schedule=train_lr_schedule,
                     lr=lr_val,
-                    min_lr=lr_val * 0.1,
+                    min_lr=trial_min_lr,
                     weight_decay=wd_val,
                     collect_steps=(trial_steps,),
                     probe_loss_weight=1.0,
@@ -665,6 +748,24 @@ def _ablation_arm_worker(args: tuple[Any, ...]) -> dict[str, Any]:
                 "wsd_sh_matched": hpo["wsd_sh_matched"],
             }
 
+        if horizon_rule != "wd_only":
+            from lmhub.scaling.batch_lr import scale_lr_wd_for_batch_and_horizon
+
+            sched_opt = optimizer if optimizer in {"adamw", "muon", "muon_hybrid", "muonh", "pion", "sgd"} else "muon_hybrid"
+            scaled = scale_lr_wd_for_batch_and_horizon(
+                tuned_lr,
+                tuned_wd,
+                batch_size * cfg.seq_len,
+                batch_size * cfg.seq_len,
+                base_steps=36,
+                target_steps=steps,
+                optimizer=sched_opt,
+                horizon_rule=horizon_rule,
+            )
+            tuned_lr = scaled["lr"]
+            tuned_wd = scaled["weight_decay"]
+
+        min_lr = tuned_lr if train_lr_schedule == "constant" else tuned_lr * 0.1
         primary_collect = sorted({1, max(1, steps // 3), max(1, (2 * steps) // 3), steps}) if steps >= 10 else (steps,)
         seed_runs: list[dict[str, Any]] = []
         for s_val in seeds_slice:
@@ -678,9 +779,9 @@ def _ablation_arm_worker(args: tuple[Any, ...]) -> dict[str, Any]:
                 s_val,
                 state_tracking=is_primary,
                 preflight_tolerance=0.015,
-                lr_schedule="wsd",
+                lr_schedule=train_lr_schedule,
                 lr=tuned_lr,
-                min_lr=tuned_lr * 0.1,
+                min_lr=min_lr,
                 weight_decay=tuned_wd,
                 collect_steps=primary_collect if is_primary else (steps,),
                 probe_loss_weight=1.0,
@@ -695,6 +796,8 @@ def _ablation_arm_worker(args: tuple[Any, ...]) -> dict[str, Any]:
             "seed_runs": seed_runs,
             "tuned_lr": tuned_lr,
             "tuned_wd": tuned_wd,
+            "lr_schedule": arm_lr_schedule,
+            "horizon_rule": horizon_rule,
             "hpo_summary": hpo_summary,
         }
 
@@ -745,7 +848,7 @@ def _prepare_suite_plan(
     for name, options in spec["arms"].items():
         preset_name = options.get("preset")
         arm_base = _config(preset_name, seq_len, width, vocab_size=vocab_size).with_updates(**spec["base"]) if preset_name else base
-        updates = {k: v for k, v in options.items() if k not in ("optimizer", "preset")}
+        updates = {k: v for k, v in options.items() if k not in ("optimizer", "preset", "lr_schedule", "horizon_rule")}
         configs[name] = arm_base.with_updates(**updates)
 
     step_tokens = batch_size * seq_len
@@ -759,7 +862,7 @@ def _prepare_suite_plan(
     if not math.isfinite(anchor_audit["flops_per_token"]) or anchor_audit["flops_per_token"] <= 0:
         raise ValueError("invalid audited anchor cost")
 
-    optimizer_suite = suite_name == "optimizer_comparison"
+    optimizer_suite = suite_name in ("optimizer_comparison", "optimizer_pion_horizon_ablation") or spec.get("axis") == "optimizer"
     anchor_optimizer = spec["arms"][spec["anchor_arm"]].get("optimizer", "muon_hybrid")
     anchor_cost = (
         anchor_audit["flops_per_token_by_optimizer"][OPTIMIZER_COST_KEYS[anchor_optimizer]]
@@ -870,7 +973,10 @@ def _arm_train_tasks(
     spec = plan["spec"]
     seeds_used = plan["seeds_used"]
     primary_seed = seeds_used[0]
-    optimizer = spec["arms"][arm_name].get("optimizer", "muon_hybrid")
+    arm_opts = spec["arms"][arm_name]
+    optimizer = arm_opts.get("optimizer", "muon_hybrid")
+    arm_lr_schedule = arm_opts.get("lr_schedule", "wsd")
+    horizon_rule = arm_opts.get("horizon_rule", "wd_only")
     cost_key = plan["cost_key"]
     anchor_cost = calibration["audit"][cost_key]
     cfg_dict = calibrated.to_dict()
@@ -889,6 +995,8 @@ def _arm_train_tasks(
             plan["optimizer_suite"],
             anchor_cost,
             plan["mds6_trials"],
+            arm_lr_schedule,
+            horizon_rule,
         )]
     return [
         (
@@ -905,6 +1013,8 @@ def _arm_train_tasks(
             plan["optimizer_suite"],
             anchor_cost,
             plan["mds6_trials"],
+            arm_lr_schedule,
+            horizon_rule,
         )
         for s_val in seeds_used
     ]
@@ -1050,6 +1160,8 @@ def _assemble_suite_result(
             "above_noise_floor": crn["above_noise_floor"],
             "noise_floor": crn["noise_floor"],
             "fairness": fair_eval["fairness"],
+            "horizon_rule": arm_payload.get("horizon_rule", "wd_only"),
+            "lr_schedule_requested": arm_payload.get("lr_schedule", "wsd"),
         }
         if hpo_sum is not None:
             row["tuned_lr"] = arm_payload["tuned_lr"]
@@ -1118,6 +1230,8 @@ def _merge_arm_items(items: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
                 "seed_runs": list(item["seed_runs"]),
                 "tuned_lr": item["tuned_lr"],
                 "tuned_wd": item["tuned_wd"],
+                "lr_schedule": item.get("lr_schedule", "wsd"),
+                "horizon_rule": item.get("horizon_rule", "wd_only"),
                 "hpo_summary": item["hpo_summary"],
             }
         else:
@@ -1212,7 +1326,7 @@ def run_all_ablation_suites(
     crn_seeds=None,
     workers: int = 1,
 ) -> dict:
-    """Run all sixteen suites with pipelined parallel calibration/training and T0-v2 ledgers."""
+    """Run all twenty suites with pipelined parallel calibration/training and T0-v2 ledgers."""
     with _cpu_run(seed):
         started = time.perf_counter()
         plans = {

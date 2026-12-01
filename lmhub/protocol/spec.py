@@ -68,4 +68,7 @@ PROTOCOLS: dict[str, Protocol] = {
     "scaling-ladder-v1": Protocol("scaling-ladder-v1", "1", 512, 4096, 4096, 1_000_000),
     "nextt-reference-50b-v1": Protocol("nextt-reference-50b-v1", "1", 2048, 32768, 1_048_576, 49_152_000_000, precision="bf16"),
     "nextt-scale-2k-v1": Protocol("nextt-scale-2k-v1", "1", 2048, 32768, 524_288, 10_000_000_000, precision="bf16"),
+    "t3-isoflop-v1": Protocol("t3-isoflop-v1", "1", 2048, 32768, 524_288, 10_000_000_000, precision="bf16", lr_schedule="cosine"),
+    "fixed-tpp-20-v1": Protocol("fixed-tpp-20-v1", "1", 2048, 32768, 524_288, 2_500_000_000, precision="bf16", lr_schedule="cosine"),
+    "fixed-tpp-100-v1": Protocol("fixed-tpp-100-v1", "1", 2048, 32768, 524_288, 12_500_000_000, precision="bf16", lr_schedule="wsd_linear"),
 }

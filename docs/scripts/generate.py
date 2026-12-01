@@ -65,6 +65,10 @@ SUITE_ZH_DESCRIPTIONS = {
     "cross_axis_hybrid_and_memory_loop_moe": "跨轴测试混合层比例、外部记忆与循环 MoE 的协同与干扰效应。",
     "moe_residual_240tpp": "在 240 TPP 高令牌比例与等 FLOPs 预算下对比 MoE 骨架上的残差通道设计。",
     "canon_shortconv_ablation": "对照位置化 Canon ABCD 卷积与短卷积（包括输出投影卷积及动态门控）对线性/注意力的收益。",
+    "pe_longctx_ablation": "在固定骨架与等 FLOPs 约束下，对比 RoPE、iRoPE、SSMax、YaRN mscale 与 NoPE 的长上下文位置外推表现。",
+    "norm_ffn_ablation": "在等 FLOPs 约束下对比 RMSNorm、GatedNorm 与 SwiGLU、ReLU²、SiTU-GLU、PowLU 等归一化与前馈组合。",
+    "precision_kv_quant_ablation": "对照 FP32、FP8、MXFP8、MXFP4+RHT、NVFP4 与因果 KV 量化对输出失真、饱和率及困惑度的影响。",
+    "optimizer_pion_horizon_ablation": "在等步数与不同训练时程下对比 Pion 保谱正交优化器与 MuonH、Muon 及 AdamW 的收敛与权重范数轨迹。",
 }
 
 VERDICT_ZH = {

@@ -27,8 +27,9 @@ test('new hybrid names preserve the explicit mixer instead of guessing a topolog
 
 test('new mode defaults reset and explicit preset modes survive loading', async () => {
   const { normalizeComposerConfig, COMPOSER_OPTIMIZERS } = await import('../src/lib/composerConfig.ts');
-  assert.equal(COMPOSER_OPTIMIZERS.length, 29);
-  assert.equal(new Set(COMPOSER_OPTIMIZERS).size, 29);
+  assert.equal(COMPOSER_OPTIMIZERS.length, 30);
+  assert.equal(new Set(COMPOSER_OPTIMIZERS).size, 30);
+  assert.ok(COMPOSER_OPTIMIZERS.includes('pion'));
   assert.ok(COMPOSER_OPTIMIZERS.includes('muonh'));
   assert.ok(COMPOSER_OPTIMIZERS.includes('anvil_hybrid'));
   assert.ok(COMPOSER_OPTIMIZERS.includes('streaming_muon'));

@@ -13,12 +13,12 @@ description: 核心框架、插件、协议、运行时、Gym、检查门禁、�
 | `lmhub/audit_run.py`, `lmhub/export_run.py` | 事后累计步数与算力审计器（`lmhub-run-audit-v1`）、不可变 `results/` 导出与校验门禁 |
 | `lmhub/checks/` | 公开内容防泄露扫描（`public.py`）、配置陷阱诊断（`doctor.py`）、确定性黄金回归（`golden.py`）、变更分类器 |
 | `lmhub/data/` | 流式混合词元数据集、变长文档边界检查、分词器审计与 `MDS-6`（`lmhub-diag-v1`）六维诊断 |
-| `lmhub/optim/` | 29 种优化器（含 `MuonH`）、角色路由、KV/PTQ 低精度模拟、分块与文档边界一致性、14 项健康信号与 `SpikeForensicsTracker` |
-| `lmhub/experiments/` | T0 / T0-v2 微基准（110 默认候选）、16 组受控消融、42 项假设验证实验与站点 JSON 导出器 |
-| `lmhub/scaling/` & `lmhub/systems/` | 幂律与数据受限拟合、μP/completeP 迁移、16 硬件规格、KV 墙、CP/EP/分块 Roofline、P/D、投机解码与 3D+ 并行 |
+| `lmhub/optim/` | 30 种优化器（含 `Pion`、`MuonH`）、角色路由、KV/PTQ 低精度模拟、分块与文档边界一致性、14 项健康信号 + 分角色范数遥测与 `SpikeForensicsTracker` |
+| `lmhub/experiments/` | T0 / T0-v2 微基准（110 默认候选）、20 组受控消融、45 项假设验证实验与站点 JSON 导出器 |
+| `lmhub/scaling/` & `lmhub/systems/` | 通用缩放律（`universal.py`）、幂律与数据受限拟合、μP/completeP 迁移、定理 1 时程/批缩放、16 硬件规格、微吞吐（`throughput.py`）、KV 墙、CP/EP/分块 Roofline、P/D、投机解码与 3D+ 并行 |
 | `lmhub/backends/` & `lmhub/posttrain/` | 算子与 TPU 分发层（`kernels.py`、`tpu_kernels.py`）、RLVR/DPO/SimPO/ORPO/OPO、`rsLoRA`/`LoRA+` 与 `Eagle3DraftHead` |
 | `lmhub/gym/` | 8 工具 MCP/HTTP 受限实验控制器、SQLite `BudgetLedger`、AST 打包与 HMAC 签名 |
-| `configs/` | 258 个预设配置（含 16 个插件）及开放缩放清单 `configs/scaling/t2_50b.json`（10 单元）与 `configs/scaling/t3.json`（16 单元） |
+| `configs/` | 258 个预设配置（含 16 个插件）及开放缩放清单 `configs/scaling/t2_50b.json`（10 单元）、`configs/scaling/t3.json`（16 单元）与 `configs/scaling/fixed_tpp_ladder.json`（80 单元） |
 | `results/` & `evidence/` | 已提交的不可变运行记录、方法卡、Arena 披露档案、算力证明与审计报告 |
 | `launch/` | `torchrun` DDP、FSDP2、Accelerate、Slurm 与 `watchdog.sh` 自动重启脚本 |
 | `website/` | 基于 Vite + React 19 + Zod 运行时校验的交互式观测台 |

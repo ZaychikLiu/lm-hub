@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { CiBounds, Ci95Value, FairnessLedger, Mds6AxisResult, Mds6Diagnostics, NoiseFloorInfo, LearningPoint, HealthSnapshot, CalibrationInfo, ParityCheckSummary, TripleAlignmentSummary, CoreTaskScore, IsoFlopRow, OptimizerRow, ParityRow, ScalingRung, ScalingModel, MuPWidthRow, MuPSlope, MuPData, RooflineRow, PrefillCrossoverRow, SpecDecodeRow, PdTurnRow, PdDisaggRow, ParallelismPlan, KvWallPoint, KvWallBlock, KernelCapabilities, T2WeightsCell, T2WeightsManifest, MultimodalDemo, SystemsData, AblationArm, AblationSuite, ConjectureLab, DlmCurveSeries, VerticalTracks, BenchmarkData, PresetRecord, PluginRecord, DomainInfo, DesignMilestone, EngineeringRule, ResearchAtlas, T3BudgetSpec, T3Cell, T3ScalingManifest, ArenaCard } from './types';
+import type { CiBounds, Ci95Value, FairnessLedger, Mds6AxisResult, Mds6Diagnostics, NoiseFloorInfo, LearningPoint, HealthSnapshot, CalibrationInfo, ParityCheckSummary, TripleAlignmentSummary, CoreTaskScore, IsoFlopRow, OptimizerRow, ParityRow, ScalingRung, ScalingModel, MuPWidthRow, MuPSlope, MuPData, RooflineRow, PrefillCrossoverRow, SpecDecodeRow, PdTurnRow, PdDisaggRow, ParallelismPlan, KvWallPoint, KvWallBlock, KernelCapabilities, T2WeightsCell, T2WeightsManifest, FixedTppScaleRung, FixedTppTrack, FixedTppCell, FixedTppLadderManifest, UniversalScheduleFit, UniversalScalingReference, MultimodalDemo, SystemsData, AblationArm, AblationSuite, ConjectureLab, DlmCurveSeries, VerticalTracks, BenchmarkData, PresetRecord, PluginRecord, DomainInfo, DesignMilestone, EngineeringRule, ResearchAtlas, T3BudgetSpec, T3Cell, T3ScalingManifest, ArenaCard } from './types';
 
 export const FairnessLedgerSchema: z.ZodType<FairnessLedger> = z.object({
   schema: z.string().optional(),
@@ -714,6 +714,123 @@ export const VerticalTracksSchema: z.ZodType<VerticalTracks> = z.object({
   kernel_capabilities: z.lazy(() => KernelCapabilitiesSchema).optional(),
 }).passthrough();
 
+export const FixedTppScaleRungSchema: z.ZodType<FixedTppScaleRung> = z.object({
+  label: z.string(),
+  active_params: z.number().finite(),
+  depth: z.number().finite(),
+  width: z.number().finite(),
+  n_heads: z.number().finite(),
+}).passthrough();
+
+export const FixedTppTrackSchema: z.ZodType<FixedTppTrack> = z.object({
+  tpp_active: z.number().finite(),
+  protocol: z.string(),
+  lr_schedule: z.string(),
+  horizon_rule: z.string(),
+}).passthrough();
+
+export const FixedTppCellSchema: z.ZodType<FixedTppCell> = z.object({
+  id: z.string(),
+  track: z.string(),
+  protocol: z.string(),
+  tpp_active: z.number().finite(),
+  scale_label: z.string(),
+  active_params_target: z.number().finite(),
+  tokens: z.number().finite(),
+  depth: z.number().finite(),
+  width: z.number().finite(),
+  n_heads: z.number().finite(),
+  head_dim: z.number().finite(),
+  aspect_ratio: z.number().finite(),
+  seq_len: z.number().finite(),
+  family: z.string(),
+  preset: z.string(),
+  optimizer: z.string(),
+  lr_schedule: z.string(),
+  horizon_rule: z.string(),
+  status: z.enum(['open', 'submitted', 'verified']),
+  val_loss: z.union([z.number().finite(), z.null()]),
+  core_score: z.union([z.number().finite(), z.null()]),
+}).passthrough();
+
+export const FixedTppLadderManifestSchema: z.ZodType<FixedTppLadderManifest> = z.object({
+  schema: z.string(),
+  status: z.string(),
+  aspect_ratio: z.number().finite(),
+  head_dim: z.number().finite(),
+  horizon_rule: z.string(),
+  note: z.string().optional(),
+  scale_rungs: z.array(z.lazy(() => FixedTppScaleRungSchema)),
+  tracks: z.record(z.string(), z.lazy(() => FixedTppTrackSchema)),
+  families: z.array(z.string()),
+  cells: z.array(z.lazy(() => FixedTppCellSchema)),
+}).passthrough();
+
+export const UniversalScheduleFitSchema: z.ZodType<UniversalScheduleFit> = z.object({
+  synthetic_reference: z.boolean().optional(),
+  schedule: z.string(),
+  fit_scales_params: z.array(z.number().finite()).optional(),
+  held_out_params: z.number().finite().optional(),
+  L_star: z.number().finite().optional(),
+  alpha: z.number().finite().optional(),
+  beta: z.number().finite().optional(),
+  T_offset: z.number().finite().optional(),
+  L_offset: z.number().finite().optional(),
+  collapse_r2: z.number().finite(),
+  collapse_rmse: z.number().finite(),
+  fit_r2: z.number().finite().optional(),
+  fit_rmse: z.number().finite().optional(),
+  grid_x: z.array(z.number().finite()).optional(),
+  mean_phi: z.array(z.number().finite()).optional(),
+  normalized_curves: z.array(z.array(z.number().finite())).optional(),
+  early_stop_prefix_frac: z.number().finite().optional(),
+  early_stop_terminal_loss: z.union([z.number().finite(), z.null()]).optional(),
+  predicted_terminal_loss: z.union([z.number().finite(), z.null()]).optional(),
+  early_stop_20pct: z.object({
+    prefix_fraction: z.number().finite().optional(),
+    true_terminal_loss: z.number().finite().optional(),
+    predicted_terminal_loss: z.number().finite().optional(),
+    anchored_terminal_loss: z.number().finite().optional(),
+    terminal_rel_error: z.number().finite().optional(),
+    unanchored_rel_error: z.number().finite().optional(),
+    anomaly_detected: z.boolean().optional(),
+  }).passthrough().optional(),
+  parametric_phi: z.union([
+    z.object({
+      A: z.number().finite(),
+      Q: z.number().finite(),
+      R: z.number().finite(),
+      S0: z.number().finite(),
+      rmse: z.number().finite().optional(),
+      r2: z.number().finite().optional(),
+      fitted_phi: z.array(z.number().finite()).optional(),
+    }).passthrough(),
+    z.null(),
+  ]).optional(),
+  scale_regime_guard: z.object({
+    min_params_threshold: z.number().finite().optional(),
+    min_tpp_threshold: z.number().finite().optional(),
+    observed_min_params: z.union([z.number().finite(), z.null()]).optional(),
+    observed_min_tpp: z.union([z.number().finite(), z.null()]).optional(),
+    schedule: z.string().optional(),
+    extrapolation_valid: z.boolean(),
+    warnings: z.array(z.string()),
+  }).passthrough().optional(),
+}).passthrough();
+
+export const UniversalScalingReferenceSchema: z.ZodType<UniversalScalingReference> = z.object({
+  schema: z.string().optional(),
+  tier: z.string().optional(),
+  synthetic_reference: z.boolean().optional(),
+  t0_micro_extrapolation_prohibited: z.boolean().optional(),
+  note: z.string().optional(),
+  default_schedule: z.string().optional(),
+  schedules: z.record(z.string(), z.lazy(() => UniversalScheduleFitSchema)).optional(),
+  fit: z.lazy(() => UniversalScheduleFitSchema).optional(),
+  horizon_scaling_rules: z.record(z.string(), z.record(z.string(), z.unknown())).optional(),
+  horizon_examples: z.record(z.string(), z.record(z.string(), z.unknown())).optional(),
+}).passthrough();
+
 export const BenchmarkDataSchema: z.ZodType<BenchmarkData> = z.object({
   schema: z.string().optional(),
   fast: z.boolean().optional(),
@@ -723,6 +840,8 @@ export const BenchmarkDataSchema: z.ZodType<BenchmarkData> = z.object({
   hardware: z.array(z.record(z.string(), z.unknown())).optional(),
   hardware_count: z.number().finite().optional(),
   t2_50b: z.lazy(() => T2WeightsManifestSchema).optional(),
+  fixed_tpp_ladder: z.lazy(() => FixedTppLadderManifestSchema).optional(),
+  universal_scaling_reference: z.lazy(() => UniversalScalingReferenceSchema).optional(),
   kernel_capabilities: z.lazy(() => KernelCapabilitiesSchema).optional(),
   axes: z.record(z.string(), z.unknown()).optional(),
   tiers: z.union([z.record(z.string(), z.unknown()), z.array(z.record(z.string(), z.unknown()))]).optional(),
@@ -946,4 +1065,6 @@ export function parseBenchmarkData(raw: unknown): z.infer<typeof BenchmarkDataSc
 export function parseResearchAtlas(raw: unknown): z.infer<typeof ResearchAtlasSchema> { return ResearchAtlasSchema.parse(raw); }
 export function parseT2Scaling(raw: unknown): z.infer<typeof T2WeightsManifestSchema> { return T2WeightsManifestSchema.parse(raw); }
 export function parseT3Scaling(raw: unknown): z.infer<typeof T3ScalingManifestSchema> { return T3ScalingManifestSchema.parse(raw); }
+export function parseFixedTppLadder(raw: unknown): z.infer<typeof FixedTppLadderManifestSchema> { return FixedTppLadderManifestSchema.parse(raw); }
+export function parseUniversalScalingReference(raw: unknown): z.infer<typeof UniversalScalingReferenceSchema> { return UniversalScalingReferenceSchema.parse(raw); }
 export function parseArenaCards(raw: unknown): z.infer<typeof ArenaCardSchema>[] { return z.array(ArenaCardSchema).parse(raw); }

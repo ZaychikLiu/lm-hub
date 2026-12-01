@@ -6,6 +6,7 @@ without claiming pretraining benchmark scores.
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 import json
 import math
 from pathlib import Path
@@ -17,6 +18,11 @@ import torch.nn.functional as F
 
 from .eval import _device, _evaluation, _logits
 from .tokenizer import ByteTokenizer
+from ..scaling.universal import (
+    log_perplexity,
+    logit_accuracy,
+    transform_downstream_trajectory,
+)
 
 CORE_22_TASKS: tuple[dict[str, Any], ...] = (
     # Commonsense reasoning
@@ -48,6 +54,9 @@ CORE_22_TASKS: tuple[dict[str, Any], ...] = (
 )
 
 
+_CORE_22_BY_ID: dict[str, dict[str, Any]] = {task["id"]: task for task in CORE_22_TASKS}
+
+
 def center_core_score(raw_acc: float, random_baseline: float) -> float:
     """Normalize raw accuracy relative to the task's random-guess baseline."""
     if not math.isfinite(raw_acc) or not math.isfinite(random_baseline):
@@ -55,6 +64,29 @@ def center_core_score(raw_acc: float, random_baseline: float) -> float:
     if not 0.0 <= random_baseline < 1.0:
         raise ValueError("random_baseline must lie in [0.0, 1.0)")
     return float((raw_acc - random_baseline) / (1.0 - random_baseline))
+
+
+def compute_core_logit_trajectory(
+    task_id: str,
+    steps: Sequence[float],
+    accuracies: Sequence[float],
+) -> dict[str, Any]:
+    """Convert raw CORE-22 task accuracies along training steps into logit trajectories."""
+    if task_id not in _CORE_22_BY_ID:
+        raise ValueError(f"Unknown CORE-22 task_id {task_id!r}")
+    task = _CORE_22_BY_ID[task_id]
+    floor = float(task["random_baseline"])
+    traj = transform_downstream_trajectory(steps, accuracies, metric="acc", random_chance_floor=floor)
+    return {
+        "task_id": task_id,
+        "category": task["category"],
+        "metric": task["metric"],
+        "random_baseline": floor,
+        "steps": traj["steps"],
+        "accuracies": [float(a) for a in accuracies],
+        "logit_accuracies": traj["transformed"],
+        "losses": traj["losses"],
+    }
 
 
 def _valid_token_id(value: Any) -> int:

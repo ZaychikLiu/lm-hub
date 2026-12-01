@@ -5,7 +5,7 @@ description: 优化器、精度与训练目标的参考机制、接口设计与�
 
 优化器、精度和训练目标独立于架构。比较机制时应同时记录三者。公开接口位于 `lmhub/optim/optimizers.py`、`optim/precision.py`、`rl/algorithms.py` 和 `dlm/diffusion.py`。[比较优化器](https://zaychikliu.github.io/lm-hub/#ablations?suite=optimizer_comparison)。
 
-## 29 个优化器选项
+## 30 个优化器选项
 
 `build_optimizer(model, name, lr, weight_decay, group_mode)` 分发下列 `SUPPORTED_OPTIMIZERS`。这些名称指当前实现与混合组合，不表示已复现各论文的完整训练配方。
 
@@ -14,7 +14,7 @@ description: 优化器、精度与训练目标的参考机制、接口设计与�
 | 自适应与符号更新 | `adamw`, `cautious_adamw`, `ademamix`, `lion`, `schedule_free`, `adam_atan2` |
 | 极分解与矩阵更新 | `muon_hybrid`, `normuon_hybrid`, `cautious_muon`, `muon_clip`, `contra_soft_muon`, `transport_muon`, `muonr_hybrid`, `polar_adamw`, `polar_express_hybrid`, `newton_muon`, `anvil_hybrid`, `streaming_muon` |
 | 预条件、Kronecker 与低秩 | `soap_hybrid`, `dion_hybrid`, `mars_hybrid`, `sso_hybrid`, `galore_hybrid`, `psgd_kron`, `shampoo_hybrid` |
-| 约束与谱更新 | `hyperball_hybrid`, `scion_hybrid`, `echelon_hybrid`, `muonh` |
+| 约束与谱更新 | `hyperball_hybrid`, `scion_hybrid`, `echelon_hybrid`, `muonh`, `pion` |
 
 ```text
 Adam 方向: m̂_t / (sqrt(v̂_t) + ε)
@@ -140,3 +140,7 @@ L(z,y) = <q,z> + Hα(q) − z_y
 ```
 
 熵项符号影响目标与梯度。该目标需要配套的概率映射。应比较校准和下游质量，另行用相同方法计算验证集 NLL；不同评分规则的原始损失不能直接比较。
+
+## Pion（保谱正交等价优化器）
+
+`pion`（[arXiv:2605.12492](https://arxiv.org/abs/2605.12492)）对符合条件的 2D `matrix_muon` 权重构造左右反对称生成元（`m_out`、`m_in`），通过矩阵指数（`retraction="exp"`）或 Cayley 回缩（`retraction="cayley"`）执行正交等价更新，在训练全程保持权重矩阵的全部奇异值不变（强制 `weight_decay = 0.0`）。受保护的非矩阵角色（`embedding`、`lm_head`、`router`、`norm_1d`、`gate_1d`、`memory_no_wd`）仍由 AdamW 更新。

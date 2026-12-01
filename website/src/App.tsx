@@ -276,11 +276,11 @@ export const App: React.FC = () => {
   useEffect(() => {
     const presetCount = atlas?.preset_count ?? 258;
     const optCount = atlas?.landscape?.optimizer_count ?? COMPOSER_OPTIMIZERS.length;
-    const labCount = benchmark?.conjectures?.lab_count ?? 42;
+    const labCount = benchmark?.conjectures?.lab_count ?? 45;
     document.documentElement.setAttribute('lang', lang === 'zh' ? 'zh-CN' : 'en');
     document.title = lang === 'zh'
-      ? `LM Hub 观测台 V0.6 · ${presetCount} 种架构、${optCount} 种优化器、${labCount} 项实验`
-      : `LM Hub Observatory V0.6 · ${presetCount} Architectures, ${optCount} Optimizers, ${labCount} Labs`;
+      ? `LM Hub 观测台 V0.7 · ${presetCount} 种架构、${optCount} 种优化器、${labCount} 项实验`
+      : `LM Hub Observatory V0.7 · ${presetCount} Architectures, ${optCount} Optimizers, ${labCount} Labs`;
     window.localStorage.setItem('lmhub_lang', lang);
   }, [lang, atlas, benchmark]);
 
@@ -352,7 +352,7 @@ export const App: React.FC = () => {
     ? (benchmark.ablations?.suite_count ?? (Array.isArray(benchmark.ablations?.suites)
       ? benchmark.ablations.suites.length
       : Object.keys(benchmark.ablations?.suites ?? {}).length))
-    : 14;
+    : 20;
   const hwCount = benchmark
     ? (benchmark.hardware_count ?? benchmark.systems.hardware?.length ?? benchmark.hardware?.length ?? atlas?.landscape?.hardware_count ?? atlas?.hardware_count ?? HARDWARE.length)
     : HARDWARE.length;
@@ -712,6 +712,8 @@ export const App: React.FC = () => {
                     systems={benchmark.systems}
                     t2={t2Manifest}
                     t3={t3}
+                    universalRef={benchmark.universal_scaling_reference}
+                    fixedTpp={benchmark.fixed_tpp_ladder}
                     kernelCapabilities={kernelCapabilities}
                     presets={atlas?.presets ?? []}
                     atlasLoaded={Boolean(atlas)}

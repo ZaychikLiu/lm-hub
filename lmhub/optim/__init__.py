@@ -52,7 +52,7 @@ from .optimizers import (Anvil, StreamingMuon, msign, ANVIL_MAPS,
                          stiefel_tangent_projection_analytic, stiefel_retract,
                          PSGDKron, Shampoo, NewtonMuon, polar_express_msign,
                          SUPPORTED_OPTIMIZERS, MuonClip, CautiousMuon, AdEMAMix,
-                         MuonH)
+                         MuonH, Pion)
 from .precision import (quantize_kv_cache, measure_kv_quant_distortion,
                         quantize_int_group, simulate_ptq_linear,
                         eval_quantized_model, precision_sim_context)
@@ -62,7 +62,7 @@ __all__ += ["Anvil", "StreamingMuon", "msign", "ANVIL_MAPS",
             "stiefel_tangent_projection_analytic", "stiefel_retract",
             "PSGDKron", "Shampoo", "NewtonMuon", "polar_express_msign",
             "SUPPORTED_OPTIMIZERS", "MuonClip", "CautiousMuon", "AdEMAMix",
-            "MuonH",
+            "MuonH", "Pion",
             "quantize_kv_cache", "measure_kv_quant_distortion",
             "quantize_int_group", "simulate_ptq_linear",
             "eval_quantized_model", "precision_sim_context",

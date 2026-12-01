@@ -7,9 +7,11 @@ import {
   ConfigSummarySchema,
   parseArenaCards,
   parseBenchmarkData,
+  parseFixedTppLadder,
   parseResearchAtlas,
   parseT2Scaling,
   parseT3Scaling,
+  parseUniversalScalingReference,
 } from '../src/lib/schemas.ts';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
@@ -82,14 +84,15 @@ test('nested measured fields reject non-finite values', () => {
 });
 
 
-test('catalog matches v0.5/v0.6 exported architectures, optimizers, and labs', () => {
+test('catalog matches v0.5/v0.6/v0.7 exported architectures, optimizers, and labs', () => {
   const atlas = parseResearchAtlas(readJson('research_atlas.json'));
   const benchmark = parseBenchmarkData(readJson('benchmark_data.json'));
+  const isV07Export = atlas.landscape.optimizer_count >= 30;
   const isV06Export = atlas.preset_count >= 258;
   assert.ok(atlas.preset_count === 244 || atlas.preset_count === 258, `unexpected preset_count ${atlas.preset_count}`);
-  assert.equal(atlas.landscape.optimizer_count, isV06Export ? 29 : 28);
+  assert.equal(atlas.landscape.optimizer_count, isV07Export ? 30 : isV06Export ? 29 : 28);
   assert.equal(atlas.landscape.conjecture_lab_count, benchmark.conjectures.lab_count);
-  assert.ok(benchmark.conjectures.lab_count >= 42);
+  assert.ok(benchmark.conjectures.lab_count >= (isV07Export ? 45 : 42));
   for (const name of ['k3', 'nanogpt_speedrun', 'situ_glu_gqa', 'mudd_gqa', 'half_trunc_rope_gqa', 'isru_softcap_gqa', 'tsallis_fy_gqa', 'paired_head_gqa', 'stable_gdn2_dclamp', 'stable_gdn2_jproj', 'moe_no_renorm']) {
     const preset = atlas.presets.find((p) => p.name === name);
     assert.ok(preset, name);
@@ -215,9 +218,73 @@ test('new config fields and optional v0.5 payloads are validated rather than sil
   assert.throws(() => parseBenchmarkData(badT0v2));
 });
 
-test('frontend 29 optimizer choices and exported catalog agree with backend registrations', async () => {
+test('v0.7 fixed_tpp_ladder and universal_scaling_reference schemas enforce open status and finite values', () => {
+  const ladderPath = path.resolve(ROOT, '../configs/scaling/fixed_tpp_ladder.json');
+  const rawLadder = JSON.parse(fs.readFileSync(ladderPath, 'utf8'));
+  const ladder = parseFixedTppLadder(rawLadder);
+  assert.equal(ladder.schema, 'lmhub-fixed-tpp-ladder-v1');
+  assert.equal(ladder.status, 'open');
+  assert.equal(ladder.cells.length, 80);
+  assert.ok(ladder.cells.every((c) => c.status === 'open' && c.val_loss === null && c.core_score === null));
+
+  const badStatus = structuredClone(rawLadder);
+  badStatus.cells[0].status = 'fabricated';
+  assert.throws(() => parseFixedTppLadder(badStatus));
+
+  const badMetric = structuredClone(rawLadder);
+  badMetric.cells[0].val_loss = Infinity;
+  assert.throws(() => parseFixedTppLadder(badMetric));
+
+  const rawUniversal = {
+    schema: 'lmhub-universal-scaling-reference-v1',
+    synthetic_reference: true,
+    t0_micro_extrapolation_prohibited: true,
+    schedules: {
+      cosine: {
+        synthetic_reference: true,
+        schedule: 'cosine',
+        L_star: 1.7596,
+        alpha: 15.4643,
+        beta: 0.08117,
+        T_offset: 30.672,
+        L_offset: 1.7598,
+        collapse_r2: 0.999982,
+        collapse_rmse: 0.001538,
+        parametric_phi: { A: 1.0, Q: 0.5, R: 0.2, S0: 0.05, fitted_phi: [2.345, 1.2137, 1.0] },
+        early_stop_20pct: { prefix_fraction: 0.2, true_terminal_loss: 2.16, predicted_terminal_loss: 2.1605, anchored_terminal_loss: 2.1578, anomaly_detected: false },
+        scale_regime_guard: { extrapolation_valid: true, warnings: [] },
+      },
+      constant_contrast: {
+        synthetic_reference: true,
+        schedule: 'constant',
+        collapse_r2: 0.999983,
+        collapse_rmse: 0.001714,
+        scale_regime_guard: { extrapolation_valid: false, warnings: ['Constant LR lacks decay phase'] },
+      },
+    },
+    horizon_scaling_rules: {
+      sqrt_t: { lr: 5e-4, weight_decay: 0.05, cumulative_decay_exposure_ratio: 1.0 },
+    },
+  };
+  const parsedUniversal = parseUniversalScalingReference(rawUniversal);
+  assert.equal(parsedUniversal.schedules?.cosine.collapse_r2, 0.999982);
+  assert.equal(parsedUniversal.schedules?.constant_contrast.scale_regime_guard?.extrapolation_valid, false);
+
+  const badUniversal = structuredClone(rawUniversal);
+  badUniversal.schedules.cosine.T_offset = NaN;
+  assert.throws(() => parseUniversalScalingReference(badUniversal));
+
+  const rawBench = readJson('benchmark_data.json');
+  rawBench.fixed_tpp_ladder = rawLadder;
+  rawBench.universal_scaling_reference = rawUniversal;
+  const parsedBench = parseBenchmarkData(rawBench);
+  assert.equal(parsedBench.fixed_tpp_ladder?.cells.length, 80);
+  assert.equal(parsedBench.universal_scaling_reference?.schedules?.cosine.schedule, 'cosine');
+});
+
+test('frontend 30 optimizer choices and exported catalog agree with backend registrations', async () => {
   const { COMPOSER_OPTIMIZERS } = await import('../src/lib/composerConfig.ts');
-  assert.equal(COMPOSER_OPTIMIZERS.length, 29);
+  assert.equal(COMPOSER_OPTIMIZERS.length, 30);
   const result = spawnSync('python3', ['-B', '-c', `
 import ast, json
 from lmhub.models.registry import PRESETS
@@ -235,7 +302,7 @@ print(json.dumps({'optimizers': optimizers, 'default_presets': presets, 'labs': 
   assert.deepEqual([...COMPOSER_OPTIMIZERS], backend.optimizers);
   assert.ok(backend.presets.length >= 258, `expected >= 258 backend presets, got ${backend.presets.length}`);
   assert.ok(backend.default_presets.length >= 65, `expected >= 65 default presets, got ${backend.default_presets.length}`);
-  assert.ok(backend.labs >= 42, `expected >= 42 conjecture labs, got ${backend.labs}`);
+  assert.ok(backend.labs >= 45, `expected >= 45 conjecture labs, got ${backend.labs}`);
   const atlasJson = readJson('research_atlas.json');
   if (atlasJson.preset_count === backend.presets.length) {
     assert.deepEqual(atlasJson.presets.map((p) => p.name).sort(), backend.presets.sort());

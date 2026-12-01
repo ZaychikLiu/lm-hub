@@ -5,6 +5,7 @@ while independently developed experiment implementations are being installed.
 """
 import json
 import math
+from pathlib import Path
 
 import pytest
 
@@ -57,7 +58,7 @@ def test_canonical_isoflop_shootout_admission_and_required_measurements():
     _assert_portable_finite(result)
 
 
-def test_all_sixteen_ablation_suites_have_distinct_arms_and_declared_anchors():
+def test_all_twenty_ablation_suites_have_distinct_arms_and_declared_anchors():
     from lmhub.experiments.ablations import ABLATION_SUITES
 
     expected = {
@@ -68,6 +69,8 @@ def test_all_sixteen_ablation_suites_have_distinct_arms_and_declared_anchors():
         'loop_moe_2x2_factorial', 'looped_moe_design_space',
         'residual_highways_x_looped_moe', 'cross_axis_hybrid_and_memory_loop_moe',
         'moe_residual_240tpp', 'canon_shortconv_ablation',
+        'pe_longctx_ablation', 'norm_ffn_ablation',
+        'precision_kv_quant_ablation', 'optimizer_pion_horizon_ablation',
     }
     assert set(ABLATION_SUITES) == expected
     for spec in ABLATION_SUITES.values():
@@ -129,7 +132,7 @@ def test_fast_ablation_admission_and_independently_recomputed_deltas(name):
     assert anchor['rel_flops_err'] == 0
     if name == 'optimizer_comparison':
         from lmhub.optim.optimizers import SUPPORTED_OPTIMIZERS
-        assert len(rows) == 29
+        assert len(rows) == 30
         assert {row['factor_settings']['optimizer'] for row in rows.values()} == set(SUPPORTED_OPTIMIZERS)
         assert all(row['calibration']['evaluations'] > 0
                    for arm, row in rows.items() if arm != report['anchor_arm'])
@@ -171,14 +174,17 @@ EXPECTED_CONJECTURE_LABS = (
     'precond_gdn_atk_eigenstability', 'momentum_deltanet_and_gka_parity',
     'stickbreaking_parallax_and_cla_kv', 'polar_express_vs_ns_and_psgd_shampoo',
     'doc_packing_and_kv_quant_fidelity', 'completep_and_posttrain_invariants',
+    'universal_scaling_collapse_and_extrapolation',
+    'pion_isospectral_preservation_and_descent',
+    'per_role_frobenius_norm_and_router_drift',
 )
 
 
-def test_all_forty_two_conjecture_labs_registered_and_aggregated(monkeypatch):
+def test_all_forty_five_conjecture_labs_registered_and_aggregated(monkeypatch):
     import lmhub.experiments.conjectures as conjectures
 
     expected = set(EXPECTED_CONJECTURE_LABS)
-    assert len(expected) == 42
+    assert len(expected) == 45
     assert set(conjectures.CONJECTURE_LABS) == expected
     monkeypatch.setattr(conjectures, 'run_conjecture', lambda lab_id, *, fast=False, seed=42: {
         'id': lab_id,
@@ -190,8 +196,8 @@ def test_all_forty_two_conjecture_labs_registered_and_aggregated(monkeypatch):
         'source_provenance': 'p',
     })
     report = conjectures.run_all_conjectures(fast=True)
-    assert report['lab_count'] == 42
-    assert len(report['labs']) == 42
+    assert report['lab_count'] == 45
+    assert len(report['labs']) == 45
     assert {lab['id'] for lab in report['labs']} == expected
     _assert_portable_finite(report)
 
@@ -337,21 +343,24 @@ def test_observatory_export_wiring_atlas_counts_and_strict_json(monkeypatch, tmp
     monkeypatch.setattr(ablations, 'run_all_ablation_suites', lambda *, fast, **kwargs: {
         'suites': {name: {'suite': name} for name in ablations.ABLATION_SUITES}})
     monkeypatch.setattr(conjectures, 'run_all_conjectures', lambda *, fast, **kwargs: {
-        'labs': [{'id': name} for name in conjectures.CONJECTURE_LABS], 'lab_count': 42})
+        'labs': [{'id': name} for name in conjectures.CONJECTURE_LABS], 'lab_count': 45})
     vertical = {name: {'completed': True} for name in ('dlm_multiepoch', 'rlvr_compare', 'gym_demo')}
     monkeypatch.setattr(module, 'run_vertical_tracks', lambda *, fast: vertical)
     paths = module.export_observatory_data(tmp_path, fast=True)
     assert [path.name for path in paths] == ['benchmark_data.json', 'research_atlas.json']
     exported, atlas = [json.loads(path.read_text()) for path in paths]
-    assert set(exported) == {*sections, 'ablations', 'conjectures', 'vertical_tracks'}
+    expected_keys = {*sections, 'ablations', 'conjectures', 'vertical_tracks', 'universal_scaling_reference'}
+    if (Path(__file__).resolve().parents[1] / 'configs' / 'scaling' / 'fixed_tpp_ladder.json').is_file():
+        expected_keys.add('fixed_tpp_ladder')
+    assert set(exported) == expected_keys
     for name in sections:
         expected_sec = ({**benchmark[name], "tier": "T0", "tier_label": "T0 Micro-CPU Reference"}
                         if name in ("isoflop", "scaling", "mup") else benchmark[name])
         assert exported[name] == expected_sec
     assert set(exported['ablations']['suites']) == set(ablations.ABLATION_SUITES)
-    assert len(exported['ablations']['suites']) == 16
+    assert len(exported['ablations']['suites']) == 20
     assert {lab['id'] for lab in exported['conjectures']['labs']} == set(conjectures.CONJECTURE_LABS)
-    assert exported['conjectures']['lab_count'] == len(exported['conjectures']['labs']) == 42
+    assert exported['conjectures']['lab_count'] == len(exported['conjectures']['labs']) == 45
     assert exported['vertical_tracks'] == vertical
     assert atlas['preset_count'] == len(atlas['presets']) == len(audited) == 258
     assert atlas['plugin_count'] == len(atlas['plugins']) == 16

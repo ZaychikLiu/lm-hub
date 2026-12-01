@@ -722,6 +722,120 @@ export interface VerticalTracks {
   kernel_capabilities?: KernelCapabilities;
 }
 
+export interface FixedTppScaleRung {
+  label: string;
+  active_params: number;
+  depth: number;
+  width: number;
+  n_heads: number;
+}
+
+export interface FixedTppTrack {
+  tpp_active: number;
+  protocol: string;
+  lr_schedule: string;
+  horizon_rule: string;
+}
+
+export interface FixedTppCell {
+  id: string;
+  track: string;
+  protocol: string;
+  tpp_active: number;
+  scale_label: string;
+  active_params_target: number;
+  tokens: number;
+  depth: number;
+  width: number;
+  n_heads: number;
+  head_dim: number;
+  aspect_ratio: number;
+  seq_len: number;
+  family: string;
+  preset: string;
+  optimizer: string;
+  lr_schedule: string;
+  horizon_rule: string;
+  status: 'open' | 'submitted' | 'verified';
+  val_loss: number | null;
+  core_score: number | null;
+}
+
+export interface FixedTppLadderManifest {
+  schema: string;
+  status: string;
+  aspect_ratio: number;
+  head_dim: number;
+  horizon_rule: string;
+  note?: string;
+  scale_rungs: FixedTppScaleRung[];
+  tracks: Record<string, FixedTppTrack>;
+  families: string[];
+  cells: FixedTppCell[];
+}
+
+export interface UniversalScheduleFit {
+  synthetic_reference?: boolean;
+  schedule: string;
+  fit_scales_params?: number[];
+  held_out_params?: number;
+  L_star?: number;
+  alpha?: number;
+  beta?: number;
+  T_offset?: number;
+  L_offset?: number;
+  collapse_r2: number;
+  collapse_rmse: number;
+  fit_r2?: number;
+  fit_rmse?: number;
+  grid_x?: number[];
+  mean_phi?: number[];
+  normalized_curves?: number[][];
+  early_stop_prefix_frac?: number;
+  early_stop_terminal_loss?: number | null;
+  predicted_terminal_loss?: number | null;
+  early_stop_20pct?: {
+    prefix_fraction?: number;
+    true_terminal_loss?: number;
+    predicted_terminal_loss?: number;
+    anchored_terminal_loss?: number;
+    terminal_rel_error?: number;
+    unanchored_rel_error?: number;
+    anomaly_detected?: boolean;
+  };
+  parametric_phi?: {
+    A: number;
+    Q: number;
+    R: number;
+    S0: number;
+    rmse?: number;
+    r2?: number;
+    fitted_phi?: number[];
+  } | null;
+  scale_regime_guard?: {
+    min_params_threshold?: number;
+    min_tpp_threshold?: number;
+    observed_min_params?: number | null;
+    observed_min_tpp?: number | null;
+    schedule?: string;
+    extrapolation_valid: boolean;
+    warnings: string[];
+  };
+}
+
+export interface UniversalScalingReference {
+  schema?: string;
+  tier?: string;
+  synthetic_reference?: boolean;
+  t0_micro_extrapolation_prohibited?: boolean;
+  note?: string;
+  default_schedule?: string;
+  schedules?: Record<string, UniversalScheduleFit>;
+  fit?: UniversalScheduleFit;
+  horizon_scaling_rules?: Record<string, Record<string, unknown>>;
+  horizon_examples?: Record<string, Record<string, unknown>>;
+}
+
 export interface BenchmarkData {
   schema?: string;
   fast?: boolean;
@@ -731,6 +845,8 @@ export interface BenchmarkData {
   hardware?: Array<Record<string, unknown>>;
   hardware_count?: number;
   t2_50b?: T2WeightsManifest;
+  fixed_tpp_ladder?: FixedTppLadderManifest;
+  universal_scaling_reference?: UniversalScalingReference;
   kernel_capabilities?: KernelCapabilities;
   axes?: Record<string, unknown>;
   tiers?: Record<string, unknown> | Array<Record<string, unknown>>;

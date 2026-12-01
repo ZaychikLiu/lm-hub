@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import type { KernelCapabilities, Lang, MuPData, PresetRecord, ScalingModel, SystemsData, T2WeightsManifest, T3ScalingManifest } from '../lib/types';
+import type { FixedTppLadderManifest, KernelCapabilities, Lang, MuPData, PresetRecord, ScalingModel, SystemsData, T2WeightsManifest, T3ScalingManifest, UniversalScalingReference } from '../lib/types';
 import { t } from '../lib/i18n';
 import { T3ScalingPanel } from './T3ScalingPanel';
+import { UniversalScalingPanel } from './UniversalScalingPanel';
 import { IsoWidthMupPanel } from './IsoWidthMupPanel';
 import { SystemsRooflinePanel } from './SystemsRooflinePanel';
 import { FiveAxisComposer } from './FiveAxisComposer';
@@ -13,6 +14,8 @@ interface ScalingSystemsViewProps {
   systems: SystemsData;
   t2?: T2WeightsManifest;
   t3: T3ScalingManifest;
+  universalRef?: UniversalScalingReference;
+  fixedTpp?: FixedTppLadderManifest;
   kernelCapabilities?: KernelCapabilities;
   presets: PresetRecord[];
   atlasLoaded?: boolean;
@@ -58,6 +61,8 @@ export const ScalingSystemsView: React.FC<ScalingSystemsViewProps> = ({
   systems,
   t2,
   t3,
+  universalRef,
+  fixedTpp,
   kernelCapabilities,
   presets,
   atlasLoaded = true,
@@ -185,6 +190,12 @@ export const ScalingSystemsView: React.FC<ScalingSystemsViewProps> = ({
           </div>
 
           <T3ScalingPanel t3={t3} lang={lang} onNavigateContribute={onNavigateContribute} />
+          <UniversalScalingPanel
+            universalRef={universalRef}
+            fixedTpp={fixedTpp}
+            lang={lang}
+            onNavigateContribute={onNavigateContribute}
+          />
           <IsoWidthMupPanel scaling={scaling} scalingScope={scalingScope} mup={mup} lang={lang} />
         </div>
       )}

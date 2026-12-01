@@ -28,3 +28,11 @@ description: 解析硬件规格、注意力 KV 与递归状态账本、投机解
 python3 -m lmhub roofline --hw b200_sxm --arch mla --seq-len 32768 --params-total 70 --params-active 70
 python3 -m lmhub parallelism --n-gpus 64 --params-total 671 --params-active 37 --ep 8 --cp 2 --cp-mode ring
 ```
+
+## 本地微吞吐基准工具（`lmhub/systems/throughput.py`）
+
+`benchmark_model_throughput(...)`（`lmhub-throughput-v1`）在当前宿主机上测量合成序列的 prefill、forward+backward 与可选 `forward_step` 步进解码吞吐（tok/s），同时结合 `FakeTensorMode` 审计算力报告 `achieved_gflops_s` 与峰值内存 `peak_memory_bytes`。所有输出均附带作用域声明，明确其仅反映本地宿主机微基准，不代表分布式集群 GPU/TPU 真实挂钟吞吐。
+
+```bash
+python3 -m lmhub throughput --preset dense_gqa --batch-size 2 --seq-len 32 --steps 3
+```

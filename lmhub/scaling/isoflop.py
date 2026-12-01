@@ -218,12 +218,20 @@ def fit_coupled_nd_law(points: list[dict], fixed_E: float | None = None) -> dict
     return _fit(points, fixed_E, True)
 
 
-def verify_scaling_ladder(rungs: list[dict]) -> dict[str, Any]:
-    """Check >=3 rungs, >=2x compute spacing, and strictly decreasing loss.
+def verify_scaling_ladder(
+    rungs: list[dict],
+    *,
+    max_collapse_rmse: float = 0.08,
+) -> dict[str, Any]:
+    """Check >=3 rungs, >=2x compute spacing, strictly decreasing loss, and optional collapse.
 
     Rungs accept C/compute/flops, or N and D to derive C=6ND. Sorting is by
     compute; spacing is compute spacing, not a claim about individual N or D.
+    When at least 2 rungs provide trajectory ``losses``, also runs
+    ``fit_universal_collapse`` and checks ``trajectory_collapse_ok``.
     """
+    if isinstance(max_collapse_rmse, bool) or not math.isfinite(max_collapse_rmse) or max_collapse_rmse <= 0:
+        raise ValueError("max_collapse_rmse must be finite and positive")
     rows = []
     for rung in rungs:
         if any(k in rung for k in ('C', 'compute', 'flops')):
@@ -237,7 +245,12 @@ def verify_scaling_ladder(rungs: list[dict]) -> dict[str, Any]:
             if not (math.isfinite(n) and math.isfinite(d) and n > 0 and d > 0):
                 raise ValueError('Rung N and D must be finite and positive')
             c = 6 * n * d
-        loss = _value(rung, ('loss', 'L', 'l'))
+        if any(k in rung for k in ('loss', 'L', 'l')):
+            loss = _value(rung, ('loss', 'L', 'l'))
+        elif "losses" in rung and rung["losses"]:
+            loss = float(rung["losses"][-1])
+        else:
+            loss = _value(rung, ('loss', 'L', 'l'))
         if not (math.isfinite(c) and c > 0 and math.isfinite(loss) and loss > 0):
             raise ValueError('Rung compute and loss must be finite and positive')
         rows.append({'compute': c, 'loss': loss})
@@ -247,10 +260,31 @@ def verify_scaling_ladder(rungs: list[dict]) -> dict[str, Any]:
     checks = {'at_least_three_rungs': len(rows) >= 3,
               'at_least_2x_spacing': all(r >= 2 - 1e-12 for r in ratios),
               'monotonic_gain': all(g > 0 for g in gains)}
+
+    trajectory_rungs = [r for r in rungs if "losses" in r and r["losses"] is not None]
+    collapse: dict[str, Any] | None = None
+    if len(trajectory_rungs) >= 2:
+        from .universal import fit_universal_collapse
+        schedules = {r.get("schedule") for r in trajectory_rungs if r.get("schedule") is not None}
+        collapse_kw: dict[str, Any] = {}
+        if len(schedules) == 1:
+            collapse_kw["schedule"] = next(iter(schedules))
+        collapse = fit_universal_collapse(trajectory_rungs, **collapse_kw)
+        checks["trajectory_collapse_ok"] = bool(collapse["collapse_rmse"] <= max_collapse_rmse)
+
     warnings = [name for name, valid in checks.items() if not valid]
-    return {'valid': all(checks.values()), 'passed': all(checks.values()),
-            'checks': checks, 'warnings': warnings, 'rungs': rows,
-            'spacing_ratios': ratios, 'loss_gains': gains}
+    out: dict[str, Any] = {
+        'valid': all(checks.values()),
+        'passed': all(checks.values()),
+        'checks': checks,
+        'warnings': warnings,
+        'rungs': rows,
+        'spacing_ratios': ratios,
+        'loss_gains': gains,
+    }
+    if collapse is not None:
+        out["universal_collapse"] = collapse
+    return out
 
 
 def effective_repeated_tokens(D: float, U_D: float, R_D_star: float = 15.0) -> float:

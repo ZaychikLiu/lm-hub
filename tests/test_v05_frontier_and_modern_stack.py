@@ -86,7 +86,7 @@ def test_v05_preset_catalog_counts_tiers_and_mla_absorb():
 def test_v05_new_conjecture_labs_verified_fast(lab_id):
     from lmhub.experiments.conjectures import CONJECTURE_LABS, run_conjecture
 
-    assert len(CONJECTURE_LABS) == 42
+    assert len(CONJECTURE_LABS) == 45
     assert lab_id in CONJECTURE_LABS
     out = run_conjecture(lab_id, fast=True, seed=42)
     assert out['id'] == lab_id
@@ -109,10 +109,11 @@ def test_v05_new_optimizers_steps_and_bool_validation():
         polar_express_msign,
     )
 
-    assert len(SUPPORTED_OPTIMIZERS) == 29
+    assert len(SUPPORTED_OPTIMIZERS) == 30
     new_opts = ('psgd_kron', 'shampoo_hybrid', 'polar_express_hybrid', 'newton_muon')
     assert set(new_opts) <= set(SUPPORTED_OPTIMIZERS)
     assert 'muonh' in SUPPORTED_OPTIMIZERS
+    assert 'pion' in SUPPORTED_OPTIMIZERS
 
     p = torch.nn.Parameter(torch.randn(4, 4))
     with pytest.raises(ValueError):

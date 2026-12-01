@@ -3,6 +3,10 @@ title: 路线图
 description: 从 T0 架构与数值验证台走向开放 T3 10²⁰ FLOPs 扩展与 GPU/Triton 后端的里程碑。
 ---
 
+- **已完成（`v0.7`）**：
+  - 新增保谱正交等价优化器 `Pion`（`pion`，共 `30` 种注册优化器）、分角色 Frobenius 权重范数遥测（`weight_frobenius_by_role`、`detect_role_norm_anomalies`）及本地合成微吞吐基准工具（`lmhub throughput`）；
+  - 新增通用缩放律轨迹坍缩 $\Phi(x)$ 与 20% 早期截断预测（`lmhub/scaling/universal.py`、`lmhub universal-fit`）、定理 1 `sqrt_t` / `completep` 时程 LR/WD 缩放（`lmhub/scaling/batch_lr.py`）以及 80 单元开放 `Fixed-TPP` 外推阶梯（`configs/scaling/fixed_tpp_ladder.json`，全部 `open`，绝不从 T0 微基准外推）；
+  - 将受控消融矩阵扩展至 `20` 组（新增 `pe_longctx_ablation`、`norm_ffn_ablation`、`precision_kv_quant_ablation`、`optimizer_pion_horizon_ablation`）、确定性验证实验室扩展至 `45` 项，并在观测台接入 `UniversalScalingPanel`。
 - **已完成（`v0.6`）**：
   - 258 规范预设（含 110 个 `T0-v2` 默认 IsoFLOP 候选与 `flagship`/`reference`/`study`/`archive` 分层）+ 16 个零改动插件（新增 `hydra`、`canon_depth_lab`、`ngram_canon_attnres`、`sconv_out`、`sconv_dynamic_out`、`mla_qknorm`、`mla_nope_qknorm`、`ihc`）+ 29 种优化器（新增保持 Frobenius 范数的 `MuonH`，并涵盖 `psgd_kron`、`shampoo_hybrid`、`polar_express_hybrid`、`newton_muon`）+ 16 套硬件规格（含 `vera_rubin_nvl72`、`tpu_v7_ironwood`）；
   - 42 项确定性 CPU 验证实验与 16 组受控消融（新增 `moe_residual_240tpp`、`canon_shortconv_ablation`），配合 6 维 `MDS-6` 诊断（`lmhub-diag-v1`）、`FairnessLedger` 公平门禁（`lmhub-fairness-ledger-v1`）、`paired_clustered_bootstrap` 与噪声底限对照及 8 工具 MCP/HTTP 签名 Gym；

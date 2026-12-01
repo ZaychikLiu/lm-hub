@@ -1,6 +1,7 @@
 """Internal health diagnostics; unavailable observations are reported as None."""
 from __future__ import annotations
 from collections import deque
+from collections.abc import Mapping, Sequence
 import math
 import statistics
 from typing import Any
@@ -124,6 +125,14 @@ def _local_tensor(t: Tensor) -> Tensor:
     return t.to_local() if hasattr(t, "to_local") else t
 
 
+def _frobenius_norm(items: Sequence[tuple[str, Tensor]]) -> float:
+    sq = 0.0
+    for _, p in items:
+        pl = _local_tensor(p.detach()).float()
+        sq += float(pl.square().sum())
+    return math.sqrt(sq)
+
+
 class InternalHealthMonitor:
     """Snapshot before stepping, then collect gradients and post-step diagnostics.
 
@@ -132,13 +141,89 @@ class InternalHealthMonitor:
     """
     def __init__(self):
         self._weights: dict[str, Tensor] = {}
+        self._init_role_norms: dict[str, float] | None = None
+
+    def _role_param_map(self, model) -> dict[str, list[tuple[str, Tensor]]]:
+        from lmhub.optim.optimizers import _infer_roles_from_named_parameters
+
+        named = list(model.named_parameters())
+        id_to_name = {id(p): name for name, p in named}
+        raw_roles = (
+            model.parameter_groups_by_role()
+            if hasattr(model, "parameter_groups_by_role")
+            else _infer_roles_from_named_parameters(model)
+        )
+        role_map: dict[str, list[tuple[str, Tensor]]] = {}
+        for role, params in raw_roles.items():
+            seen_role: set[int] = set()
+            items: list[tuple[str, Tensor]] = []
+            for idx, p in enumerate(params):
+                pid = id(p)
+                if pid in seen_role:
+                    continue
+                seen_role.add(pid)
+                items.append((id_to_name.get(pid, f"{role}_{idx}"), p))
+            if items:
+                role_map[role] = items
+
+        qknorm_items: list[tuple[str, Tensor]] = []
+        moe_router_items: list[tuple[str, Tensor]] = []
+        total_items: list[tuple[str, Tensor]] = []
+        seen_total: set[int] = set()
+        for name, p in named:
+            pid = id(p)
+            if pid not in seen_total:
+                seen_total.add(pid)
+                total_items.append((name, p))
+                low = name.lower()
+                if "q_norm" in low or "k_norm" in low:
+                    qknorm_items.append((name, p))
+                if "router" in low or ".gate." in low:
+                    moe_router_items.append((name, p))
+        for items in role_map.values():
+            for name, p in items:
+                pid = id(p)
+                if pid not in seen_total:
+                    seen_total.add(pid)
+                    total_items.append((name, p))
+                    low = name.lower()
+                    if "q_norm" in low or "k_norm" in low:
+                        qknorm_items.append((name, p))
+                    if "router" in low or ".gate." in low:
+                        moe_router_items.append((name, p))
+        if qknorm_items:
+            role_map["q_norm_k_norm"] = qknorm_items
+        if moe_router_items:
+            role_map["moe_router"] = moe_router_items
+        if total_items:
+            role_map["total"] = total_items
+        return role_map
+
+    @torch.no_grad()
+    def record_initial_anchors(self, model) -> dict[str, float]:
+        """Compute and cache initial per-role Frobenius norms ||W_r(0)||_F."""
+        role_map = self._role_param_map(model)
+        anchors = {role: _frobenius_norm(items) for role, items in role_map.items()}
+        self._init_role_norms = anchors
+        return dict(anchors)
 
     @torch.no_grad()
     def snapshot_weights(self, model):
+        if self._init_role_norms is None:
+            self.record_initial_anchors(model)
         self._weights = {name: _local_tensor(p.detach()).clone() for name, p in model.named_parameters() if p.requires_grad}
 
     @torch.no_grad()
     def collect_step(self, model, outputs, step, compute_svd=False) -> dict[str, Any]:
+        if self._init_role_norms is None:
+            self.record_initial_anchors(model)
+        role_map = self._role_param_map(model)
+        current_by_role = {role: _frobenius_norm(items) for role, items in role_map.items()}
+        init_by_role = dict(self._init_role_norms or {})
+        delta_by_role = {
+            role: norm - init_by_role.get(role, norm)
+            for role, norm in current_by_role.items()
+        }
         observations = _observations(outputs)
         grad_sq, head_sq, delta_sq, weight_sq = 0.0, 0.0, 0.0, 0.0
         updated = False
@@ -176,6 +261,10 @@ class InternalHealthMonitor:
             "moe_tie_ratio": _reduce(observations, ("moe_tie_ratio", "tie_ratio")),
             "cross_loop_jaccard": _reduce(observations, ("cross_loop_jaccard",), "mean"),
             "routing_entropy_by_step": observations.get("routing_entropy_by_step", []),
+            "weight_frobenius_total": float(current_by_role.get("total", 0.0)),
+            "weight_frobenius_by_role": current_by_role,
+            "weight_frobenius_init_by_role": init_by_role,
+            "weight_frobenius_delta_by_role": delta_by_role,
             "effective_rank": None, "nll_p99": None, "alerts": [],
         }
         # Pre-normalization/residual observations expose outliers that a later
@@ -262,6 +351,78 @@ class InternalHealthMonitor:
         result["missing_metrics"] = [key for key, value in result.items() if value is None]
         self._weights.clear()
         return result
+
+
+def normalized_weight_norm_trajectories(history: Sequence[Mapping[str, Any]]) -> dict[str, list[float]]:
+    """Compute (M_r(t) - M_r(0)) / (M_r(T) - M_r(0)) for each role in telemetry history."""
+    if not history:
+        return {}
+    roles: list[str] = []
+    seen_roles: set[str] = set()
+    for entry in history:
+        by_role = entry.get("weight_frobenius_by_role")
+        if isinstance(by_role, Mapping):
+            for role in by_role:
+                if role not in seen_roles:
+                    seen_roles.add(role)
+                    roles.append(str(role))
+    trajectories: dict[str, list[float]] = {}
+    for role in roles:
+        series: list[float] = []
+        init_val: float | None = None
+        last_val: float | None = None
+        for entry in history:
+            init_map = entry.get("weight_frobenius_init_by_role")
+            if init_val is None and isinstance(init_map, Mapping) and role in init_map:
+                init_val = float(init_map[role])
+            by_role = entry.get("weight_frobenius_by_role")
+            if isinstance(by_role, Mapping) and role in by_role:
+                val = float(by_role[role])
+                last_val = val
+                series.append(val)
+            elif last_val is not None:
+                series.append(last_val)
+            elif init_val is not None:
+                series.append(init_val)
+        if not series:
+            continue
+        m0 = series[0] if init_val is None else init_val
+        mt = series[-1]
+        denom = mt - m0
+        if not math.isfinite(denom) or abs(denom) <= 1e-12:
+            trajectories[role] = [0.0] * len(series)
+        else:
+            trajectories[role] = [float((v - m0) / denom) for v in series]
+    return trajectories
+
+
+def detect_role_norm_anomalies(
+    history: Sequence[Mapping[str, Any]],
+    *,
+    threshold: float = 0.25,
+) -> dict[str, Any]:
+    """Compare each role's normalized norm trajectory against 'total' via RMS L2 deviation."""
+    if isinstance(threshold, bool) or not math.isfinite(threshold) or threshold < 0:
+        raise ValueError("threshold must be finite and nonnegative")
+    trajectories = normalized_weight_norm_trajectories(history)
+    ref = trajectories.get("total")
+    if not ref:
+        return {"deviations": {}, "anomalous_roles": [], "threshold": float(threshold)}
+    deviations: dict[str, float] = {}
+    anomalous_roles: list[str] = []
+    n_steps = len(ref)
+    for role, traj in trajectories.items():
+        if role == "total" or len(traj) != n_steps:
+            continue
+        rms = math.sqrt(sum((a - b) ** 2 for a, b in zip(traj, ref)) / n_steps)
+        deviations[role] = float(rms)
+        if rms > threshold:
+            anomalous_roles.append(role)
+    return {
+        "deviations": deviations,
+        "anomalous_roles": anomalous_roles,
+        "threshold": float(threshold),
+    }
 
 
 def accumulate_varlen_token_loss(losses_per_microbatch, valid_tokens_per_microbatch) -> Tensor:

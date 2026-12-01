@@ -192,6 +192,24 @@ def build_parser() -> argparse.ArgumentParser:
     megatron.add_argument("--global-batch-tokens", type=_positive, default=1_048_576)
     megatron.add_argument("--seq-len", type=_positive, default=None)
     megatron.add_argument("--fp32", action="store_true")
+    throughput_cmd = commands.add_parser(
+        "throughput",
+        help="Measure local-host synthetic micro-throughput (not cluster wallclock)",
+    )
+    throughput_cmd.add_argument("--preset", default="dense_gqa")
+    throughput_cmd.add_argument("--batch-size", type=_positive, default=2)
+    throughput_cmd.add_argument("--seq-len", type=_positive, default=None)
+    throughput_cmd.add_argument("--steps", type=_positive, default=3)
+    throughput_cmd.add_argument("--no-backward", action="store_true")
+    ufit = commands.add_parser(
+        "universal-fit",
+        help="Fit universal scaling law collapse and companion horizon LR/WD scaling",
+    )
+    ufit_src = ufit.add_mutually_exclusive_group(required=True)
+    ufit_src.add_argument("--input", type=Path)
+    ufit_src.add_argument("--demo", action="store_true")
+    ufit.add_argument("--schedule", default="cosine")
+    ufit.add_argument("--horizon-rule", choices=("wd_only", "sqrt_t", "completep"), default="wd_only")
     return parser
 
 
@@ -715,6 +733,76 @@ def main(argv: Sequence[str] | None = None) -> int:
                 seq_len=args.seq_len,
                 bf16=not args.fp32,
             )
+        elif args.command == "throughput":
+            from lmhub.systems.throughput import benchmark_model_throughput
+            get_preset(args.preset)
+            result = benchmark_model_throughput(
+                args.preset,
+                batch_size=args.batch_size,
+                seq_len=args.seq_len,
+                measure_steps=args.steps,
+                include_backward=not args.no_backward,
+            )
+        elif args.command == "universal-fit":
+            from lmhub.scaling.batch_lr import scale_lr_wd_for_batch_and_horizon
+            from lmhub.scaling.universal import (
+                fit_universal_scaling_law,
+                make_synthetic_scaling_family,
+                predict_early_stop_trajectory,
+            )
+
+            def _jsonable(value):
+                if isinstance(value, dict):
+                    return {str(k): _jsonable(v) for k, v in value.items()}
+                if isinstance(value, (list, tuple)):
+                    return [_jsonable(v) for v in value]
+                if hasattr(value, "tolist") and not isinstance(value, (str, bytes)):
+                    return _jsonable(value.tolist())
+                return value
+
+            payload = None
+            if args.demo:
+                runs = make_synthetic_scaling_family(schedule=args.schedule)
+            else:
+                raw = json.loads(args.input.read_text(encoding="utf-8"))
+                if isinstance(raw, list):
+                    runs = raw
+                elif isinstance(raw, dict) and "runs" in raw:
+                    payload = raw
+                    runs = raw["runs"]
+                else:
+                    raise ValueError("Input JSON must be a list of runs or a dict containing 'runs'")
+            fit_result = fit_universal_scaling_law(runs, schedule=args.schedule)
+            lr_wd_example = scale_lr_wd_for_batch_and_horizon(
+                1e-3,
+                0.1,
+                4096,
+                4096,
+                base_steps=1000,
+                target_steps=4000,
+                horizon_rule=args.horizon_rule,
+            )
+            result = _jsonable({
+                "schema": "lmhub-universal-fit-v1",
+                "demo": bool(args.demo),
+                "schedule": args.schedule,
+                "horizon_rule": args.horizon_rule,
+                "num_runs": len(runs),
+                "fit": fit_result,
+                "lr_wd_horizon_example": lr_wd_example,
+            })
+            if isinstance(payload, dict) and ("target_scale" in payload or "early_stop" in payload):
+                early_cfg = payload.get("early_stop") if isinstance(payload.get("early_stop"), dict) else {}
+                target_scale = early_cfg.get("target_scale", payload.get("target_scale"))
+                if target_scale is not None:
+                    kwargs = {}
+                    for key in ("observed_steps", "observed_losses", "total_steps"):
+                        val = early_cfg.get(key, payload.get(key))
+                        if val is not None:
+                            kwargs[key] = val
+                    result["early_stop_prediction"] = _jsonable(
+                        predict_early_stop_trajectory(fit_result, target_scale, **kwargs)
+                    )
         elif args.command == "export-site":
             from lmhub.experiments.export_data import export_observatory_data
             workers = args.workers if args.workers is not None else (1 if args.fast else min(12, os.cpu_count() or 1))

@@ -19,11 +19,11 @@ python3 -m lmhub plugins --audit
 ## 2. 确定性微基准、消融矩阵与验证实验室
 
 ```bash
-# 42 项确定性 CPU 验证实验
+# 45 项确定性 CPU 验证实验
 python3 -m lmhub conjectures --all --fast
 python3 -m lmhub conjectures --lab polar_express_vs_ns_and_psgd_shampoo
 
-# 16 组受控消融实验（新增 moe_residual_240tpp、canon_shortconv_ablation）
+# 20 组受控消融实验
 python3 -m lmhub ablate --suite residual_highways --fast
 
 # 完整 T0 / T0-v2 微基准（110 个 IsoFLOP 候选）
@@ -55,6 +55,8 @@ bash launch/watchdog.sh --preset dense_gqa --output runs/restartable
 python3 -m lmhub roofline --hw b200_sxm --arch mla --seq-len 32768
 python3 -m lmhub parallelism --n-gpus 64 --params-total 671 --params-active 37 --ep 8
 python3 -m lmhub mup-check --preset dense_gqa
+python3 -m lmhub universal-fit --demo --schedule cosine --horizon-rule sqrt_t
+python3 -m lmhub throughput --preset dense_gqa --batch-size 1 --seq-len 8 --steps 1 --no-backward
 python3 -m lmhub check-speedups --preset dense_gqa --mode exact
 python3 -m lmhub megatron-export --preset t3_moe_relu2 --tp 2 --ep 8
 python3 -m lmhub dlm-demo --fast

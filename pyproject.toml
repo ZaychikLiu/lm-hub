@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lmhub"
-version = "0.6.0"
+version = "0.7.0"
 description = "Full-stack modular LLM architecture, optimization, ablation, scaling, and ML systems benchmark observatory."
 readme = "README.md"
 license = { text = "MIT" }

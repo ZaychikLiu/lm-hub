@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
-import multiprocessing
+import getpass
 import json
 import math
+import multiprocessing
 from pathlib import Path
 import re
+import socket
 from typing import Any, get_args
 
 from lmhub.models.config import (
@@ -115,9 +117,21 @@ ENGINEERING_RULES = [
 def _sanitize(value: Any, identities: tuple[str, ...] | None = None) -> Any:
     """Remove local paths and host identity while retaining ordinary web URLs."""
     if identities is None:
-        from lmhub.protocol.audit import safe_host_identities
-
-        identities = safe_host_identities()
+        try:
+            user = getpass.getuser()
+        except (KeyError, OSError, ImportError):
+            user = ""
+        try:
+            hostname = socket.gethostname()
+        except OSError:
+            hostname = ""
+        identities = tuple(
+            sorted(
+                {x for x in (user, hostname, hostname.split(".")[0] if hostname else "") if x},
+                key=len,
+                reverse=True,
+            )
+        )
     if isinstance(value, dict):
         return {_sanitize(str(k), identities): _sanitize(v, identities) for k, v in value.items()
                 if str(k).lower() not in {"path", "local_path", "absolute_path", "hostname", "username",
@@ -233,7 +247,9 @@ def _compact_benchmark(value: Any, *, root: bool = True) -> Any:
     if isinstance(value, dict):
         compact = {}
         for key, item in value.items():
-            if key in {"health_curve", "uncalibrated_config", "effective_rank_by_parameter"} or (key == "protocol" and not root):
+            if key in {"health_curve", "uncalibrated_config", "effective_rank_by_parameter"} or (
+                key == "protocol" and not root and isinstance(item, dict)
+            ):
                 continue
             if key in {"learning_curve", "history"} and isinstance(item, list):
                 item = _thin_curve(item, max_points=12)
@@ -381,6 +397,111 @@ def run_vertical_tracks(*, fast: bool = False, seed: int = 42) -> dict[str, Any]
     })
 
 
+def _build_universal_scaling_reference() -> dict[str, Any]:
+    """Build deterministic synthetic Universal Scaling Law & horizon-scaling reference."""
+    from lmhub.scaling.batch_lr import scale_lr_wd_for_batch_and_horizon
+    from lmhub.scaling.universal import (
+        fit_universal_collapse,
+        fit_universal_scaling_law,
+        make_synthetic_scaling_family,
+        predict_early_stop_trajectory,
+    )
+
+    params_list = (20_000_000.0, 60_000_000.0, 180_000_000.0, 540_000_000.0)
+    schedule_summaries: dict[str, Any] = {}
+    for sched in ("cosine", "wsd_linear"):
+        runs = make_synthetic_scaling_family(
+            schedule=sched,
+            params_list=params_list,
+            tpp=20.0,
+            n_checkpoints=41,
+            seed=42,
+        )
+        law = fit_universal_scaling_law(runs[:-1], scale_key="compute", schedule=sched)
+        target = runs[-1]
+        steps = target["steps"]
+        losses = target["losses"]
+        total_steps = float(steps[-1])
+        prefix_pairs = [(s, l) for s, l in zip(steps, losses) if s <= 0.20 * total_steps]
+        obs_steps = [p[0] for p in prefix_pairs]
+        obs_losses = [p[1] for p in prefix_pairs]
+        forecast = predict_early_stop_trajectory(
+            law,
+            float(target["compute"]),
+            observed_steps=obs_steps,
+            observed_losses=obs_losses,
+            total_steps=total_steps,
+            anomaly_threshold=0.05,
+        )
+        true_terminal = float(losses[-1])
+        pred_terminal = float(forecast["anchored_terminal_loss"])
+        unanchored_terminal = float(forecast["predicted_terminal_loss"])
+        schedule_summaries[sched] = {
+            "synthetic_reference": True,
+            "schedule": sched,
+            "fit_scales_params": [r["params"] for r in runs[:-1]],
+            "held_out_params": target["params"],
+            "L_star": law["L_star"],
+            "alpha": law["alpha"],
+            "beta": law["beta"],
+            "T_offset": law["T_offset"],
+            "L_offset": law["L_offset"],
+            "collapse_r2": law["collapse_r2"],
+            "collapse_rmse": law["collapse_rmse"],
+            "fit_r2": law["fit_r2"],
+            "fit_rmse": law["fit_rmse"],
+            "parametric_phi": law["parametric_phi"],
+            "scale_regime_guard": law["scale_regime_guard"],
+            "early_stop_20pct": {
+                "prefix_fraction": forecast["prefix_fraction"],
+                "true_terminal_loss": true_terminal,
+                "predicted_terminal_loss": unanchored_terminal,
+                "anchored_terminal_loss": pred_terminal,
+                "terminal_rel_error": abs(pred_terminal - true_terminal) / max(abs(true_terminal), 1e-12),
+                "unanchored_rel_error": abs(unanchored_terminal - true_terminal) / max(abs(true_terminal), 1e-12),
+                "anomaly_detected": forecast["anomaly_detected"],
+            },
+        }
+
+    const_runs = make_synthetic_scaling_family(
+        schedule="constant",
+        params_list=params_list,
+        tpp=20.0,
+        n_checkpoints=21,
+        seed=42,
+    )
+    const_collapse = fit_universal_collapse(const_runs, schedule="constant", fit_parametric=False)
+    schedule_summaries["constant_contrast"] = {
+        "synthetic_reference": True,
+        "schedule": "constant",
+        "collapse_r2": const_collapse["collapse_r2"],
+        "collapse_rmse": const_collapse["collapse_rmse"],
+        "scale_regime_guard": const_collapse["scale_regime_guard"],
+    }
+
+    horizon_rules = {
+        rule: scale_lr_wd_for_batch_and_horizon(
+            1e-3,
+            0.1,
+            4096,
+            4096,
+            base_steps=1000,
+            target_steps=4000,
+            horizon_rule=rule,
+            optimizer="pion",
+        )
+        for rule in ("wd_only", "sqrt_t", "completep")
+    }
+    return {
+        "schema": "lmhub-universal-scaling-reference-v1",
+        "synthetic_reference": True,
+        "t0_micro_extrapolation_prohibited": True,
+        "schedules": schedule_summaries,
+        "horizon_scaling_rules": horizon_rules,
+        "note": "Deterministic synthetic Universal Scaling Law reference (arXiv:2611.35517); T0 micro-scale extrapolation is prohibited.",
+    }
+
+
 def export_observatory_data(output_dir: str | Path = "website/src/data", fast: bool = False,
                             workers: int = 1) -> tuple[Path, Path]:
     """Export benchmark, ablations, conjectures, vertical tracks and the research atlas."""
@@ -412,6 +533,11 @@ def export_observatory_data(output_dir: str | Path = "website/src/data", fast: b
     else:
         benchmark["vertical_tracks"] = run_vertical_tracks(fast=fast)
         atlas = _build_research_atlas(workers=workers)
+    repo_root = Path(__file__).resolve().parents[2]
+    ladder_path = repo_root / "configs/scaling/fixed_tpp_ladder.json"
+    if ladder_path.is_file():
+        benchmark["fixed_tpp_ladder"] = _sanitize(json.loads(ladder_path.read_text(encoding="utf-8")))
+    benchmark["universal_scaling_reference"] = _build_universal_scaling_reference()
     # Serialize everything before writing: malformed metadata must not truncate an export.
     documents = [json.dumps(_sanitize(data), ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
                  for data in (_compact_benchmark(benchmark), atlas)]
@@ -422,10 +548,10 @@ def export_observatory_data(output_dir: str | Path = "website/src/data", fast: b
     paths = (directory / "benchmark_data.json", directory / "research_atlas.json")
     for path, document in zip(paths, documents):
         path.write_text(document, encoding="utf-8")
-    repo_root = Path(__file__).resolve().parents[2]
     for src_rel, dst_name in (
         ("configs/scaling/t3.json", "t3_scaling.json"),
         ("configs/scaling/t2_50b.json", "t2_50b.json"),
+        ("configs/scaling/fixed_tpp_ladder.json", "fixed_tpp_ladder.json"),
     ):
         src_path = repo_root / src_rel
         if src_path.is_file():

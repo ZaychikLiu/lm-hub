@@ -5,7 +5,7 @@ description: Optimizers, Precision & Training Objectives reference mechanisms, i
 
 Optimizer, precision, and training objective are orthogonal to architecture. A mechanism comparison must record all three. The public interfaces live in `lmhub/optim/optimizers.py`, `optim/precision.py`, `rl/algorithms.py`, and `dlm/diffusion.py`. [Compare optimizers](https://zaychikliu.github.io/lm-hub/#ablations?suite=optimizer_comparison).
 
-## The 29 optimizer choices
+## The 30 optimizer choices
 
 `build_optimizer(model, name, lr, weight_decay, group_mode)` dispatches the following `SUPPORTED_OPTIMIZERS`. Names describe local implementations and hybrid compositions, not a claim that every original training recipe has been reproduced.
 
@@ -14,7 +14,7 @@ Optimizer, precision, and training objective are orthogonal to architecture. A m
 | Adaptive and sign | `adamw`, `cautious_adamw`, `ademamix`, `lion`, `schedule_free`, `adam_atan2` |
 | Polar and matrix | `muon_hybrid`, `normuon_hybrid`, `cautious_muon`, `muon_clip`, `contra_soft_muon`, `transport_muon`, `muonr_hybrid`, `polar_adamw`, `polar_express_hybrid`, `newton_muon`, `anvil_hybrid`, `streaming_muon` |
 | Preconditioned, Kronecker and low-rank | `soap_hybrid`, `dion_hybrid`, `mars_hybrid`, `sso_hybrid`, `galore_hybrid`, `psgd_kron`, `shampoo_hybrid` |
-| Constrained and spectral | `hyperball_hybrid`, `scion_hybrid`, `echelon_hybrid`, `muonh` |
+| Constrained and spectral | `hyperball_hybrid`, `scion_hybrid`, `echelon_hybrid`, `muonh`, `pion` |
 
 ```text
 Adam direction: m̂_t / (sqrt(v̂_t) + ε)
@@ -140,3 +140,7 @@ L(z,y) = <q,z> + Hα(q) − z_y
 ```
 
 The entropy sign matters. This is a matched probability-link objective, not softmax cross-entropy with a renamed scalar. Compare calibration and downstream quality, and evaluate common held-out NLL separately; raw losses across scoring rules are not comparable.
+
+## Pion (spectrum-preserving orthogonal-equivalence)
+
+`pion` ([arXiv:2605.12492](https://arxiv.org/abs/2605.12492)) updates eligible 2D `matrix_muon` weights via left and right skew-symmetric generators (`m_out`, `m_in`) using either matrix exponential (`retraction="exp"`) or Cayley retraction (`retraction="cayley"`), preserving every singular value of `W` across steps (`weight_decay = 0.0`). Protected non-matrix roles (`embedding`, `lm_head`, `router`, `norm_1d`, `gate_1d`, `memory_no_wd`) remain on AdamW.

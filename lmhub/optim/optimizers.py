@@ -1681,6 +1681,131 @@ class MuonH(_FP32StateOptimizer):
         return loss
 
 
+def _cayley_retraction(skew: Tensor, lr: float) -> Tensor:
+    """Cayley transform (I + 0.5 * lr * A)^{-1} (I - 0.5 * lr * A) in SO(n)."""
+    eye = torch.eye(skew.shape[0], device=skew.device, dtype=skew.dtype)
+    half = (0.5 * lr) * skew
+    return torch.linalg.solve(eye + half, eye - half)
+
+
+class Pion(_FP32StateOptimizer):
+    """Pion (arXiv:2605.12492): Lie-algebra momentum orthogonal rotation optimizer."""
+
+    def __init__(
+        self,
+        params: Iterable,
+        lr: float = 1e-3,
+        momentum: float = 0.95,
+        weight_decay: float = 0.0,
+        use_msign: bool = True,
+        ns_steps: int = 5,
+        retraction: str = "exp",
+        normalize_skew: bool = True,
+        eps: float = 1e-8,
+    ):
+        defaults = dict(
+            lr=lr,
+            momentum=momentum,
+            weight_decay=weight_decay,
+            use_msign=bool(use_msign),
+            ns_steps=ns_steps,
+            retraction=retraction,
+            normalize_skew=bool(normalize_skew),
+            eps=eps,
+        )
+        self._validate_settings(defaults)
+        super().__init__(params, defaults)
+        for group in self.param_groups:
+            self._validate_settings(group)
+
+    @staticmethod
+    def _validate_settings(group: dict[str, Any]) -> None:
+        lr = group["lr"]
+        momentum = group["momentum"]
+        weight_decay = group["weight_decay"]
+        ns_steps = group["ns_steps"]
+        retraction = group["retraction"]
+        eps = group["eps"]
+        if isinstance(lr, bool) or not isinstance(lr, (int, float)) or not math.isfinite(lr) or lr <= 0:
+            raise ValueError("Pion requires finite positive lr")
+        if (isinstance(momentum, bool) or not isinstance(momentum, (int, float))
+                or not math.isfinite(momentum) or not 0 <= momentum < 1):
+            raise ValueError("Pion requires momentum in [0, 1)")
+        if (isinstance(weight_decay, bool) or not isinstance(weight_decay, (int, float))
+                or not math.isfinite(weight_decay) or weight_decay != 0.0):
+            raise ValueError("Pion requires weight_decay == 0.0")
+        if isinstance(ns_steps, bool) or not isinstance(ns_steps, int) or ns_steps < 1:
+            raise ValueError("Pion requires integer ns_steps >= 1")
+        if retraction not in {"exp", "cayley"}:
+            raise ValueError(f"Pion retraction must be 'exp' or 'cayley', got {retraction!r}")
+        if isinstance(eps, bool) or not isinstance(eps, (int, float)) or not math.isfinite(eps) or eps <= 0:
+            raise ValueError("Pion requires finite positive eps")
+
+    def add_param_group(self, param_group: dict[str, Any]) -> None:
+        super().add_param_group(param_group)
+        self._validate_settings(self.param_groups[-1])
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+        for group in self.param_groups:
+            lr = float(group["lr"])
+            momentum = float(group["momentum"])
+            use_msign = bool(group["use_msign"])
+            ns_steps = int(group["ns_steps"])
+            retraction = group["retraction"]
+            normalize_skew = bool(group["normalize_skew"])
+            eps = float(group["eps"])
+            for w in group["params"]:
+                if w.grad is None or w.numel() == 0:
+                    continue
+                if w.ndim != 2 or w.grad.is_sparse:
+                    raise ValueError("Pion requires dense 2D matrix gradients")
+                state = self.state[w]
+                for key, val in list(state.items()):
+                    if isinstance(val, Tensor) and val.is_floating_point():
+                        state[key] = val.to(device=w.device, dtype=torch.float32)
+                state["step"] = state.get("step", 0) + 1
+                with torch.autocast(device_type=w.device.type, enabled=False):
+                    g = w.grad.float()
+                    x = w.float()
+                    g_eff = newton_schulz_5(g, steps=ns_steps, eps=eps) if use_msign else g
+                    g_out = g_eff @ x.T - x @ g_eff.T
+                    g_in = x.T @ g_eff - g_eff.T @ x
+                    m_out = state.setdefault(
+                        "m_out",
+                        torch.zeros((x.shape[0], x.shape[0]), device=x.device, dtype=torch.float32),
+                    )
+                    m_in = state.setdefault(
+                        "m_in",
+                        torch.zeros((x.shape[1], x.shape[1]), device=x.device, dtype=torch.float32),
+                    )
+                    m_out.lerp_(g_out, 1.0 - momentum)
+                    m_in.lerp_(g_in, 1.0 - momentum)
+                    a_out = 0.5 * (m_out - m_out.T)
+                    a_in = 0.5 * (m_in - m_in.T)
+                    if normalize_skew:
+                        a_out = a_out * (math.sqrt(a_out.shape[0]) / a_out.norm().clamp_min(eps))
+                        a_in = a_in * (math.sqrt(a_in.shape[0]) / a_in.norm().clamp_min(eps))
+                    device = x.device
+                    work_x, work_out, work_in = (
+                        (x.cpu(), a_out.cpu(), a_in.cpu())
+                        if device.type == "mps"
+                        else (x, a_out, a_in)
+                    )
+                    if retraction == "exp":
+                        q_out = torch.matrix_exp(-lr * work_out)
+                        q_in = torch.matrix_exp(-lr * work_in)
+                    else:
+                        q_out = _cayley_retraction(work_out, lr)
+                        q_in = _cayley_retraction(work_in, lr)
+                    w.copy_((q_out @ work_x @ q_in).to(device=device, dtype=w.dtype))
+        return loss
+
+
 def _infer_roles_from_named_parameters(model: nn.Module) -> dict[str, list[nn.Parameter]]:
     """Infer parameter roles for plain nn.Modules lacking parameter_groups_by_role()."""
     groups: dict[str, list[nn.Parameter]] = {
@@ -1719,7 +1844,7 @@ SUPPORTED_OPTIMIZERS = ("adamw", "muon_hybrid", "normuon_hybrid", "anvil_hybrid"
                  "galore_hybrid", "lion", "schedule_free", "contra_soft_muon",
                  "transport_muon", "muonr_hybrid", "polar_adamw", "scion_hybrid",
                  "echelon_hybrid", "adam_atan2", "muon_clip", "cautious_muon", "ademamix",
-                 "psgd_kron", "shampoo_hybrid", "polar_express_hybrid", "newton_muon", "muonh")
+                 "psgd_kron", "shampoo_hybrid", "polar_express_hybrid", "newton_muon", "muonh", "pion")
 
 
 def build_optimizer(model, name="muon_hybrid", lr=1e-3, weight_decay=0.01, group_mode="matrix", **kwargs):
@@ -1815,17 +1940,18 @@ def build_optimizer(model, name="muon_hybrid", lr=1e-3, weight_decay=0.01, group
     if matrix:
         if name in {"contra_soft_muon", "transport_muon", "muonr_hybrid", "polar_adamw",
                     "scion_hybrid", "echelon_hybrid", "adam_atan2", "anvil_hybrid", "streaming_muon",
-                    "psgd_kron", "shampoo_hybrid", "newton_muon"}:
+                    "psgd_kron", "shampoo_hybrid", "newton_muon", "pion"}:
             import inspect
             cls = {"contra_soft_muon": ScheduledMuon, "transport_muon": TransportMuon,
                    "muonr_hybrid": MuonR, "polar_adamw": PolarAdamW,
                    "scion_hybrid": Scion, "echelon_hybrid": Echelon,
                    "adam_atan2": AdamAtan2, "anvil_hybrid": Anvil,
                    "streaming_muon": StreamingMuon, "psgd_kron": PSGDKron,
-                   "shampoo_hybrid": Shampoo, "newton_muon": NewtonMuon}[name]
+                   "shampoo_hybrid": Shampoo, "newton_muon": NewtonMuon,
+                   "pion": Pion}[name]
             allowed = set(inspect.signature(cls.__init__).parameters) - {"self", "params", "lr", "weight_decay"}
             selected = {k: v for k, v in kwargs.items() if k in allowed}
-            decay = 0. if name in {"muonr_hybrid", "scion_hybrid"} else weight_decay
+            decay = 0. if name in {"muonr_hybrid", "scion_hybrid", "pion"} else weight_decay
             optimizers.append(cls(matrix, lr=lr, weight_decay=decay, **selected))
         elif name == "ademamix":
             selected = {k: v for k, v in kwargs.items() if k in {"betas", "beta3", "alpha", "T_alpha", "eps"}}

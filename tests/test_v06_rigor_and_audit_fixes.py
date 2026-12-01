@@ -133,7 +133,7 @@ def test_v06_16_plugins_catalog_and_8_new_plugins_execute():
 
 
 def test_v06_muonh_frobenius_invariance_and_29_optimizers():
-    assert len(SUPPORTED_OPTIMIZERS) == 29
+    assert len(SUPPORTED_OPTIMIZERS) == 30
     assert 'muonh' in SUPPORTED_OPTIMIZERS
 
     torch.manual_seed(11)

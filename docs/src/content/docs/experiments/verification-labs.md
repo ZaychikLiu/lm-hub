@@ -1,9 +1,9 @@
 ---
-title: Verification Labs (42 Labs)
-description: Complete index of 42 deterministic hypothesis-testing labs runnable individually via CLI.
+title: Verification Labs (45 Labs)
+description: Complete index of 45 deterministic hypothesis-testing labs runnable individually via CLI.
 ---
 
-Run all 42 labs deterministically on CPU, or inspect interactive visualizations in the [Observatory Ablations & Labs view](https://zaychikliu.github.io/lm-hub/#ablations):
+Run all 45 labs deterministically on CPU, or inspect interactive visualizations in the [Observatory Ablations & Labs view](https://zaychikliu.github.io/lm-hub/#ablations):
 
 ```bash
 python3 -m lmhub conjectures --all
@@ -53,3 +53,6 @@ python3 -m lmhub conjectures --all
 | [`polar_express_vs_ns_and_psgd_shampoo`](https://zaychikliu.github.io/lm-hub/#ablations?lab=polar_express_vs_ns_and_psgd_shampoo) | `optimizer` | Polar Express, PSGD-Kron, and Shampoo | `python3 -m lmhub conjectures --lab polar_express_vs_ns_and_psgd_shampoo` | verified |
 | [`doc_packing_and_kv_quant_fidelity`](https://zaychikliu.github.io/lm-hub/#ablations?lab=doc_packing_and_kv_quant_fidelity) | `causality` | Packed boundary isolation and KV quantization | `python3 -m lmhub conjectures --lab doc_packing_and_kv_quant_fidelity` | verified |
 | [`completep_and_posttrain_invariants`](https://zaychikliu.github.io/lm-hub/#ablations?lab=completep_and_posttrain_invariants) | `scaling` | CompleteP scaling and post-training invariants | `python3 -m lmhub conjectures --lab completep_and_posttrain_invariants` | verified |
+| [`universal_scaling_collapse_and_extrapolation`](https://zaychikliu.github.io/lm-hub/#ablations?lab=universal_scaling_collapse_and_extrapolation) | `scaling` | Universal scaling collapse & forecast | `python3 -m lmhub conjectures --lab universal_scaling_collapse_and_extrapolation` | verified |
+| [`pion_isospectral_preservation_and_descent`](https://zaychikliu.github.io/lm-hub/#ablations?lab=pion_isospectral_preservation_and_descent) | `optimizer` | Pion isospectral Lie-algebra descent | `python3 -m lmhub conjectures --lab pion_isospectral_preservation_and_descent` | verified |
+| [`per_role_frobenius_norm_and_router_drift`](https://zaychikliu.github.io/lm-hub/#ablations?lab=per_role_frobenius_norm_and_router_drift) | `diagnostics` | Per-role Frobenius norm & router drift | `python3 -m lmhub conjectures --lab per_role_frobenius_norm_and_router_drift` | verified |

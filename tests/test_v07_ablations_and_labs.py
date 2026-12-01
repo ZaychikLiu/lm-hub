@@ -1,0 +1,177 @@
+"""Tests for v0.7 ablation suites (20 total), Pion optimizer arm (30 total), 3 new conjecture labs (45 total), and export_data upgrades."""
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+
+import pytest
+
+from lmhub.checks.public import SANITIZER_ALLOWLIST, scan_text
+from lmhub.optim.optimizers import SUPPORTED_OPTIMIZERS
+
+ROOT = Path(__file__).resolve().parents[1]
+
+NEW_V07_SUITES = (
+    "pe_longctx_ablation",
+    "norm_ffn_ablation",
+    "precision_kv_quant_ablation",
+    "optimizer_pion_horizon_ablation",
+)
+
+NEW_V07_LABS = (
+    "universal_scaling_collapse_and_extrapolation",
+    "pion_isospectral_preservation_and_descent",
+    "per_role_frobenius_norm_and_router_drift",
+)
+
+
+def test_v07_ablation_and_lab_registrations():
+    from lmhub.experiments.ablations import ABLATION_SUITES
+    from lmhub.experiments.conjectures import CONJECTURE_LABS
+
+    assert len(ABLATION_SUITES) == 20
+    assert set(NEW_V07_SUITES) <= set(ABLATION_SUITES)
+    opt_arms = ABLATION_SUITES["optimizer_comparison"]["arms"]
+    assert len(opt_arms) == 30
+    assert opt_arms["Pion"] == {"optimizer": "pion"}
+    assert {opts["optimizer"] for opts in opt_arms.values()} == set(SUPPORTED_OPTIMIZERS)
+
+    assert len(CONJECTURE_LABS) == 45
+    assert set(NEW_V07_LABS) <= set(CONJECTURE_LABS)
+
+
+@pytest.mark.parametrize("suite_name", NEW_V07_SUITES)
+def test_v07_four_new_ablation_suites_execute_and_admit_fast(suite_name):
+    from lmhub.experiments.ablations import ABLATION_SUITES, run_ablation_suite
+
+    report = run_ablation_suite(suite_name, fast=True)
+    rows = {row["arm"]: row for row in report["results"]}
+    assert set(rows) == set(ABLATION_SUITES[suite_name]["arms"])
+    for arm, row in rows.items():
+        assert row["admitted"], (suite_name, arm, row["rel_flops_err"])
+        assert row["comparison_status"] == "admitted", (suite_name, arm)
+        assert row["rel_flops_err"] <= 0.015, (suite_name, arm)
+        assert math.isfinite(row["val_bpb"]) and row["val_bpb"] > 0
+        assert 0.0 <= row["mqar_acc"] <= 1.0
+
+    if suite_name == "optimizer_pion_horizon_ablation":
+        assert rows["Pion (msign, cosine)"]["factor_settings"] == {"optimizer": "pion", "lr_schedule": "cosine"}
+        assert rows["Pion (msign, WSD-linear)"]["lr_schedule_requested"] == "wsd_linear"
+        assert rows["Pion (msign, WSD-linear)"]["lr_schedule"]["name"] == "wsd"
+        const_lrs = rows["Muon (constant)"]["lr_schedule"]["learning_rates"]
+        assert rows["Muon (constant)"]["lr_schedule"]["name"] == "constant"
+        assert all(lr == pytest.approx(const_lrs[0]) for lr in const_lrs)
+
+
+@pytest.mark.parametrize("lab_id", NEW_V07_LABS)
+@pytest.mark.parametrize("fast", (True, False))
+def test_v07_three_new_conjecture_labs_verified(lab_id, fast):
+    from lmhub.experiments.conjectures import run_conjecture
+
+    res = run_conjecture(lab_id, fast=fast, seed=42)
+    assert res["id"] == lab_id
+    assert res["verdict"] == "verified", (lab_id, fast, res.get("checks"))
+    assert all(res["checks"].values()), (lab_id, fast, res["checks"])
+    metrics = res["metrics"]
+    if lab_id == "universal_scaling_collapse_and_extrapolation":
+        assert metrics["collapse_r2"] > 0.99
+        assert metrics["early_stop_forecast"]["anchored_rel_error"] < 0.01
+        assert metrics["early_stop_forecast"]["clean_anomaly_detected"] is False
+        assert metrics["early_stop_forecast"]["corrupted_anomaly_detected"] is True
+        assert metrics["micro_scale_guard"]["extrapolation_valid"] is False
+        assert metrics["constant_schedule_guard"]["extrapolation_valid"] is False
+    elif lab_id == "pion_isospectral_preservation_and_descent":
+        assert metrics["orbit"]["exp"]["max_rel_sv_drift"] < 1e-4
+        assert metrics["orbit"]["cayley"]["max_rel_sv_drift"] < 1e-4
+        assert metrics["orbit"]["muon"]["max_rel_sv_drift"] > 1e-2
+        assert metrics["modular_lm"]["exp"]["max_rel_sv_drift"] < 1e-4
+        assert metrics["modular_lm"]["cayley"]["max_rel_sv_drift"] < 1e-4
+    elif lab_id == "per_role_frobenius_norm_and_router_drift":
+        assert {"total", "matrix_muon", "embedding", "lm_head", "router", "moe_router"} <= set(metrics["anchors"])
+        assert "router" in metrics["anomaly_report"]["anomalous_roles"]
+        assert "moe_router" in metrics["anomaly_report"]["anomalous_roles"]
+
+
+def test_export_data_sanitize_handles_uidless_sandbox_and_monkeypatch(monkeypatch):
+    import lmhub.experiments.export_data as module
+
+    monkeypatch.setattr(module.socket, "gethostname", lambda: "sandbox-node.example.org")
+    monkeypatch.setattr(module.getpass, "getuser", lambda: "sandbox-user")
+    redacted = module._sanitize({"msg": "sandbox-user on sandbox-node.example.org /tmp/run https://example.org/docs"})
+    assert "sandbox-user" not in redacted["msg"]
+    assert "sandbox-node" not in redacted["msg"]
+    assert "https://example.org/docs" in redacted["msg"]
+
+    def _raise_keyerror():
+        raise KeyError("uid not found")
+
+    def _raise_oserror():
+        raise OSError("hostname unavailable")
+
+    monkeypatch.setattr(module.getpass, "getuser", _raise_keyerror)
+    monkeypatch.setattr(module.socket, "gethostname", _raise_oserror)
+    clean = module._sanitize({"msg": "https://example.org/ok", "path": Path("/tmp/secret")})
+    assert clean == {"msg": "https://example.org/ok"}
+
+
+def test_export_observatory_includes_fixed_tpp_and_universal_scaling(monkeypatch, tmp_path):
+    import lmhub.experiments.ablations as ablations
+    import lmhub.experiments.conjectures as conjectures
+    import lmhub.experiments.export_data as module
+    import lmhub.experiments.runner as runner
+
+    monkeypatch.setattr(
+        module,
+        "audit_model_cost",
+        lambda config, *, optimizer_step_tokens: {
+            **dict.fromkeys(module._COST_FIELDS, 100),
+            "unknown_ops": {},
+            "elapsed_seconds": 0.1,
+        },
+    )
+    sections = ("isoflop", "scaling", "mup", "parity", "optimizers", "systems")
+    monkeypatch.setattr(runner, "run_full_benchmark", lambda *, fast, **kwargs: {k: {"measured": k} for k in sections})
+    monkeypatch.setattr(
+        ablations,
+        "run_all_ablation_suites",
+        lambda *, fast, **kwargs: {"suites": {name: {"suite": name} for name in ablations.ABLATION_SUITES}},
+    )
+    monkeypatch.setattr(
+        conjectures,
+        "run_all_conjectures",
+        lambda *, fast, **kwargs: {"labs": [{"id": name} for name in conjectures.CONJECTURE_LABS], "lab_count": 45},
+    )
+    monkeypatch.setattr(module, "run_vertical_tracks", lambda *, fast: {"gym_demo": {"completed": True}})
+
+    bench_path, _ = module.export_observatory_data(tmp_path, fast=True)
+    exported = json.loads(bench_path.read_text(encoding="utf-8"))
+
+    ref = exported["universal_scaling_reference"]
+    assert ref["synthetic_reference"] is True
+    assert ref["t0_micro_extrapolation_prohibited"] is True
+    for sched in ("cosine", "wsd_linear"):
+        assert ref["schedules"][sched]["collapse_r2"] > 0.99
+        assert ref["schedules"][sched]["early_stop_20pct"]["terminal_rel_error"] < 0.01
+    assert ref["schedules"]["constant_contrast"]["scale_regime_guard"]["extrapolation_valid"] is False
+    assert set(ref["horizon_scaling_rules"]) == {"wd_only", "sqrt_t", "completep"}
+
+    ladder = exported["fixed_tpp_ladder"]
+    assert ladder["status"] == "open"
+    assert len(ladder["cells"]) == 80
+    assert all(cell["status"] == "open" for cell in ladder["cells"])
+    assert all(cell["protocol"].startswith("fixed-tpp-") for cell in ladder["cells"])
+    assert (tmp_path / "fixed_tpp_ladder.json").is_file()
+
+
+def test_v07_wave2_owned_files_have_zero_forbidden_terms():
+    owned = (
+        "lmhub/experiments/ablations.py",
+        "lmhub/experiments/conjectures.py",
+        "tests/test_v06_rigor_and_audit_fixes.py",
+        "tests/test_v07_ablations_and_labs.py",
+    )
+    for rel in owned:
+        assert rel not in SANITIZER_ALLOWLIST
+        findings = scan_text((ROOT / rel).read_text(encoding="utf-8"))
+        assert findings == [], (rel, findings)

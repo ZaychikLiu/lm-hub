@@ -3,6 +3,10 @@ title: Roadmap
 description: Public milestones from T0 reference observatory and isolated plugin execution to audited T3 scaling cells.
 ---
 
+- **Completed (`v0.7`)**:
+  - Added spectrum-preserving `Pion` (`pion`, `30` registered optimizers), per-role Frobenius norm telemetry (`weight_frobenius_by_role`, `detect_role_norm_anomalies`), and the local synthetic micro-throughput harness (`lmhub throughput`).
+  - Added Universal Scaling Law trajectory collapse & 20% early-stop forecasting (`lmhub/scaling/universal.py`, `lmhub universal-fit`), Theorem-1 `sqrt_t` / `completep` horizon LR/WD scaling (`lmhub/scaling/batch_lr.py`), and the 80-cell open `Fixed-TPP` extrapolation ladder (`configs/scaling/fixed_tpp_ladder.json`, `status: "open"`, zero T0 cluster extrapolation).
+  - Expanded controlled ablations to `20` suites (`pe_longctx_ablation`, `norm_ffn_ablation`, `precision_kv_quant_ablation`, `optimizer_pion_horizon_ablation`) and deterministic verification labs to `45` labs, with Observatory `UniversalScalingPanel` integration.
 - **Completed (`v0.6`)**:
   - 258 presets (110 T0-v2 default IsoFLOP candidates, explicit `flagship` / `reference` / `study` / `archive` tiers), 16 zero-edit `method.json` plugins (`hydra`, `canon_depth_lab`, `ngram_canon_attnres`, `sconv_out`, `sconv_dynamic_out`, `mla_qknorm`, `mla_nope_qknorm`, `ihc`, and `v0.5` plugins), 29 optimizers (adding norm-preserving `MuonH` alongside `psgd_kron`, `shampoo_hybrid`, `polar_express_hybrid`, `newton_muon`), and 16 hardware profiles (`vera_rubin_nvl72`, `tpu_v7_ironwood`).
   - 42 deterministic CPU verification labs + 16 controlled ablation suites (adding `moe_residual_240tpp` and `canon_shortconv_ablation`), `MDS-6` 6-axis diagnostics (`lmhub-diag-v1`), `FairnessLedger` (`lmhub-fairness-ledger-v1`), `paired_clustered_bootstrap` + noise-floor comparison, and 8-tool MCP/HTTP Signed Gym.

@@ -1,7 +1,7 @@
 {
   "audit_artifact": "evidence/audits/t0_loop_prc_moe.json",
-  "audit_fingerprint": "0d932aaff09879f089f1846af23ccc9490f150de5c7da9cf1583e1e36183b1fe",
-  "benchmark_row_fingerprint": "1288253bcc8aee0315db5d3441ed624925206241b386f1a934ee3d6479a23c72",
+  "audit_fingerprint": "acafff293a8809abb5c7b798b991ccbe4f9c55f59507aec4c2c950ade8b51011",
+  "benchmark_row_fingerprint": "79057f192a2df29e5b584e24acc19ff5df3d2234b04ffbc154492dbeb67af5a7",
   "benchmark_section": "isoflop",
   "caveat": "Existing exported T0-v2 synthetic experiment; current source cost re-audit. Original runtime directory and checkpoint were not retained in this public record.",
   "config": {
@@ -248,6 +248,7 @@
       "muonr_hybrid": 546698.1145833333,
       "newton_muon": 527638.3645833333,
       "normuon_hybrid": 527026.3645833333,
+      "pion": 593380.3645833333,
       "polar_adamw": 494457.6145833333,
       "polar_express_hybrid": 527026.3645833333,
       "psgd_kron": 509856.6145833333,
@@ -332,6 +333,7 @@
       "muonr_hybrid": 857738.1145833334,
       "newton_muon": 838678.3645833334,
       "normuon_hybrid": 838066.3645833334,
+      "pion": 904420.3645833334,
       "polar_adamw": 805497.6145833334,
       "polar_express_hybrid": 838066.3645833334,
       "psgd_kron": 820896.6145833334,
@@ -518,6 +520,7 @@
       "muonr_hybrid": 50723784,
       "newton_muon": 36085896,
       "normuon_hybrid": 35615880,
+      "pion": 86575752,
       "polar_adamw": 10603080,
       "polar_express_hybrid": 35615880,
       "psgd_kron": 22429512,
@@ -559,7 +562,7 @@
     "params_effective": 39724.35021495003,
     "steps": 60,
     "tokens_seen": 46080,
-    "training_seconds": 3.555102039827034,
+    "training_seconds": 3.8111989623866975,
     "val_bpb": 2.944292821164782,
     "val_loss": 2.040828267733256
   },
@@ -596,7 +599,7 @@
     "weight_decay": 0.01
   },
   "protocol_fingerprint": "8e4acb482a21d802e7d91d26902e4c33c244bab789de921f919750e2c29d264b",
-  "record_fingerprint": "e263146f87b80d7cdfd086f74264e356072f7938d80d2a1c3fc138ef814b8620",
+  "record_fingerprint": "91944a611c9e84e2a2d7aa95b04fb4a6bcbadefc2bb674b471f0a9351540c026",
   "schema": "lmhub-run-ledger-v1",
   "source_fingerprint": "115990346e7d262cd8c036f1db2c2fdb8ed4b337267baed904d1d9937ee489fa",
   "status": "complete",

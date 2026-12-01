@@ -1,6 +1,6 @@
 ---
-title: 假设验证实验室（42 项）
-description: 可由 CLI 单独触发并复现的 42 项控制变量验证实验。
+title: 假设验证实验室（45 项）
+description: 可由 CLI 单独触发并复现的 45 项控制变量验证实验。
 ---
 
 所有实验均可在本地 CPU 秒级确定性复现（详见[交互实验室视图](https://zaychikliu.github.io/lm-hub/#ablations)）：
@@ -53,3 +53,6 @@ python3 -m lmhub conjectures --all
 | [`polar_express_vs_ns_and_psgd_shampoo`](https://zaychikliu.github.io/lm-hub/#ablations?lab=polar_express_vs_ns_and_psgd_shampoo) | `optimizer` | Polar Express, PSGD-Kron, and Shampoo | `python3 -m lmhub conjectures --lab polar_express_vs_ns_and_psgd_shampoo` | 已验证 |
 | [`doc_packing_and_kv_quant_fidelity`](https://zaychikliu.github.io/lm-hub/#ablations?lab=doc_packing_and_kv_quant_fidelity) | `causality` | Packed boundary isolation and KV quantization | `python3 -m lmhub conjectures --lab doc_packing_and_kv_quant_fidelity` | 已验证 |
 | [`completep_and_posttrain_invariants`](https://zaychikliu.github.io/lm-hub/#ablations?lab=completep_and_posttrain_invariants) | `scaling` | CompleteP scaling and post-training invariants | `python3 -m lmhub conjectures --lab completep_and_posttrain_invariants` | 已验证 |
+| [`universal_scaling_collapse_and_extrapolation`](https://zaychikliu.github.io/lm-hub/#ablations?lab=universal_scaling_collapse_and_extrapolation) | `scaling` | Universal scaling collapse & forecast | `python3 -m lmhub conjectures --lab universal_scaling_collapse_and_extrapolation` | 已验证 |
+| [`pion_isospectral_preservation_and_descent`](https://zaychikliu.github.io/lm-hub/#ablations?lab=pion_isospectral_preservation_and_descent) | `optimizer` | Pion isospectral Lie-algebra descent | `python3 -m lmhub conjectures --lab pion_isospectral_preservation_and_descent` | 已验证 |
+| [`per_role_frobenius_norm_and_router_drift`](https://zaychikliu.github.io/lm-hub/#ablations?lab=per_role_frobenius_norm_and_router_drift) | `diagnostics` | Per-role Frobenius norm & router drift | `python3 -m lmhub conjectures --lab per_role_frobenius_norm_and_router_drift` | 已验证 |
