@@ -710,3 +710,50 @@ def test_probe_isolation_capabilities_checks_bwrap_execution(monkeypatch):
     assert caps_ok['bwrap_available'] is True
     assert caps_ok['recommended_mode'] == 'bwrap'
     assert GymController._select_default_sandbox().mode == 'bwrap'
+
+
+def test_uidless_sandbox_host_identities_and_audit(tmp_path, monkeypatch):
+    import getpass
+    from lmhub.experiments.export_data import _sanitize
+    from lmhub.gym.server import _host_identities
+    from lmhub.gym.worker import main as worker_main
+    from lmhub.protocol.audit import build_run_audit, safe_host_identities
+
+    def _boom():
+        raise KeyError('getpwuid(): uid not found: 1001')
+
+    monkeypatch.setattr(getpass, 'getuser', _boom)
+    assert isinstance(safe_host_identities(), tuple)
+    assert isinstance(_host_identities(), tuple)
+    cfg = get_preset('dense_gqa', d_model=32, n_layers=1, n_heads=2, n_kv_heads=1, head_dim=16, d_ff=88)
+    cost = audit_model_cost(cfg)
+    audit = build_run_audit(cfg, PROTOCOLS['local-micro-v1'], cost, {'steps': 1})
+    assert audit['schema'] == 'lmhub-audit-v1'
+    assert _sanitize({'path': '/tmp/secret', 'ok': 1}) == {'ok': 1}
+
+    import lmhub.gym.isolation as iso_mod
+    import lmhub.gym.server as server_mod
+
+    for target_mod in (iso_mod, server_mod):
+        monkeypatch.setattr(
+            target_mod,
+            'probe_isolation_capabilities',
+            lambda: (_ for _ in ()).throw(AssertionError('worker prepare must not probe sandboxes')),
+        )
+    (tmp_path / 'request.json').write_text(
+        json.dumps(
+            {
+                'arguments': {
+                    'preset': 'dense_gqa',
+                    'config': {'d_model': 32, 'n_layers': 1, 'n_heads': 2, 'n_kv_heads': 1, 'head_dim': 16, 'd_ff': 88},
+                    'steps': 2,
+                },
+                'protocol': PROTOCOLS['local-micro-v1'].__dict__,
+            },
+            default=list,
+        ),
+        encoding='utf-8',
+    )
+    monkeypatch.chdir(tmp_path)
+    worker_main('prepare')
+    assert (tmp_path / 'prepared.json').is_file()

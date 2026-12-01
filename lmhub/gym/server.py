@@ -7,10 +7,8 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import asdict
-import getpass
 import hmac
 import os
-import socket
 import tempfile
 import copy
 import json
@@ -21,6 +19,8 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+
+from lmhub.protocol.audit import safe_host_identities
 
 from .isolation import docker_image_available, probe_isolation_capabilities
 from .ledger import BudgetLedger
@@ -35,8 +35,7 @@ def _reject_json_constant(value: str) -> None:
 
 
 def _host_identities() -> tuple[str, ...]:
-    hostname = socket.gethostname()
-    return (getpass.getuser(), hostname, hostname.split(".")[0])
+    return safe_host_identities()
 
 
 def _schema(properties=None, required=()):

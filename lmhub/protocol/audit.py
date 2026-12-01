@@ -42,9 +42,30 @@ def _clean(value: Any, identities: tuple[str, ...]) -> Any:
     return None
 
 
+def safe_host_identities() -> tuple[str, ...]:
+    """Collect host user/hostname strings defensively inside UID-less sandboxes."""
+    items: list[str] = []
+    try:
+        user = getpass.getuser()
+        if user:
+            items.append(user)
+    except (KeyError, OSError, ImportError):
+        pass
+    try:
+        hostname = socket.gethostname()
+        if hostname:
+            items.append(hostname)
+            short = hostname.split(".")[0]
+            if short:
+                items.append(short)
+    except OSError:
+        pass
+    return tuple(sorted(set(items), key=len, reverse=True))
+
+
 def build_run_audit(config: LMConfig, protocol: Protocol, cost_audit: dict,
                     metrics: dict, parity: dict | None = None) -> dict[str, Any]:
-    identities = (getpass.getuser(), socket.gethostname(), socket.gethostname().split(".")[0])
+    identities = safe_host_identities()
     record = {
         "schema": "lmhub-audit-v1", "schema_version": "lmhub-audit-v1",
         "config": config.to_dict(), "config_fingerprint": config.fingerprint,

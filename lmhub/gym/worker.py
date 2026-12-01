@@ -16,6 +16,7 @@ def main(stage):
     from lmhub.optim.optimizers import build_optimizer
     from lmhub.protocol.spec import Protocol
     from lmhub.protocol.audit import build_run_audit
+    from .sandbox import ExecutionSandbox
     from .server import GymController
 
     torch.set_num_threads(1)
@@ -30,7 +31,11 @@ def main(stage):
     if not isinstance(gates, list) or any(not isinstance(g, str) or g not in ALL_GATES for g in gates):
         raise ValueError("unknown validation gate")
     if stage == "prepare":
-        controller = GymController(protocol=protocol, allow_unisolated=True)
+        controller = GymController(
+            protocol=protocol,
+            sandbox=ExecutionSandbox("none"),
+            allow_unisolated=True,
+        )
         try:
             original = controller._config(args)
             if Path("architecture.json").exists():

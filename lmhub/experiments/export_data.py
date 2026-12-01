@@ -3,12 +3,10 @@ from __future__ import annotations
 
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 import multiprocessing
-import getpass
 import json
 import math
 from pathlib import Path
 import re
-import socket
 from typing import Any, get_args
 
 from lmhub.models.config import (
@@ -117,9 +115,9 @@ ENGINEERING_RULES = [
 def _sanitize(value: Any, identities: tuple[str, ...] | None = None) -> Any:
     """Remove local paths and host identity while retaining ordinary web URLs."""
     if identities is None:
-        hostname = socket.gethostname()
-        identities = tuple(sorted({getpass.getuser(), hostname, hostname.split(".")[0]},
-                                  key=len, reverse=True))
+        from lmhub.protocol.audit import safe_host_identities
+
+        identities = safe_host_identities()
     if isinstance(value, dict):
         return {_sanitize(str(k), identities): _sanitize(v, identities) for k, v in value.items()
                 if str(k).lower() not in {"path", "local_path", "absolute_path", "hostname", "username",
